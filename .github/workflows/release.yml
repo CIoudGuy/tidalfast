@@ -3,6 +3,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a GitHub release (requires a v* tag ref)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -11,8 +17,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: meta
+        shell: bash
+        run: |
+          cargo_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+            if [[ "${GITHUB_EVENT_NAME}" == "push" || "${{ inputs.publish_release }}" == "true" ]]; then
+              publish="true"
+            else
+              publish="false"
+            fi
+          else
+            version="$cargo_version"
+            tag="v${version}"
+            publish="false"
+            if [[ "${{ inputs.publish_release }}" == "true" ]]; then
+              echo "::error::publish_release=true requires running on a v* tag ref"
+              exit 1
+            fi
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+
   build:
     name: build (${{ matrix.target }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -60,8 +101,28 @@ jobs:
         with:
           arch: ${{ matrix.msvc-arch }}
       # No compiler cache: published binaries never build from outputs
-      # restored from an Actions cache.
-      - run: cargo build --release --target ${{ matrix.target }} ${{ matrix.features }}
+      # restored from an Actions cache. Keep TIDALFAST_UPDATE_KEY unset when
+      # the secret is empty so option_env! stays None rather than Some("").
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TIDALFAST_UPDATE_KEY: ${{ secrets.TIDALFAST_UPDATE_KEY }}
+        run: |
+          if [ -z "${TIDALFAST_UPDATE_KEY:-}" ]; then unset TIDALFAST_UPDATE_KEY; fi
+          cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.features }}
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TIDALFAST_UPDATE_KEY: ${{ secrets.TIDALFAST_UPDATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TIDALFAST_UPDATE_KEY)) {
+            Remove-Item Env:TIDALFAST_UPDATE_KEY -ErrorAction SilentlyContinue
+          }
+          cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.features }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # The zip and installer must run on a clean Windows machine without a
       # separately installed Visual C++ redistributable.
@@ -84,8 +145,10 @@ jobs:
 
       - name: Package
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          name="tidalfast-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="tidalfast-${RELEASE_TAG}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "target/${{ matrix.target }}/release/tidalfast.exe" "dist/$name/"
@@ -111,8 +174,10 @@ jobs:
       - name: Installer
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          $version = $env:RELEASE_VERSION
           $arch = "${{ matrix.target }}".Split("-")[0]
           $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
           if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
@@ -131,13 +196,15 @@ jobs:
       - name: Windows Installer package
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           dotnet tool install wix --version 5.0.2 --tool-path "$env:RUNNER_TEMP\wix"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PATH = "$env:RUNNER_TEMP\wix;$env:PATH"
           gem install native-packages --version 0.9.0 --no-document
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          $version = $env:RELEASE_VERSION
           $payload = "dist\msi-input-${{ matrix.target }}"
           New-Item -ItemType Directory -Force $payload | Out-Null
           $files = "target\${{ matrix.target }}\release\tidalfast.exe", "README.md", "LICENSE", "packaging\windows\tidalfast-installer.txt"
@@ -157,44 +224,179 @@ jobs:
             dist/*.msi
           if-no-files-found: error
 
-  # The Linux build packaged as a Flatpak bundle: the same binary, in the
-  # sandbox packaging/flatpak describes, so nothing compiles twice. Flathub
-  # builds from source on its own machines, from the manifest beside it.
-  flatpak:
-    name: Flatpak bundle
-    needs: build
-    runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08
-      options: --privileged
+  # Native Apple Silicon runner cross-compiling both arm64 and x86_64 into one
+  # universal binary and disk image, matching fastframe-update's default
+  # macos-universal contract without needing Intel macOS runners.
+  macos:
+    name: build (macos-universal)
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build universal binary
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          TIDALFAST_UPDATE_KEY: ${{ secrets.TIDALFAST_UPDATE_KEY }}
+        run: |
+          if [ -z "${TIDALFAST_UPDATE_KEY:-}" ]; then unset TIDALFAST_UPDATE_KEY; fi
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p dist/macos
+          lipo -create \
+            target/aarch64-apple-darwin/release/tidalfast \
+            target/x86_64-apple-darwin/release/tidalfast \
+            -output dist/macos/tidalfast
+          archs=$(lipo -info dist/macos/tidalfast)
+          echo "$archs"
+          echo "$archs" | grep -q "arm64"
+          echo "$archs" | grep -q "x86_64"
+          reported=$(dist/macos/tidalfast --version)
+          echo "$reported"
+          [[ "$reported" =~ ^tidalfast\ [0-9]+\.[0-9]+\.[0-9]+ ]]
+      - name: Package disk image
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          bash packaging/macos/bundle.sh dist/macos/tidalfast dist/macos/Tidalfast.app "$RELEASE_VERSION"
+          dmg_root="dist/macos/dmg"
+          mkdir -p "$dmg_root"
+          cp -R dist/macos/Tidalfast.app "$dmg_root/Tidalfast.app"
+          ln -s /Applications "$dmg_root/Applications"
+          dmg="dist/tidalfast-${RELEASE_TAG}-macos-universal.dmg"
+          hdiutil create -volname "Tidalfast" -srcfolder "$dmg_root" -ov -format UDZO "$dmg"
+          test -s "$dmg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-universal
+          path: dist/tidalfast-*-macos-universal.dmg
+          if-no-files-found: error
+
+  # On non-publish workflow_dispatch runs, also build Linux DEB/RPM/AppImage
+  # artifacts directly from the Linux tarballs so scripts/release.py
+  # --artifacts-dir can sign a complete multi-arch release locally. Tag pushes
+  # leave DEB/RPM/AppImage to packaging.yml after publish.
+  linux-packages:
+    name: Linux packages (${{ matrix.arch }})
+    needs: [prepare, build]
+    if: ${{ !cancelled() && needs.prepare.outputs.publish != 'true' && needs.build.result == 'success' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            package-target: linux-amd64
+            arch: x86_64
+            nfpm-arch: x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            package-target: linux-arm64
+            arch: aarch64
+            nfpm-arch: arm64
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v7
         with:
-          name: x86_64-unknown-linux-gnu
+          name: ${{ matrix.target }}
+          path: dist
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0'
+      - name: Build AppImage, DEB and RPM
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PACKAGE_TARGET: ${{ matrix.package-target }}
+          ARCH: ${{ matrix.arch }}
+          NFPM_ARCH: ${{ matrix.nfpm-arch }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squashfs-tools libarchive-tools
+          gem install native-packages --version 0.9.0 --no-document
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl --fail --location --retry 3 \
+            "https://github.com/goreleaser/nfpm/releases/download/v2.47.0/nfpm_2.47.0_Linux_${NFPM_ARCH}.tar.gz" \
+            | tar xzf - -C "$RUNNER_TEMP/bin" nfpm
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          native-packages build --version "$RELEASE_VERSION" --target "$PACKAGE_TARGET" --defer-recipes --output dist/packages
+          mkdir -p dist/out
+          pick() {
+            local found
+            found=$(find dist/packages -type f -name "*.$1" | sort)
+            test "$(printf '%s\n' "$found" | grep -c .)" -eq 1
+            printf '%s\n' "$found"
+          }
+          cp "$(pick AppImage)" "dist/out/tidalfast-${RELEASE_TAG}-${ARCH}.AppImage"
+          cp "$(pick deb)" "dist/out/tidalfast-${RELEASE_TAG}-${ARCH}.deb"
+          cp "$(pick rpm)" "dist/out/tidalfast-${RELEASE_TAG}-${ARCH}.rpm"
+          chmod 755 "dist/out/tidalfast-${RELEASE_TAG}-${ARCH}.AppImage"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-packages-${{ matrix.arch }}
+          path: |
+            dist/out/*.AppImage
+            dist/out/*.deb
+            dist/out/*.rpm
+          if-no-files-found: error
+
+  # The Linux builds packaged as Flatpak bundles: the same binaries, in the
+  # sandbox packaging/flatpak describes, so nothing compiles twice. Flathub
+  # builds from source on its own machines, from the manifest beside it.
+  flatpak:
+    name: Flatpak bundle (${{ matrix.arch }})
+    needs: [prepare, build]
+    runs-on: ${{ matrix.os }}
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08
+      options: --privileged
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: ${{ matrix.target }}
           path: dist
       - name: Unpack the Linux build
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          tar xzf dist/tidalfast-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz -C packaging/flatpak "tidalfast-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
-          mv packaging/flatpak/tidalfast-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu packaging/flatpak/built
+          tar xzf "dist/tidalfast-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" -C packaging/flatpak "tidalfast-${RELEASE_TAG}-${{ matrix.target }}"
+          mv "packaging/flatpak/tidalfast-${RELEASE_TAG}-${{ matrix.target }}" packaging/flatpak/built
       - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
           manifest-path: packaging/flatpak/rocks.tidalfast.Tidalfast.bundle.yml
-          bundle: tidalfast-${{ github.ref_name }}-x86_64.flatpak
+          bundle: tidalfast-${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}.flatpak
+          arch: ${{ matrix.arch }}
           cache: false
           upload-artifact: false
       - uses: actions/upload-artifact@v7
         with:
-          name: flatpak
+          name: flatpak-${{ matrix.arch }}
           path: "*.flatpak"
           if-no-files-found: error
 
   publish:
     name: GitHub release
-    # The bundle is welcome but not required: a Flatpak failure must not
-    # hold the release.
-    needs: [build, flatpak]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    # The Flatpak bundle is welcome but not required: a Flatpak failure must
+    # not hold the release.
+    needs: [prepare, build, macos, flatpak]
+    if: ${{ !cancelled() && needs.prepare.outputs.publish == 'true' && needs.build.result == 'success' && needs.macos.result == 'success' }}
     runs-on: ubuntu-latest
     # Publishing waits for the maintainer's approval, and only this job can
     # read the release signing key (v* tags only).
@@ -210,12 +412,16 @@ jobs:
       # Include the source package so source distributions can verify it
       # against the same published checksums as the binaries.
       - name: Source archive
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           curl --fail --location --retry 3 \
-            "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz" \
-            --output "dist/tidalfast-${GITHUB_REF_NAME}-source.tar.gz"
+            "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${RELEASE_TAG}.tar.gz" \
+            --output "dist/tidalfast-${RELEASE_TAG}-source.tar.gz"
       - name: Public filenames, updater compatibility and checksums
-        run: python3 packaging/release-names.py dist "$GITHUB_REF_NAME"
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: python3 packaging/release-names.py dist "$RELEASE_TAG"
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '4.0'
@@ -235,19 +441,19 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          name: Tidalfast ${{ github.ref_name }}
+          name: Tidalfast ${{ needs.prepare.outputs.tag }}
           # Publish reviewed notes immediately, not a generated PR-only summary.
-          body_path: packaging/release-notes/${{ github.ref_name }}.md
+          body_path: packaging/release-notes/${{ needs.prepare.outputs.tag }}.md
           generate_release_notes: false
           # A tag with a suffix (v0.4.0-rc1) is a pre-release: it stays
           # off "latest", so the app's update check never offers it.
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(needs.prepare.outputs.tag, '-') }}
 
   packaging:
     # The optional Flatpak job may fail without blocking native packages.
-    if: ${{ !cancelled() && needs.publish.result == 'success' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.prepare.outputs.publish == 'true' && !contains(needs.prepare.outputs.tag, '-') }}
+    needs: [prepare, publish]
     uses: ./.github/workflows/packaging.yml
     with:
-      version: ${{ github.ref_name }}
+      version: ${{ needs.prepare.outputs.tag }}
     secrets: inherit

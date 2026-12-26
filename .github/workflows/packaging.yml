@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Published version (empty tests the pinned v0.11.2 fixture)
+        description: Published version (empty tests the pinned v1.5.2 fixture)
         type: string
         default: ''
       publish:
@@ -42,7 +42,7 @@ jobs:
       targets: linux-amd64,linux-arm64
       # Packaging changes exercise real release binaries on both architectures.
       # Update this fixture deliberately; releases use their own tag instead.
-      version: ${{ inputs.version || 'v0.11.2' }}
+      version: ${{ inputs.version || 'v1.5.2' }}
       publish: ${{ inputs.publish == true && inputs.version != '' }}
     secrets: inherit
 
