@@ -87,6 +87,9 @@ struct HubStream {
     uri: String,
     generation: u64,
     size: (u32, u32),
+    /// Target timestamp of the last cached seek so the picture decoder
+    /// starts there even before the UI clock catches up.
+    seek_ms: Option<u32>,
     segments: VecDeque<Arc<VideoSegment>>,
 }
 
@@ -122,6 +125,8 @@ pub struct HubInfo {
     /// Changes with each seek or new stream: drop what was decoded.
     pub key: (u64, u64),
     pub size: (u32, u32),
+    /// Target timestamp of a cached seek (`HubHandle::seek_cached`), if any.
+    pub seek_ms: Option<u32>,
 }
 
 impl VideoHub {
@@ -173,6 +178,7 @@ impl VideoHub {
         Some(HubInfo {
             key: (stream.id, stream.generation),
             size: stream.size,
+            seek_ms: stream.seek_ms,
         })
     }
 
@@ -236,15 +242,17 @@ impl HubHandle {
     pub fn restart(&self) {
         self.with(|stream| {
             stream.generation += 1;
+            stream.seek_ms = None;
             stream.segments.clear();
         });
     }
 
     /// A seek within segments the hub already holds: resets the picture
-    /// decoder to the new clock without discarding cached segments.
-    pub fn seek_cached(&self) {
+    /// decoder to `target_ms` without discarding cached segments.
+    pub fn seek_cached(&self, target_ms: u32) {
         self.with(|stream| {
             stream.generation += 1;
+            stream.seek_ms = Some(target_ms);
         });
     }
 
@@ -726,7 +734,7 @@ impl HlsMedia {
         self.trim_history(target_ms);
         self.skip_until_ms = 0;
         if !preserve_picture && let Some(hub) = &self.hub {
-            hub.seek_cached();
+            hub.seek_cached(target_ms);
         }
         true
     }
@@ -1269,10 +1277,12 @@ mod tests {
         assert_eq!(rate, 44_100);
         assert!(!samples.is_empty());
 
-        // An in-window user seek notifies the hub without dropping segments or re-downloading.
+        // An in-window user seek notifies the hub with its target timestamp
+        // without dropping segments or re-downloading.
         media.seek(1_500);
-        let key_after_seek = hub.info("tidal:video:9").unwrap().key;
-        assert_ne!(key_after_seek, key_before);
+        let info_after_seek = hub.info("tidal:video:9").unwrap();
+        assert_ne!(info_after_seek.key, key_before);
+        assert_eq!(info_after_seek.seek_ms, Some(1_500));
         assert!(hub.segment_at("tidal:video:9", 1_500).is_some());
         let (seeked_at, _, _) = media.next(&cancel).unwrap().expect("local seek audio");
         assert!(

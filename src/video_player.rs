@@ -28,6 +28,8 @@ const AHEAD: usize = 3;
 const HIDDEN_AFTER: Duration = Duration::from_millis(400);
 /// A decoder this far behind the sound starts again where the sound is.
 const BEHIND_MS: u32 = 1_500;
+/// Backward clock jump past already-decoded frames that triggers a decoder reopen.
+const BACKWARD_REOPEN_MS: u32 = 250;
 
 /// Sentinel `painted` timestamp before the video has ever been drawn.
 const NEVER_PAINTED: u64 = u64::MAX;
@@ -207,17 +209,17 @@ fn paint_from(
     }
     let pixels = (rect.width() * ui.ctx().pixels_per_point()).round() as u32;
     shared.target.store(pixels.max(16), Ordering::Relaxed);
-    // A seek away from what is showing: let the new frame stand in.
-    if player
-        .shown_ms
-        .is_some_and(|shown| shown.abs_diff(clock_ms) > BEHIND_MS)
-    {
+    // A seek away from what is showing (or backward past the displayed frame):
+    // let the new frame stand in immediately, even while paused.
+    if player.shown_ms.is_some_and(|shown| {
+        shown.abs_diff(clock_ms) > BEHIND_MS || shown > clock_ms.saturating_add(BACKWARD_REOPEN_MS)
+    }) {
         player.shown_ms = None;
     }
     let next_due = {
         let mut frames = shared.frames();
         let count = due(frames.iter().map(|(time, _)| *time), clock_ms);
-        let take = if count == 0 && player.texture.is_none() {
+        let take = if count == 0 && (player.texture.is_none() || player.shown_ms.is_none()) {
             // Nothing due yet: the first frame stands in until it is.
             usize::from(!frames.is_empty())
         } else {
@@ -328,6 +330,8 @@ struct Open {
     decoder: Option<crate::video_cover::Decoder>,
     path: PathBuf,
     next: u64,
+    /// Presentation timestamp of the most recently decoded frame.
+    decoded_ms: Option<u32>,
     /// Latest skipped late frame while catching up to `clock`.
     late: Option<(u32, Frame)>,
 }
@@ -364,6 +368,7 @@ fn open(
             decoder: Some(decoder),
             path,
             next: 0,
+            decoded_ms: None,
             late: None,
         }),
         Err(error) => {
@@ -377,26 +382,55 @@ fn is_stale(clock: u32, first_frame_ms: u32, end_ms: u32) -> bool {
     clock > end_ms.saturating_add(BEHIND_MS) || clock.saturating_add(BEHIND_MS) < first_frame_ms
 }
 
+/// Whether `clock` moved backward past already-decoded frames by more than
+/// normal lookahead (at least [`BACKWARD_REOPEN_MS`]), requiring a segment reopen.
+fn is_backward_jump(clock: u32, decoded_ms: Option<u32>, fps: f64) -> bool {
+    let lookahead_ms = ((AHEAD as f64 + 1.0) * 1000.0 / fps.max(1.0)).ceil() as u32;
+    let margin = BACKWARD_REOPEN_MS.max(lookahead_ms);
+    decoded_ms.is_some_and(|decoded| decoded > clock.saturating_add(margin))
+}
+
+/// Clock to decode against after a cached seek: while the UI still holds the
+/// pre-seek timestamp `stale`, follow `target`; once `shared_clock` changes,
+/// drop the override and track `shared_clock` directly.
+fn effective_clock(shared_clock: u32, seek_override: &mut Option<(u32, u32)>) -> u32 {
+    if let Some((target, stale)) = *seek_override {
+        if shared_clock != stale {
+            *seek_override = None;
+            shared_clock
+        } else {
+            target
+        }
+    } else {
+        shared_clock
+    }
+}
+
+fn resolve_clock(shared_clock: u32, seek_override: Option<(u32, u32)>) -> u32 {
+    match seek_override {
+        Some((target, stale)) if shared_clock == stale => target,
+        _ => shared_clock,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_frame(
     ctx: &egui::Context,
     hub: &VideoHub,
     uri: &str,
     key: Option<(u64, u64)>,
+    seek_override: Option<(u32, u32)>,
     segment: &VideoSegment,
     shared: &Shared,
     at: u32,
     frame: Frame,
 ) -> bool {
     let valid = || {
+        let clock = resolve_clock(shared.clock.load(Ordering::Relaxed), seek_override);
         !shared.stop.load(Ordering::SeqCst)
             && !shared.hidden()
             && hub.info(uri).map(|info| info.key) == key
-            && !is_stale(
-                shared.clock.load(Ordering::Relaxed),
-                segment.first_frame_ms,
-                segment.end_ms,
-            )
+            && !is_stale(clock, segment.first_frame_ms, segment.end_ms)
     };
     let mut frames = shared.frames();
     while frames.len() >= AHEAD && valid() {
@@ -412,7 +446,7 @@ fn push_frame(
         return false;
     }
     let was_empty = frames.is_empty();
-    let clock = shared.clock.load(Ordering::Relaxed);
+    let clock = resolve_clock(shared.clock.load(Ordering::Relaxed), seek_override);
     frames.push_back((at, frame));
     drop(frames);
     // Only request an immediate UI pass when the queue just became non-empty
@@ -445,6 +479,7 @@ fn run(
 ) {
     let idle = || std::thread::sleep(Duration::from_millis(20));
     let mut key = None;
+    let mut seek_override: Option<(u32, u32)> = None;
     let mut current: Option<Open> = None;
     let mut logged = false;
     while !shared.stop.load(Ordering::SeqCst) {
@@ -461,13 +496,16 @@ fn run(
         };
         if key != Some(info.key) {
             key = Some(info.key);
+            let observed = shared.clock.load(Ordering::Relaxed);
+            seek_override = info.seek_ms.map(|target| (target, observed));
             current = None;
             shared.frames().clear();
         }
-        let clock = shared.clock.load(Ordering::Relaxed);
-        let stale = current
-            .as_ref()
-            .is_some_and(|open| is_stale(clock, open.segment.first_frame_ms, open.segment.end_ms));
+        let clock = effective_clock(shared.clock.load(Ordering::Relaxed), &mut seek_override);
+        let stale = current.as_ref().is_some_and(|open| {
+            is_stale(clock, open.segment.first_frame_ms, open.segment.end_ms)
+                || is_backward_jump(clock, open.decoded_ms, open.segment.fps)
+        });
         if stale {
             current = None;
             shared.frames().clear();
@@ -510,8 +548,10 @@ fn run(
                 let at =
                     segment.first_frame_ms + (open_now.next as f64 * 1000.0 / segment.fps) as u32;
                 open_now.next += 1;
+                open_now.decoded_ms = Some(at);
                 let frame_ms = (1000.0 / segment.fps) as u32;
-                let clock = shared.clock.load(Ordering::Relaxed);
+                let clock =
+                    effective_clock(shared.clock.load(Ordering::Relaxed), &mut seek_override);
                 if at + frame_ms < clock {
                     // Late pre-seek or catch-up frame: skip even when the queue
                     // is empty, retaining only the latest frame in case this
@@ -520,7 +560,17 @@ fn run(
                     continue;
                 }
                 open_now.late = None;
-                push_frame(ctx, hub, uri, key, segment, shared, at, frame);
+                push_frame(
+                    ctx,
+                    hub,
+                    uri,
+                    key,
+                    seek_override,
+                    segment,
+                    shared,
+                    at,
+                    frame,
+                );
             }
             Ok(None) => {
                 let index = open_now.segment.index;
@@ -535,7 +585,17 @@ fn run(
                     None => {
                         if let Some((at, frame)) = open_now.late.take() {
                             let segment = &open_now.segment;
-                            push_frame(ctx, hub, uri, key, segment, shared, at, frame);
+                            push_frame(
+                                ctx,
+                                hub,
+                                uri,
+                                key,
+                                seek_override,
+                                segment,
+                                shared,
+                                at,
+                                frame,
+                            );
                         }
                         idle();
                     }
@@ -710,6 +770,7 @@ mod tests {
                 &hub_w,
                 "tidal:video:99",
                 key,
+                None,
                 &seg_w,
                 &shared_w,
                 1_120,
@@ -734,6 +795,7 @@ mod tests {
             &hub,
             "tidal:video:99",
             new_key,
+            None,
             &segment,
             &shared,
             100,
@@ -746,6 +808,7 @@ mod tests {
             &hub,
             "tidal:video:99",
             new_key,
+            None,
             &segment,
             &shared,
             1_000,
@@ -922,6 +985,7 @@ mod tests {
                 &hub,
                 "tidal:video:repaint",
                 key,
+                None,
                 &segment,
                 &shared,
                 1_040,
@@ -949,6 +1013,7 @@ mod tests {
                 &hub,
                 "tidal:video:repaint",
                 key,
+                None,
                 &segment,
                 &shared,
                 1_080,
@@ -968,6 +1033,7 @@ mod tests {
                 &hub,
                 "tidal:video:repaint",
                 key,
+                None,
                 &segment,
                 &shared,
                 1_000,
@@ -1019,5 +1085,50 @@ mod tests {
         }
         handle2.join().unwrap();
         assert!(!shared2.hidden_wait.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cached_backward_seek_seeds_effective_clock_and_reopens_past_decoded_frames() {
+        let hub = Arc::new(VideoHub::default());
+        let handle = hub.open("tidal:video:seek-cached");
+        let segment = VideoSegment {
+            index: 2,
+            first_frame_ms: 12_000,
+            end_ms: 18_000,
+            fps: 25.0,
+            bytes: Arc::new(Vec::new()),
+        };
+        handle.push(segment);
+
+        // Cached seek records seek_ms while preserving buffered segments.
+        handle.seek_cached(12_500);
+        let info = hub.info("tidal:video:seek-cached").unwrap();
+        assert_eq!(info.seek_ms, Some(12_500));
+        assert!(hub.segment_at("tidal:video:seek-cached", 12_500).is_some());
+
+        // Decoder wakes before the UI updates shared.clock (still stale at 14_000):
+        // effective_clock returns 12_500 until shared.clock changes.
+        let mut seek_override = info.seek_ms.map(|target| (target, 14_000));
+        assert_eq!(effective_clock(14_000, &mut seek_override), 12_500);
+        assert_eq!(seek_override, Some((12_500, 14_000)));
+        assert_eq!(resolve_clock(14_000, seek_override), 12_500);
+
+        // Once UI updates shared.clock to 12_500, the override clears and tracks live clock.
+        assert_eq!(effective_clock(12_500, &mut seek_override), 12_500);
+        assert_eq!(seek_override, None);
+        assert_eq!(effective_clock(12_540, &mut seek_override), 12_540);
+
+        // Backward clock jump > 250 ms behind already-decoded frames triggers reopen,
+        // while normal 3-frame lookahead does not.
+        assert!(!is_backward_jump(14_000, Some(14_120), 25.0));
+        assert!(!is_backward_jump(14_000, Some(14_300), 10.0));
+        assert!(is_backward_jump(12_500, Some(14_000), 25.0));
+        assert!(is_backward_jump(13_700, Some(14_000), 25.0));
+
+        // Full restart clears seek_ms and segments.
+        handle.restart();
+        let after = hub.info("tidal:video:seek-cached").unwrap();
+        assert_eq!(after.seek_ms, None);
+        assert!(hub.segment_at("tidal:video:seek-cached", 12_500).is_none());
     }
 }

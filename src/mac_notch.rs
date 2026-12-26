@@ -1744,7 +1744,7 @@ mod tests {
         assert!(!bold.fontName().to_string().is_empty());
 
         let mtm = unsafe { objc2_foundation::MainThreadMarker::new_unchecked() };
-        let icons = NotchIcons::new(mtm);
+        let icons = NotchIcons::new(mtm).expect("embedded notch icons should rasterize");
         assert!(icons.heart.isTemplate());
         assert!(icons.heart_filled.isTemplate());
         assert!(icons.skip_back.isTemplate());

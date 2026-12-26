@@ -83,6 +83,14 @@ impl AudioSink for Processing {
         self.inner.stop()
     }
 
+    fn drain(&mut self) -> OutputResult<()> {
+        let held = self.limiter.drain();
+        if held.iter().any(|sample| *sample != 0.0) {
+            self.inner.write(Packet::new(self.rate, held))?;
+        }
+        self.inner.drain()
+    }
+
     fn prefer_rate(&mut self, rate: u32) {
         self.inner.prefer_rate(rate);
     }
@@ -313,5 +321,63 @@ mod tests {
         assert_eq!(full_scale(0.25, false), Some(4.0), "a quarter to come");
         assert_eq!(full_scale(1.0, false), Some(1.0), "full volume to come");
         assert_eq!(full_scale(0.0, false), None, "silence has no ceiling");
+    }
+
+    #[test]
+    fn drain_flushes_limiter_tail_before_draining_inner_sink() {
+        struct DrainSink {
+            events: Arc<Mutex<Vec<(&'static str, usize)>>>,
+            samples: Arc<Mutex<Vec<f64>>>,
+        }
+
+        impl AudioSink for DrainSink {
+            fn start(&mut self) -> OutputResult<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> OutputResult<()> {
+                self.events.lock().unwrap().push(("stop", 0));
+                Ok(())
+            }
+            fn drain(&mut self) -> OutputResult<()> {
+                self.events.lock().unwrap().push(("drain", 0));
+                Ok(())
+            }
+            fn write(&mut self, packet: Packet) -> OutputResult<()> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(("write", packet.samples.len()));
+                self.samples
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&packet.samples);
+                Ok(())
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let mut stage = Processing::new(
+            Box::new(DrainSink {
+                events: Arc::clone(&events),
+                samples: Arc::clone(&samples),
+            }),
+            crate::sink::AudioControl::new(crate::sink::DEFAULT_BUFFER_MS),
+            Box::new(crate::sink::Unity),
+            false,
+            crate::eq::shared(),
+        );
+
+        write_level(&mut stage, 0.25);
+        stage.drain().unwrap();
+
+        let events = events.lock().unwrap();
+        // 8 ms limiter look-ahead at 44.1 kHz = 353 stereo frames (706 samples)
+        // flushed right before `drain()`, without calling `stop()`.
+        assert_eq!(*events, [("write", 2048), ("write", 706), ("drain", 0)]);
+        let samples = samples.lock().unwrap();
+        assert_eq!(samples.len(), 2048 + 706);
+        assert!(samples[..706].iter().all(|s| *s == 0.0));
+        assert!(samples[706..].iter().all(|s| *s == 0.25));
     }
 }
