@@ -810,9 +810,11 @@ pub(super) fn tidal_card_marked<'a>(
     cover.more_menu = actions_on_cover.then_some(more_id);
     // What the card shows, for its anchor: TIDAL's card id, the links in
     // its subtitle and whether it is in the collection.
-    let mut shown = card_item(item);
-    shown.saved = app.is_saved(uri);
-    super::plugin_dom::next_card(shown);
+    if super::plugin_dom::on() {
+        let mut shown = card_item(item);
+        shown.saved = app.is_saved(uri);
+        super::plugin_dom::next_card(shown);
+    }
     let card = if detailed {
         let width = widgets::card_width(ui);
         let height = width
@@ -852,16 +854,23 @@ pub(super) fn tidal_card_marked<'a>(
         app.actions.push(Action::Open(page));
     }
     shelf_item_drag_source(ui, app, &card.response, item, uri, title, image);
-    if let Some(more) = &card.more {
+    // A menu is made only while it is open or opens now: a page holds dozens
+    // of cards, drawn every pass.
+    if let Some(more) = &card.more
+        && (more.clicked() || egui::Popup::is_id_open(ui.ctx(), more_id))
+    {
         widgets::menu_popup(more)
             .id(more_id)
             .frame(widgets::menu_frame(&palette))
             .show(|ui| shelf_item_menu(ui, app, item));
     }
-    egui::Popup::context_menu(&card.response)
-        .id(widgets::menu_id(ui, "home-tidal-menu", uri))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| shelf_item_menu(ui, app, item));
+    let menu_id = widgets::menu_id(ui, "home-tidal-menu", uri);
+    if card.response.secondary_clicked() || egui::Popup::is_id_open(ui.ctx(), menu_id) {
+        egui::Popup::context_menu(&card.response)
+            .id(menu_id)
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| shelf_item_menu(ui, app, item));
+    }
 }
 
 pub(super) fn shelf_item_menu(ui: &mut egui::Ui, app: &mut App, item: &ShelfItem) {
