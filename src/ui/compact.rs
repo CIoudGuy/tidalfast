@@ -692,11 +692,12 @@ fn lyrics_panel(app: &mut App, ui: &mut egui::Ui, rect: Rect, now: Option<&NowPl
         message(ui, &gettext(app.locale, "Nothing playing"));
         return;
     };
+    let heard = app.lyrics_position_ms(now);
     let lyrics = match app.shown_lyrics() {
         Loadable::Loaded(Some(lyrics))
             if app.lyrics_uri.as_deref() == Some(now.uri.as_str()) && !lyrics.instrumental =>
         {
-            lyrics.clone()
+            lyrics
         }
         Loadable::Loaded(Some(_)) if app.lyrics_uri.as_deref() == Some(now.uri.as_str()) => {
             message(ui, &gettext(app.locale, "Instrumental"));
@@ -761,38 +762,32 @@ fn lyrics_panel(app: &mut App, ui: &mut egui::Ui, rect: Rect, now: Option<&NowPl
         _ => return,
     };
     let ctx = ui.ctx().clone();
-    let heard = app.lyrics_position_ms(now);
     let active = lyrics.active_line(heard);
     let font = theme::semibold(LYRIC_SIZE);
-    let galleys: Vec<_> = lyrics
-        .lines
-        .iter()
-        .map(|line| {
-            let text = if line.text.is_empty() && lyrics.synced {
-                "\u{266a}"
-            } else {
-                line.text.as_str()
-            };
-            let galley = crate::bidi::layout(
-                ui.painter(),
-                text,
-                font.clone(),
-                Color32::WHITE,
-                panel.width(),
-                usize::MAX,
-                None,
-            );
-            let rtl = galley.job.halign == egui::Align::RIGHT;
-            (galley, rtl)
-        })
-        .collect();
+    let wrap_width = panel.width();
+    let cache_id = Id::new("lyrics-galley-cache-compact");
+    let mut cache = super::lyrics::LyricsGalleyCache::take(&ctx, cache_id);
+    cache.prepare(
+        &ctx,
+        &now.uri,
+        lyrics.synced,
+        lyrics.lines.len(),
+        wrap_width,
+        &font,
+    );
     // The sung line rests a fifth of the way down the panel.
     let rest = panel.top() + panel.height() * 0.2;
-    let mut tops = Vec::with_capacity(galleys.len());
+    let mut tops = Vec::with_capacity(lyrics.lines.len());
     let mut y = 0.0;
-    for (galley, _) in &galleys {
+    for (index, line) in lyrics.lines.iter().enumerate() {
+        let text = if line.text.is_empty() && lyrics.synced {
+            "\u{266a}"
+        } else {
+            line.text.as_str()
+        };
+        let line_height = cache.ensure_height(ui.painter(), index, text, &font, wrap_width);
         tops.push(y);
-        y += galley.size().y + LYRIC_GAP;
+        y += line_height + LYRIC_GAP;
     }
     let scroll_id = Id::new(("compact-lyrics-scroll", &now.uri));
     let target = if lyrics.synced {
@@ -818,12 +813,18 @@ fn lyrics_panel(app: &mut App, ui: &mut egui::Ui, rect: Rect, now: Option<&NowPl
     } else {
         target
     };
-    for (index, (galley, rtl)) in galleys.into_iter().enumerate() {
-        let top = rest + tops[index] - offset;
+    let mut seek = None;
+    for (index, top_y) in tops.into_iter().enumerate() {
+        let Some(galley) = cache.get(index) else {
+            continue;
+        };
+        let top = rest + top_y - offset;
         let height = galley.size().y;
         if top > panel.bottom() || top + height < panel.top() {
             continue;
         }
+        let galley = std::sync::Arc::clone(galley);
+        let rtl = galley.job.halign == egui::Align::RIGHT;
         let sung = !lyrics.synced || active == Some(index);
         let lit = if lyrics.synced {
             crate::motion::progress(
@@ -877,13 +878,17 @@ fn lyrics_panel(app: &mut App, ui: &mut egui::Ui, rect: Rect, now: Option<&NowPl
                 )
                 .clicked()
             {
-                app.actions.push(Action::Seek(at_ms));
+                seek = Some(at_ms);
             }
         }
     }
+    cache.store(&ctx, cache_id);
     // Wake for the next line while playing.
     if now.playing {
-        super::lyrics::wake_for_next_line(&ctx, &lyrics, heard);
+        super::lyrics::wake_for_next_line(&ctx, lyrics, heard);
+    }
+    if let Some(at_ms) = seek {
+        app.actions.push(Action::Seek(at_ms));
     }
 }
 

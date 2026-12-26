@@ -88,6 +88,208 @@ fn blend(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
     egui::Color32::from(egui::Rgba::from(from) * (1.0 - t) + egui::Rgba::from(to) * t)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LyricsCacheKey {
+    uri: String,
+    synced: bool,
+    line_count: usize,
+    width_q: u32,
+    font_q: u32,
+    ppp_bits: u32,
+    font_sig: u64,
+}
+
+#[derive(Clone)]
+struct CachedLyricLine {
+    text_hash: u64,
+    text_len: usize,
+    galley: std::sync::Arc<egui::Galley>,
+    rtl: bool,
+}
+
+/// Per-view cache of wrapped lyric line galleys laid out with
+/// [`egui::Color32::PLACEHOLDER`] so color and opacity animations paint
+/// without re-shaping text every frame.
+#[derive(Clone, Default)]
+pub(super) struct LyricsGalleyCache {
+    key: Option<LyricsCacheKey>,
+    lines: Vec<Option<CachedLyricLine>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LYRICS_SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn hash_lyric_text(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn font_signature(ctx: &egui::Context, font: &egui::FontId) -> u64 {
+    use std::hash::{Hash, Hasher};
+    ctx.fonts(|fonts| {
+        let defs = fonts.definitions();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        font.family.hash(&mut hasher);
+        defs.font_data.len().hash(&mut hasher);
+        if let Some(family) = defs.families.get(&font.family) {
+            family.hash(&mut hasher);
+        }
+        hasher.finish()
+    })
+}
+
+impl LyricsGalleyCache {
+    pub(super) fn take(ctx: &egui::Context, id: egui::Id) -> Self {
+        ctx.data_mut(|d| d.remove_temp::<Self>(id).unwrap_or_default())
+    }
+
+    pub(super) fn store(self, ctx: &egui::Context, id: egui::Id) {
+        ctx.data_mut(|d| d.insert_temp(id, self));
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        ctx: &egui::Context,
+        uri: &str,
+        synced: bool,
+        line_count: usize,
+        wrap_width: f32,
+        font: &egui::FontId,
+    ) {
+        let width_q = (wrap_width * 4.0).round().max(0.0) as u32;
+        let font_q = (font.size * 100.0).round().max(0.0) as u32;
+        let ppp_bits = ctx.pixels_per_point().to_bits();
+        let font_sig = font_signature(ctx, font);
+        let matches = self.key.as_ref().is_some_and(|k| {
+            k.uri == uri
+                && k.synced == synced
+                && k.line_count == line_count
+                && k.width_q == width_q
+                && k.font_q == font_q
+                && k.ppp_bits == ppp_bits
+                && k.font_sig == font_sig
+        });
+        if !matches {
+            self.key = Some(LyricsCacheKey {
+                uri: uri.to_string(),
+                synced,
+                line_count,
+                width_q,
+                font_q,
+                ppp_bits,
+                font_sig,
+            });
+            self.lines.clear();
+            self.lines.resize(line_count, None);
+        }
+    }
+
+    fn ensure_line(
+        &mut self,
+        painter: &egui::Painter,
+        index: usize,
+        text: &str,
+        font: &egui::FontId,
+        wrap_width: f32,
+    ) -> &CachedLyricLine {
+        if index >= self.lines.len() {
+            self.lines.resize(index + 1, None);
+        }
+        let text_hash = hash_lyric_text(text);
+        let text_len = text.len();
+        let hit = self.lines[index]
+            .as_ref()
+            .is_some_and(|c| c.text_hash == text_hash && c.text_len == text_len);
+        if !hit {
+            #[cfg(test)]
+            TEST_LYRICS_SHAPES.with(|c| c.set(c.get() + 1));
+            let rtl = crate::bidi::is_rtl(text);
+            let galley = crate::bidi::layout(
+                painter,
+                text,
+                font.clone(),
+                egui::Color32::PLACEHOLDER,
+                wrap_width,
+                usize::MAX,
+                None,
+            );
+            self.lines[index] = Some(CachedLyricLine {
+                text_hash,
+                text_len,
+                galley,
+                rtl,
+            });
+        }
+        self.lines[index].as_ref().expect("lyric galley populated")
+    }
+
+    pub(super) fn line(
+        &mut self,
+        painter: &egui::Painter,
+        index: usize,
+        text: &str,
+        font: &egui::FontId,
+        wrap_width: f32,
+    ) -> (std::sync::Arc<egui::Galley>, bool) {
+        let slot = self.ensure_line(painter, index, text, font, wrap_width);
+        (std::sync::Arc::clone(&slot.galley), slot.rtl)
+    }
+
+    pub(super) fn ensure_height(
+        &mut self,
+        painter: &egui::Painter,
+        index: usize,
+        text: &str,
+        font: &egui::FontId,
+        wrap_width: f32,
+    ) -> f32 {
+        self.ensure_line(painter, index, text, font, wrap_width)
+            .galley
+            .size()
+            .y
+    }
+
+    pub(super) fn get(&self, index: usize) -> Option<&std::sync::Arc<egui::Galley>> {
+        self.lines
+            .get(index)
+            .and_then(|slot| slot.as_ref())
+            .map(|slot| &slot.galley)
+    }
+}
+
+/// Draws a cached placeholder-colored lyric `galley` at `rect` with `color`,
+/// scaled by `style` around the middle of the reading start edge and faded by
+/// `style.opacity * extra`.
+fn paint_line_colored(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    galley: std::sync::Arc<egui::Galley>,
+    color: egui::Color32,
+    style: lyrics_follow::LineStyle,
+    rtl: bool,
+    extra: f32,
+) {
+    let origin = egui::pos2(
+        if rtl { rect.right() } else { rect.left() },
+        rect.center().y,
+    );
+    let mut shape = egui::Shape::Text(
+        egui::epaint::TextShape::new(crate::bidi::galley_pos(rect, &galley), galley, color)
+            .with_opacity_factor((style.opacity * extra).clamp(0.0, 1.0)),
+    );
+    if style.scale != 1.0 {
+        shape.transform(egui::emath::TSTransform::new(
+            origin.to_vec2() * (1.0 - style.scale),
+            style.scale,
+        ));
+    }
+    ui.painter().add(shape);
+}
+
 pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let fit = super::yielding_panel(
@@ -174,6 +376,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
         );
         return;
     };
+    let heard = app.lyrics_position_ms(&now);
+    let following = app.lyrics_following;
     let lyrics = match app.shown_lyrics() {
         Loadable::NotLoaded | Loadable::Loading => {
             if !app.network_reachable {
@@ -236,17 +440,18 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
             );
             return;
         }
-        Loadable::Loaded(Some(lyrics)) => lyrics.clone(),
+        Loadable::Loaded(Some(lyrics)) => lyrics,
     };
 
-    let heard = app.lyrics_position_ms(&now);
     let active = lyrics.active_line(heard);
     if now.playing {
-        wake_for_next_line(ui.ctx(), &lyrics, heard);
+        wake_for_next_line(ui.ctx(), lyrics, heard);
     }
     let scope = egui::Id::new(("lyrics-panel-follow", &now.uri));
     let height = ui.available_height();
     let mut target = None;
+    let mut seek = None;
+    let synced = lyrics.synced;
     // The line being sung is in the full text colour (white in the dark
     // theme, as in TIDAL) at full size; every other line is quieter and a
     // little smaller, easing between the two as in TIDAL.
@@ -259,6 +464,18 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     }
     let scroll = crate::autoscroll::show(ui, scroll_area, egui::Vec2b::new(false, true), |ui| {
         let origin = ui.cursor().top();
+        let wrap_width = ui.available_width();
+        let font = theme::semibold(LINE_SIZE);
+        let cache_id = egui::Id::new("lyrics-galley-cache-panel");
+        let mut cache = LyricsGalleyCache::take(ui.ctx(), cache_id);
+        cache.prepare(
+            ui.ctx(),
+            &now.uri,
+            lyrics.synced,
+            lyrics.lines.len(),
+            wrap_width,
+            &font,
+        );
         ui.add_space(12.0);
         for (index, line) in lyrics.lines.iter().enumerate() {
             let is_active = active == Some(index);
@@ -268,7 +485,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                 lyrics_follow::LineStyle::settled(true)
             };
             let dim = if lyrics.synced {
-                lyrics_follow::blur_dimming(ui.ctx(), scope, index, active, app.lyrics_following)
+                lyrics_follow::blur_dimming(ui.ctx(), scope, index, active, following)
             } else {
                 1.0
             };
@@ -288,34 +505,25 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 Sense::hover()
             };
-            let rtl = crate::bidi::is_rtl(text);
-            let galley = crate::bidi::layout(
-                ui.painter(),
-                text,
-                theme::semibold(LINE_SIZE),
-                color,
-                ui.available_width(),
-                usize::MAX,
-                None,
-            );
+            let (galley, rtl) = cache.line(ui.painter(), index, text, &font, wrap_width);
             let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y), sense);
+                ui.allocate_exact_size(egui::vec2(wrap_width, galley.size().y), sense);
             if ui.is_rect_visible(rect) {
-                lyrics_follow::paint_line(ui, rect, galley, style, rtl, dim);
+                paint_line_colored(ui, rect, galley, color, style, rtl, dim);
             }
             crate::autoscroll::row(ui, &response);
             if lyrics.synced
                 && response.clicked()
                 && let Some(at_ms) = line.at_ms
             {
-                app.actions.push(Action::Seek(at_ms));
-                app.lyrics_following = true;
+                seek = Some(at_ms);
             }
             if is_active {
                 target = Some(rect.top() - origin - height * SUNG_LINE_AT);
             }
             ui.add_space(LINE_GAP);
         }
+        cache.store(ui.ctx(), cache_id);
         // Before the first line there is nothing to highlight, so the
         // panel sits at the top rather than wherever it was left.
         if lyrics.synced && active.is_none() {
@@ -332,6 +540,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
         // Room for the last line to rise to where a sung line sits.
         ui.add_space((height * (1.0 - SUNG_LINE_AT)).max(60.0));
     });
+    if let Some(at_ms) = seek {
+        app.actions.push(Action::Seek(at_ms));
+        app.lyrics_following = true;
+    }
     crate::autoscroll::lyrics(ui, scroll.id);
     // Scrolling by hand means the reader wants to look elsewhere; the Sync
     // Lyrics button picks the song back up.
@@ -357,7 +569,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
         ui,
         scroll.inner_rect,
         &gettext(app.locale, "Sync Lyrics"),
-        lyrics.synced && !app.lyrics_following,
+        synced && !app.lyrics_following,
     ) {
         app.lyrics_following = true;
     }
@@ -377,6 +589,8 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         );
         return;
     };
+    let heard = app.lyrics_position_ms(&now);
+    let lyrics_following = app.lyrics_following;
     let lyrics = match app.shown_lyrics() {
         Loadable::NotLoaded | Loadable::Loading => {
             if !app.network_reachable {
@@ -439,11 +653,11 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             );
             return;
         }
-        Loadable::Loaded(Some(lyrics)) => lyrics.clone(),
+        Loadable::Loaded(Some(lyrics)) => lyrics,
     };
 
-    let heard = app.lyrics_position_ms(&now);
     let active = lyrics.active_line(heard);
+    let synced = lyrics.synced;
     let viewport = ui.available_rect_before_wrap();
     let scope = egui::Id::new(("fullscreen-lyrics-follow", &now.uri));
     // A drag selecting text is not a scroll by hand.
@@ -458,8 +672,9 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                     && input.pointer.delta().y != 0.0
                     && !selecting_text)
         });
-    let following = app.lyrics_following && !manual_scroll;
+    let following = lyrics_following && !manual_scroll;
     let mut target = None;
+    let mut seek = None;
     // TIDAL: 40 points across a 740-point column.
     let size = (ui.available_width() * 0.054).clamp(28.0, 42.0);
     // All lines keep the same font metrics so highlighting cannot rewrap the
@@ -494,6 +709,18 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         });
     let scroll = scroll_area.show(ui, |ui| {
         let origin = ui.cursor().top();
+        let wrap_width = ui.available_width();
+        let font = theme::bold(size);
+        let cache_id = egui::Id::new("lyrics-galley-cache-fullscreen");
+        let mut cache = LyricsGalleyCache::take(ui.ctx(), cache_id);
+        cache.prepare(
+            ui.ctx(),
+            &now.uri,
+            lyrics.synced,
+            lyrics.lines.len(),
+            wrap_width,
+            &font,
+        );
         // Room for the first line to sit where a sung line sits, and for
         // the last to rise to it.
         let (padding, below) = if lyrics.synced {
@@ -558,7 +785,6 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 1.0
             };
             let color = palette.text;
-            let font = theme::bold(size);
             // A timed line with no words is the band playing on.
             let text = if line.text.is_empty() && lyrics.synced {
                 "\u{266a}"
@@ -583,21 +809,12 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 .as_deref()
                 .and_then(super::plugin_dom::color)
                 .unwrap_or(color);
-            let galley = crate::bidi::layout(
-                ui.painter(),
-                text.as_ref(),
-                font,
-                color,
-                ui.available_width(),
-                usize::MAX,
-                None,
-            );
+            let (galley, rtl) = cache.line(ui.painter(), index, text.as_ref(), &font, wrap_width);
             let center = ui.cursor().top() + galley.size().y * 0.5;
             let edge = ((center - viewport.top()).min(viewport.bottom() - center) / (size * 2.0))
                 .clamp(0.0, 1.0);
-            let rtl = crate::bidi::is_rtl(text.as_ref());
             let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y), sense);
+                ui.allocate_exact_size(egui::vec2(wrap_width, galley.size().y), sense);
             if let Some(key) = line_key.as_deref().filter(|_| selectable) {
                 let at = crate::bidi::galley_pos(rect, &galley);
                 let anchor_x = if rtl { rect.right() } else { rect.left() };
@@ -656,10 +873,11 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 selectable_lines.push((index, rect, key.to_string(), text.to_string(), len));
             }
             if ui.is_rect_visible(rect) {
-                lyrics_follow::paint_line(
+                paint_line_colored(
                     ui,
                     rect,
                     galley,
+                    color,
                     style,
                     rtl,
                     dim * edge * edge * (3.0 - 2.0 * edge),
@@ -669,8 +887,7 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 && response.clicked()
                 && let Some(at_ms) = line.at_ms
             {
-                app.actions.push(Action::Seek(at_ms));
-                app.actions.push(Action::FollowLyrics);
+                seek = Some(at_ms);
             }
             if is_active {
                 target = Some(rect.top() - origin - viewport.height() * SUNG_LINE_AT);
@@ -692,6 +909,7 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.add_space(lyrics_follow::LINE_GAP);
         }
+        cache.store(ui.ctx(), cache_id);
         // Past the first or last selectable line the drag reaches its
         // start or end, as in a browser.
         if let (Some(sel), Some(p)) = (selecting.as_mut(), pointer)
@@ -747,6 +965,13 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.add_space(below.max(60.0));
     });
+    if now.playing {
+        wake_for_next_line(ui.ctx(), lyrics, heard);
+    }
+    if let Some(at_ms) = seek {
+        app.actions.push(Action::Seek(at_ms));
+        app.actions.push(Action::FollowLyrics);
+    }
     // Scrolling by hand means the reader wants to look elsewhere; the Sync
     // Lyrics button picks the song back up.
     let max = (scroll.content_size.y - scroll.inner_rect.height()).max(0.0);
@@ -774,7 +999,7 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         app.actions.push(Action::PauseLyricsFollow);
     }
     let wide_enough = ui.ctx().content_rect().width() >= lyrics_follow::SYNC_MIN_WIDTH;
-    let sync_shown = lyrics.synced && !app.lyrics_following && wide_enough;
+    let sync_shown = synced && !app.lyrics_following && wide_enough;
     let mut sync_clicked = lyrics_follow::sync_button(
         ui,
         viewport,
@@ -807,9 +1032,6 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
     }
     if sync_clicked {
         app.actions.push(Action::FollowLyrics);
-    }
-    if now.playing {
-        wake_for_next_line(ui.ctx(), &lyrics, heard);
     }
 }
 
@@ -1001,6 +1223,111 @@ mod tests {
             has_offline,
             "expected offline state in fullscreen lyrics when unloaded offline"
         );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lyrics_galley_cache_reuses_galleys_and_respects_colors() {
+        let root = crate::paths::unique_test_dir("lyrics-galley-cache");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.palette = theme::Palette::light();
+        app.local.track = Some(crate::tidal_engine::LocalTrack {
+            uri: "tidal:track:101".into(),
+            title: "Song".into(),
+            artists: Vec::new(),
+            album: String::new(),
+            album_artist: None,
+            art_url: None,
+            art_small_url: None,
+            duration_ms: 180_000,
+            album_uri: None,
+            isrc: None,
+            track_number: None,
+            disc_number: None,
+        });
+        app.local.playback = crate::tidal_engine::Playback::Playing;
+        app.lyrics_uri = Some("tidal:track:101".into());
+        app.lyrics = Loadable::Loaded(Some(crate::lyrics::Lyrics {
+            synced: true,
+            lines: vec![
+                crate::lyrics::Line {
+                    at_ms: Some(0),
+                    text: "First line of the song".into(),
+                },
+                crate::lyrics::Line {
+                    at_ms: Some(4_000),
+                    text: "Second line of the song".into(),
+                },
+                crate::lyrics::Line {
+                    at_ms: Some(8_000),
+                    text: "Third line of the song".into(),
+                },
+            ],
+            ..Default::default()
+        }));
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let run_panel = |app: &mut App, width: f32| {
+            TEST_LYRICS_SHAPES.with(|c| c.set(0));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(width, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| contents(app, ui),
+            );
+            out.textures_delta.clear();
+            (TEST_LYRICS_SHAPES.with(std::cell::Cell::get), out.shapes)
+        };
+
+        let (first_shapes, shapes) = run_panel(&mut app, 420.0);
+        assert_eq!(first_shapes, 3);
+        let painted_lines: Vec<_> = shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("line of the song") => {
+                    Some(t.fallback_color)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(painted_lines.len(), 3);
+        for color in painted_lines {
+            assert_ne!(color, egui::Color32::PLACEHOLDER);
+            assert_ne!(color, egui::Color32::WHITE);
+        }
+
+        // Settle ScrollArea if its scrollbar changed width on frame 2, then
+        // verify repeated steady-state frames do zero reshaping.
+        let _ = run_panel(&mut app, 420.0);
+        let (steady_shapes, _) = run_panel(&mut app, 420.0);
+        assert_eq!(steady_shapes, 0);
+
+        // Changing width invalidates and reshapes once, then hits cache again.
+        let (resized_shapes, _) = run_panel(&mut app, 320.0);
+        assert_eq!(resized_shapes, 3);
+        let _ = run_panel(&mut app, 320.0);
+        let (after_resize_shapes, _) = run_panel(&mut app, 320.0);
+        assert_eq!(after_resize_shapes, 0);
+
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
