@@ -474,13 +474,15 @@ impl Envelope {
     fn next_gain(&self) -> f32 {
         let level = self.level.load(Ordering::Relaxed);
         let target = self.target.load(Ordering::Relaxed);
-        let step = self.step.load(Ordering::Relaxed);
-        let next = match level.cmp(&target) {
-            std::cmp::Ordering::Less => level.saturating_add(step).min(target),
-            std::cmp::Ordering::Greater => level.saturating_sub(step).max(target),
-            std::cmp::Ordering::Equal => level,
-        };
-        self.level.store(next, Ordering::Relaxed);
+        if level != target {
+            let step = self.step.load(Ordering::Relaxed);
+            let next = if level < target {
+                level.saturating_add(step).min(target)
+            } else {
+                level.saturating_sub(step).max(target)
+            };
+            self.level.store(next, Ordering::Relaxed);
+        }
         level as f32 / SCALE as f32
     }
 }
@@ -494,6 +496,11 @@ fn fade_frames(sample_rate: u32, length: Duration) -> u32 {
     (u64::from(sample_rate) * length.as_millis() as u64 / 1_000).max(1) as u32
 }
 
+/// Frames consumed per atomic flush to [`Queued::consumed`]. Cuts per-frame
+/// atomic RMWs by 256x while keeping `output_delay` accurate within ~5.8 ms
+/// at 44.1 kHz (and exact whenever a chunk finishes or is dropped).
+const CONSUMED_BATCH: u32 = 256;
+
 /// Applies the shared interruption envelope on rodio's output thread, so it
 /// can smooth audio that was already queued when the user changes track.
 struct TransitionSource {
@@ -506,6 +513,8 @@ struct TransitionSource {
     queued: Arc<Queued>,
     /// Frames of this chunk not yet handed on.
     remaining: u32,
+    /// Consumed frames accumulated locally before flushing to `queued`.
+    consumed_batch: u32,
     channel: usize,
     gain: f32,
     /// The thread that queued this chunk, which may be waiting in `write`
@@ -527,9 +536,19 @@ impl TransitionSource {
             transport,
             queued,
             remaining: frames,
+            consumed_batch: 0,
             channel: 0,
             gain: 1.0,
             writer: thread::current(),
+        }
+    }
+
+    fn flush_consumed(&mut self) {
+        if self.consumed_batch > 0 {
+            let batch = std::mem::take(&mut self.consumed_batch);
+            self.queued
+                .consumed
+                .fetch_add(u64::from(batch), Ordering::Relaxed);
         }
     }
 }
@@ -542,9 +561,12 @@ impl Drop for TransitionSource {
     /// rodio drops a chunk once it has taken it out of the sink's count, so
     /// this is also where a writer waiting for room learns of it.
     fn drop(&mut self) {
-        self.queued
-            .consumed
-            .fetch_add(u64::from(self.remaining), Ordering::Relaxed);
+        let settle = u64::from(self.consumed_batch) + u64::from(self.remaining);
+        self.consumed_batch = 0;
+        self.remaining = 0;
+        if settle > 0 {
+            self.queued.consumed.fetch_add(settle, Ordering::Relaxed);
+        }
         self.queued.drained(&self.writer);
     }
 }
@@ -553,13 +575,21 @@ impl Iterator for TransitionSource {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let sample = self.inner.next()?;
+        let Some(sample) = self.inner.next() else {
+            self.flush_consumed();
+            return None;
+        };
         if self.channel == 0 {
             // Both step every frame. They are independent ramps that happen
             // to share a signal, so a skip during a pause rides them at once.
             self.gain = self.interrupt.next_gain() * self.transport.next_gain();
-            self.remaining = self.remaining.saturating_sub(1);
-            self.queued.consumed.fetch_add(1, Ordering::Relaxed);
+            if self.remaining > 0 {
+                self.remaining -= 1;
+                self.consumed_batch += 1;
+                if self.consumed_batch >= CONSUMED_BATCH {
+                    self.flush_consumed();
+                }
+            }
         }
         self.channel = (self.channel + 1) % NUM_CHANNELS as usize;
         Some(sample * self.gain)
@@ -1340,7 +1370,7 @@ pub(crate) fn above_normal() {}
 
 /// Opts the current thread out of EcoQoS execution-speed throttling.
 #[cfg(windows)]
-fn unthrottle() {
+pub(crate) fn unthrottle() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
         THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
@@ -2239,5 +2269,50 @@ mod tests {
         assert!(control.take_reset());
         // Envelope must already be ramping down toward silence.
         assert_eq!(interrupt.target.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn transition_source_batches_consumed_updates_and_settles_on_exhaustion_or_drop() {
+        let queued = Queued::new();
+        let (interrupt, transport) = wide_open();
+        let total = CONSUMED_BATCH * 2 + 50;
+        let mut source = chunk(total, &interrupt, &transport, &queued);
+
+        // First CONSUMED_BATCH - 1 frames stay batched locally.
+        for _ in 0..((CONSUMED_BATCH - 1) as usize * NUM_CHANNELS as usize) {
+            assert_eq!(source.next(), Some(1.0));
+        }
+        assert_eq!(queued.frames(), u64::from(total));
+
+        // The 256th frame flushes the batch.
+        assert_eq!(source.next(), Some(1.0));
+        assert_eq!(source.next(), Some(1.0));
+        assert_eq!(queued.frames(), u64::from(total - CONSUMED_BATCH));
+
+        // A second full batch flushes cleanly, leaving 50 frames.
+        for _ in 0..(CONSUMED_BATCH as usize * NUM_CHANNELS as usize) {
+            assert_eq!(source.next(), Some(1.0));
+        }
+        assert_eq!(queued.frames(), 50);
+
+        // Partial progress plus drop settles both batched and remaining frames.
+        for _ in 0..(20 * NUM_CHANNELS as usize) {
+            assert_eq!(source.next(), Some(1.0));
+        }
+        assert_eq!(queued.frames(), 50);
+        drop(source);
+        assert_eq!(queued.frames(), 0);
+
+        // Exhausting a sub-batch chunk flushes on `None` even before drop,
+        // and dropping afterward does not double-count.
+        let mut short = chunk(40, &interrupt, &transport, &queued);
+        for _ in 0..(40 * NUM_CHANNELS as usize) {
+            assert_eq!(short.next(), Some(1.0));
+        }
+        assert_eq!(queued.frames(), 40);
+        assert_eq!(short.next(), None);
+        assert_eq!(queued.frames(), 0);
+        drop(short);
+        assert_eq!(queued.frames(), 0);
     }
 }

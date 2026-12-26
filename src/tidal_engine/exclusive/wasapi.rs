@@ -37,8 +37,8 @@ use windows::Win32::System::Com::{
     CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, ResetEvent,
-    WaitForSingleObject,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, GetCurrentThread,
+    ResetEvent, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, WaitForSingleObject,
 };
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, w};
 
@@ -783,7 +783,18 @@ impl Stream {
         let mut task = 0u32;
         // SAFETY: joins this thread to MMCSS's Pro Audio class, undone
         // below on the same thread.
-        let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }.ok();
+        let mmcss = match unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) } {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                log::debug!("exclusive output could not join MMCSS Pro Audio: {error}");
+                // SAFETY: the current thread's pseudo-handle needs no closing,
+                // and raising priority requires no other resources.
+                let _ =
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                None
+            }
+        };
+        crate::sink::unthrottle();
         let mut started = false;
         let stop_reason = loop {
             let action = {
