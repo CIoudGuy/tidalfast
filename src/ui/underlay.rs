@@ -2460,7 +2460,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             let list = g.entry(layer);
             let bounds = ensure_layer_bounds(&mut layer_bounds, list, layer);
             let mut hits: Vec<(usize, Vec<usize>)> = Vec::new();
-            let mut blur_targets: Vec<(Option<usize>, u64)> = vec![(None, 0u64); prepared.len()];
+            let mut blur_targets: Vec<Option<usize>> = vec![None; prepared.len()];
             for (i, c) in list.all_entries().enumerate() {
                 let b = bounds[i];
                 if !b.is_positive() {
@@ -2480,10 +2480,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                     if f.r.expand(2.0).contains_rect(b) && drawn.mine(layer, i, b, f.node) {
                         matched.push(fi);
                         if f.blur >= 0.5 {
-                            let slot = &mut blur_targets[fi];
-                            slot.0 = Some(i);
-                            slot.1 = slot.1.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                                ^ shape_blur_fingerprint(&c.shape, b);
+                            blur_targets[fi] = Some(i);
                         }
                     }
                 }
@@ -2521,7 +2518,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             }
             FILTER.with(|cell| *cell.borrow_mut() = None);
             if gpu_blur {
-                for (fi, (last_idx, content_hash)) in blur_targets.into_iter().enumerate() {
+                for (fi, last_idx) in blur_targets.into_iter().enumerate() {
                     let Some(idx) = last_idx else {
                         continue;
                     };
@@ -2535,7 +2532,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                         f.blur,
                         f.opacity,
                         f.key_hash,
-                        f.style_hash ^ content_hash,
+                        f.style_hash,
                     ) {
                         list.mutate_shape(egui::layers::ShapeIdx(idx), |c| {
                             let orig = std::mem::replace(&mut c.shape, egui::Shape::Noop);
@@ -3173,43 +3170,6 @@ fn build_flush_plan(mut raw: RawFlushData, ctx: &egui::Context, ppp: f32) -> Flu
         drawn: raw.drawn,
         shell_floor: raw.shell_floor,
     }
-}
-
-/// Lightweight fingerprint of a shape inside a `filter: blur(...)` box so
-/// steady-state frames hit the GPU FBO cache while visual changes invalidate.
-fn shape_blur_fingerprint(shape: &egui::Shape, bounds: Rect) -> u64 {
-    let mut h = DefaultHasher::new();
-    bounds.min.x.round().to_bits().hash(&mut h);
-    bounds.min.y.round().to_bits().hash(&mut h);
-    bounds.width().round().to_bits().hash(&mut h);
-    bounds.height().round().to_bits().hash(&mut h);
-    match shape {
-        egui::Shape::Rect(rs) => {
-            1u8.hash(&mut h);
-            rs.fill.to_array().hash(&mut h);
-            rs.stroke.color.to_array().hash(&mut h);
-        }
-        egui::Shape::Circle(cs) => {
-            2u8.hash(&mut h);
-            cs.fill.to_array().hash(&mut h);
-        }
-        egui::Shape::Mesh(m) => {
-            3u8.hash(&mut h);
-            m.vertices.len().hash(&mut h);
-            if let Some(v) = m.vertices.first() {
-                v.color.to_array().hash(&mut h);
-            }
-            if let Some(v) = m.vertices.last() {
-                v.color.to_array().hash(&mut h);
-            }
-        }
-        egui::Shape::Vec(all) => {
-            4u8.hash(&mut h);
-            all.len().hash(&mut h);
-        }
-        _ => 5u8.hash(&mut h),
-    }
-    h.finish()
 }
 
 /// CPU fallback for `filter: blur(sigma)` when OpenGL 3 / GLES 3 is unavailable

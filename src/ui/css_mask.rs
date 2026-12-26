@@ -5,6 +5,8 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use egui::{CornerRadius, Pos2, Rect, Vec2};
@@ -289,17 +291,51 @@ fn resolve_mask_size(
 /// Bounded LRU cache for decoded `mask-image: url(...)` alpha grids.
 const URL_MASK_CACHE_CAP: usize = 32;
 const URL_MASK_MAX_DIM: u32 = 256;
+/// Maximum raw input payload size accepted for a `mask-image: url(...)` mask.
+const MAX_MASK_BYTES: usize = 2 * 1024 * 1024;
+/// Upper bound on base64 text length corresponding to [`MAX_MASK_BYTES`].
+const MAX_MASK_BASE64_LEN: usize = (MAX_MASK_BYTES / 3) * 4 + 4;
+/// Upper bound on percent-encoded payload length corresponding to [`MAX_MASK_BYTES`].
+const MAX_MASK_PERCENT_LEN: usize = MAX_MASK_BYTES * 3;
+/// Maximum raster mask dimensions before downscaling to [`URL_MASK_MAX_DIM`].
+const MAX_RASTER_MASK_DIM: u32 = 4096;
+/// Maximum heap allocation permitted inside the raster image decoder (32 MiB).
+const MAX_RASTER_MASK_ALLOC: u64 = 32 * 1024 * 1024;
+/// Hard per-mesh triangle budget for CPU mask subdivision.
+const MAX_MASK_TRIS: usize = 4096;
 
 thread_local! {
-    static URL_MASK_CACHE: RefCell<Vec<(String, Option<UrlMask>)>> =
+    static URL_MASK_CACHE: RefCell<Vec<(u64, Option<UrlMask>)>> =
         const { RefCell::new(Vec::new()) };
 }
 
-fn percent_decode(s: &str) -> Vec<u8> {
+fn hash_mask_url(url: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    url.len().hash(&mut h);
+    url.hash(&mut h);
+    h.finish()
+}
+
+fn allowed_mask_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !css::safe_uri(trimmed) {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let has_ci = |prefix: &[u8]| {
+        bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+    };
+    has_ci(b"data:") || has_ci(b"https://")
+}
+
+fn percent_decode_bounded(s: &str, max_bytes: usize) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
     let mut i = 0;
     while i < bytes.len() {
+        if out.len() >= max_bytes {
+            return None;
+        }
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             let hex = |b: u8| match b {
                 b'0'..=b'9' => Some(b - b'0'),
@@ -316,7 +352,7 @@ fn percent_decode(s: &str) -> Vec<u8> {
         out.push(bytes[i]);
         i += 1;
     }
-    out
+    Some(out)
 }
 
 fn looks_like_svg(bytes: &[u8]) -> bool {
@@ -328,6 +364,9 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
 }
 
 fn decode_url_mask_bytes(mime_svg: bool, bytes: &[u8]) -> Option<UrlMask> {
+    if bytes.is_empty() || bytes.len() > MAX_MASK_BYTES {
+        return None;
+    }
     if mime_svg || looks_like_svg(bytes) {
         let color_img = egui_extras::image::load_svg_bytes_with_size(
             bytes,
@@ -350,7 +389,15 @@ fn decode_url_mask_bytes(mime_svg: bool, bytes: &[u8]) -> Option<UrlMask> {
             alpha: Arc::from(alpha),
         });
     }
-    let img = image::load_from_memory(bytes).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_RASTER_MASK_DIM);
+    limits.max_image_height = Some(MAX_RASTER_MASK_DIM);
+    limits.max_alloc = Some(MAX_RASTER_MASK_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     let (w, h) = (img.width().max(1), img.height().max(1));
     let rgba = if w > URL_MASK_MAX_DIM || h > URL_MASK_MAX_DIM {
         let scale = URL_MASK_MAX_DIM as f32 / w.max(h) as f32;
@@ -375,12 +422,14 @@ fn decode_url_mask_bytes(mime_svg: bool, bytes: &[u8]) -> Option<UrlMask> {
 }
 
 fn load_url_mask(ctx: Option<&egui::Context>, url: &str) -> Option<UrlMask> {
-    if !css::safe_uri(url) {
+    let url = url.trim();
+    if !allowed_mask_url(url) {
         return None;
     }
+    let key = hash_mask_url(url);
     let cached = URL_MASK_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(pos) = cache.iter().position(|(k, _)| k == url) {
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
             let entry = cache.remove(pos);
             let val = entry.1.clone();
             cache.push(entry);
@@ -392,18 +441,31 @@ fn load_url_mask(ctx: Option<&egui::Context>, url: &str) -> Option<UrlMask> {
     if let Some(hit) = cached {
         return hit;
     }
-    let (decoded, cache_result) = if let Some(rest) = url.strip_prefix("data:") {
+    let is_data = url.len() >= 5 && url.as_bytes()[..5].eq_ignore_ascii_case(b"data:");
+    let (decoded, cache_result) = if is_data {
+        let rest = &url[5..];
         let parsed = (|| -> Option<UrlMask> {
             let (meta, payload) = rest.split_once(',')?;
             let meta_low = meta.to_ascii_lowercase();
             let is_svg = meta_low.contains("image/svg+xml");
             let bytes = if meta_low.ends_with(";base64") {
+                let trimmed = payload.trim();
+                if trimmed.len() > MAX_MASK_BASE64_LEN {
+                    return None;
+                }
                 use base64::Engine as _;
-                base64::engine::general_purpose::STANDARD
-                    .decode(payload.trim())
-                    .ok()?
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(trimmed)
+                    .ok()?;
+                if decoded.len() > MAX_MASK_BYTES {
+                    return None;
+                }
+                decoded
             } else {
-                percent_decode(payload)
+                if payload.len() > MAX_MASK_PERCENT_LEN {
+                    return None;
+                }
+                percent_decode_bounded(payload, MAX_MASK_BYTES)?
             };
             decode_url_mask_bytes(is_svg, &bytes)
         })();
@@ -411,8 +473,12 @@ fn load_url_mask(ctx: Option<&egui::Context>, url: &str) -> Option<UrlMask> {
     } else if let Some(ctx) = ctx {
         match ctx.try_load_bytes(url) {
             Ok(egui::load::BytesPoll::Ready { bytes, .. }) => {
-                let is_svg = url.to_ascii_lowercase().ends_with(".svg");
-                (decode_url_mask_bytes(is_svg, &bytes), true)
+                if bytes.len() > MAX_MASK_BYTES {
+                    (None, true)
+                } else {
+                    let is_svg = url.to_ascii_lowercase().ends_with(".svg");
+                    (decode_url_mask_bytes(is_svg, &bytes), true)
+                }
             }
             _ => (None, false),
         }
@@ -425,7 +491,7 @@ fn load_url_mask(ctx: Option<&egui::Context>, url: &str) -> Option<UrlMask> {
             if cache.len() >= URL_MASK_CACHE_CAP {
                 cache.remove(0);
             }
-            cache.push((url.to_string(), decoded.clone()));
+            cache.push((key, decoded.clone()));
         });
     }
     decoded
@@ -543,27 +609,70 @@ fn subdivide_tri(
     tri: [egui::epaint::Vertex; 3],
     depth: u8,
     max_edge_sq: f32,
+    extra_budget: &mut usize,
     out: &mut Vec<[egui::epaint::Vertex; 3]>,
 ) {
     let d01 = tri[0].pos.distance_sq(tri[1].pos);
     let d12 = tri[1].pos.distance_sq(tri[2].pos);
     let d20 = tri[2].pos.distance_sq(tri[0].pos);
-    if depth == 0 || (d01 <= max_edge_sq && d12 <= max_edge_sq && d20 <= max_edge_sq) {
+    if depth == 0
+        || *extra_budget < 3
+        || (d01 <= max_edge_sq && d12 <= max_edge_sq && d20 <= max_edge_sq)
+    {
         out.push(tri);
         return;
     }
+    *extra_budget -= 3;
     let m01 = mid_vertex(tri[0], tri[1]);
     let m12 = mid_vertex(tri[1], tri[2]);
     let m20 = mid_vertex(tri[2], tri[0]);
-    subdivide_tri([tri[0], m01, m20], depth - 1, max_edge_sq, out);
-    subdivide_tri([m01, tri[1], m12], depth - 1, max_edge_sq, out);
-    subdivide_tri([m20, m12, tri[2]], depth - 1, max_edge_sq, out);
-    subdivide_tri([m01, m12, m20], depth - 1, max_edge_sq, out);
+    subdivide_tri(
+        [tri[0], m01, m20],
+        depth - 1,
+        max_edge_sq,
+        extra_budget,
+        out,
+    );
+    subdivide_tri(
+        [m01, tri[1], m12],
+        depth - 1,
+        max_edge_sq,
+        extra_budget,
+        out,
+    );
+    subdivide_tri(
+        [m20, m12, tri[2]],
+        depth - 1,
+        max_edge_sq,
+        extra_budget,
+        out,
+    );
+    subdivide_tri([m01, m12, m20], depth - 1, max_edge_sq, extra_budget, out);
+}
+
+fn mask_subdivision_depth(base_tris: usize) -> u8 {
+    if base_tris.saturating_mul(256) <= MAX_MASK_TRIS {
+        4
+    } else if base_tris.saturating_mul(64) <= MAX_MASK_TRIS {
+        3
+    } else if base_tris.saturating_mul(16) <= MAX_MASK_TRIS {
+        2
+    } else if base_tris.saturating_mul(4) <= MAX_MASK_TRIS {
+        1
+    } else {
+        0
+    }
 }
 
 fn mask_mesh_composite(mesh: &egui::Mesh, mask: &CompositeMask) -> egui::Mesh {
     const MAX_EDGE_SQ: f32 = 12.0 * 12.0;
-    let mut tris = Vec::with_capacity(mesh.indices.len() / 3);
+    let base_tris = mesh.indices.len() / 3;
+    if base_tris == 0 {
+        return egui::Mesh::with_texture(mesh.texture_id);
+    }
+    let max_depth = mask_subdivision_depth(base_tris);
+    let mut extra_budget = MAX_MASK_TRIS.saturating_sub(base_tris);
+    let mut tris = Vec::with_capacity(base_tris.min(MAX_MASK_TRIS));
     for c in mesh.indices.as_chunks::<3>().0 {
         let (Some(&a), Some(&b), Some(&d)) = (
             mesh.vertices.get(c[0] as usize),
@@ -572,7 +681,13 @@ fn mask_mesh_composite(mesh: &egui::Mesh, mask: &CompositeMask) -> egui::Mesh {
         ) else {
             continue;
         };
-        subdivide_tri([a, b, d], 4, MAX_EDGE_SQ, &mut tris);
+        subdivide_tri(
+            [a, b, d],
+            max_depth,
+            MAX_EDGE_SQ,
+            &mut extra_budget,
+            &mut tris,
+        );
     }
     let mut out = egui::Mesh::with_texture(mesh.texture_id);
     out.vertices.reserve(tris.len() * 3);
@@ -749,5 +864,72 @@ mod tests {
         .expect("SVG data URL mask must decode");
         assert!(m.alpha_at(Pos2::new(20.0, 50.0)) > 0.9);
         assert!(m.alpha_at(Pos2::new(80.0, 50.0)) < 0.1);
+    }
+
+    #[test]
+    fn url_mask_rejects_oversized_payloads_and_cleartext_http() {
+        assert!(!allowed_mask_url("http://example.com/mask.png"));
+        assert!(!allowed_mask_url("HTTP://example.com/mask.png"));
+        assert!(!allowed_mask_url("file:///etc/passwd"));
+        assert!(allowed_mask_url("https://example.com/mask.png"));
+        assert!(allowed_mask_url("data:image/svg+xml,<svg/>"));
+        assert!(load_url_mask(None, "http://example.com/mask.png").is_none());
+
+        // Oversized raw bytes rejected before SVG/raster decode.
+        let oversized_raw = vec![b'a'; MAX_MASK_BYTES + 1];
+        assert!(decode_url_mask_bytes(false, &oversized_raw).is_none());
+        assert!(decode_url_mask_bytes(true, &oversized_raw).is_none());
+
+        // Oversized base64 data URL rejected before base64 decoding.
+        let mut big_b64 = String::with_capacity(MAX_MASK_BASE64_LEN + 64);
+        big_b64.push_str("data:image/png;base64,");
+        big_b64.extend(std::iter::repeat_n('A', MAX_MASK_BASE64_LEN + 8));
+        assert!(load_url_mask(None, &big_b64).is_none());
+
+        // Oversized percent-encoded data URL rejected before allocation.
+        let mut big_svg = String::with_capacity(MAX_MASK_BYTES + 64);
+        big_svg.push_str("data:image/svg+xml,<svg>");
+        big_svg.extend(std::iter::repeat_n(' ', MAX_MASK_BYTES + 16));
+        big_svg.push_str("</svg>");
+        assert!(load_url_mask(None, &big_svg).is_none());
+    }
+
+    #[test]
+    fn mask_mesh_composite_enforces_triangle_budget() {
+        let host = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0));
+        let vars = BTreeMap::new();
+        let mask = parse_mask(
+            None,
+            host,
+            "linear-gradient(to right, rgba(0,0,0,0.2), rgba(0,0,0,1))",
+            None,
+            None,
+            None,
+            None,
+            &vars,
+            14.0,
+            [1280.0, 800.0],
+        )
+        .expect("gradient mask");
+
+        // Build a 200-triangle mesh (100 quads across 400x400) that would explode
+        // to 51,200 triangles at unconditional depth 4.
+        let mut mesh = egui::Mesh::default();
+        for i in 0..100 {
+            let y0 = i as f32 * 4.0;
+            let y1 = y0 + 4.0;
+            mesh.add_colored_rect(
+                Rect::from_min_max(Pos2::new(0.0, y0), Pos2::new(400.0, y1)),
+                egui::Color32::WHITE,
+            );
+        }
+        assert_eq!(mesh.indices.len() / 3, 200);
+        let masked = mask_mesh_composite(&mesh, &mask);
+        let out_tris = masked.indices.len() / 3;
+        assert!(out_tris > 0, "masked mesh must keep visible triangles");
+        assert!(
+            out_tris <= MAX_MASK_TRIS,
+            "triangle count {out_tris} exceeded budget {MAX_MASK_TRIS}"
+        );
     }
 }
