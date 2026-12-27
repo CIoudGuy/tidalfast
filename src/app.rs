@@ -4902,15 +4902,18 @@ impl App {
         }
 
         // The spinner appears once background work outlasts the quiet
-        // spell, even when nothing else repaints by then.
-        if let Some(remaining) = self
-            .background_work_since()
-            .into_iter()
-            .flatten()
-            .map(|since| since.elapsed())
-            .filter(|elapsed| *elapsed < BACKGROUND_QUIET)
-            .map(|elapsed| BACKGROUND_QUIET - elapsed)
-            .min()
+        // spell, even when nothing else repaints by then. Nobody sees it in a
+        // window that does not show, and showing one draws it anyway.
+        if !self.window_hidden
+            && !self.window_unseen
+            && let Some(remaining) = self
+                .background_work_since()
+                .into_iter()
+                .flatten()
+                .map(|since| since.elapsed())
+                .filter(|elapsed| *elapsed < BACKGROUND_QUIET)
+                .map(|elapsed| BACKGROUND_QUIET - elapsed)
+                .min()
         {
             ctx.request_repaint_after(remaining);
         }
@@ -26318,6 +26321,10 @@ mod tests {
         let shown = pass(&mut app, 3.0, false).unwrap();
         assert!(shown < Duration::from_millis(40), "showing: {shown:?}");
         let budget = app.budget;
+        // An update check still running wakes nothing either: its spinner
+        // would turn for nobody.
+        app.update_checking = true;
+        app.last_update_check = Some(Instant::now());
         let covered = pass(&mut app, 4.0, true).unwrap();
         assert!(
             covered > Duration::from_secs(2)
