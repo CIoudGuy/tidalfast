@@ -156,7 +156,12 @@ fn record_dot_button(
 
 fn profile_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&StudioHome>) {
     let palette = app.palette;
-    let (bg, fg) = profile_tint(&palette, home);
+    // The profile's colour and counts wait for TIDAL's answer rather than
+    // standing in as a colour and zeros it would then replace.
+    let (bg, fg) = match home {
+        Some(_) => profile_tint(&palette, home),
+        None => (card_surface(&palette), palette.text),
+    };
     let secondary = fg.gamma_multiply(0.75);
     let (rect, card_resp) = ui.allocate_exact_size(vec2(width, CARD_HEIGHT), Sense::click());
     card_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Profile"));
@@ -216,31 +221,30 @@ fn profile_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stud
             Some(app.backend.art()),
         );
 
-        let (followers, following) = home
-            .map(|h| (h.followers, h.following))
-            .or_else(|| {
-                app.user_id()
-                    .and_then(|id| app.profiles.get(id))
-                    .and_then(|p| p.get())
-                    .map(|p| {
-                        (
-                            u64::from(p.followers.unwrap_or(0)),
-                            u64::from(p.following.unwrap_or(0)),
-                        )
-                    })
-            })
-            .unwrap_or((0, 0));
-        let subtitle = format!(
-            "{} · {} following",
-            ngettext(
-                app.locale,
-                "{count} follower",
-                "{count} followers",
-                u32::try_from(followers).unwrap_or(u32::MAX)
+        let counts = home.map(|h| (h.followers, h.following)).or_else(|| {
+            app.user_id()
+                .and_then(|id| app.profiles.get(id))
+                .and_then(|p| p.get())
+                .map(|p| {
+                    (
+                        u64::from(p.followers.unwrap_or(0)),
+                        u64::from(p.following.unwrap_or(0)),
+                    )
+                })
+        });
+        let subtitle = counts.map_or_else(String::new, |(followers, following)| {
+            format!(
+                "{} · {} following",
+                ngettext(
+                    app.locale,
+                    "{count} follower",
+                    "{count} followers",
+                    u32::try_from(followers).unwrap_or(u32::MAX)
+                )
+                .replace("{count}", &util::format_compact_count(followers)),
+                util::format_compact_count(following),
             )
-            .replace("{count}", &util::format_compact_count(followers)),
-            util::format_compact_count(following),
-        );
+        });
         let text_w = (rect.width() - CARD_PAD * 2.0).max(40.0);
         let name_galley = widgets::ellipsized(ui, &name, theme::bold(17.0), fg, text_w, 1);
         let sub_galley =
@@ -479,11 +483,12 @@ fn insights_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stu
         pos2(rect.right() - CARD_PAD - CIRCLE_BTN, rect.top() + CARD_PAD),
         Vec2::splat(CIRCLE_BTN),
     );
-    let streams = home.map_or(0, |h| h.streams_28d);
-    let subtitle = format!(
-        "{} streams in the last 28 days",
-        util::format_compact_count(streams)
-    );
+    let subtitle = home.map_or_else(String::new, |h| {
+        format!(
+            "{} streams in the last 28 days",
+            util::format_compact_count(h.streams_28d)
+        )
+    });
 
     if ui.is_rect_visible(rect) {
         let fill = if card_resp.hovered() {
@@ -515,8 +520,14 @@ fn insights_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stu
             pos2(rect.left() + 4.0, rect.bottom() - 78.0),
             pos2(rect.right() - 4.0, rect.bottom() - 10.0),
         );
-        let series = home.map(|h| h.streams_28d_series.as_slice()).unwrap_or(&[]);
-        paint_sparkline(ui.painter(), chart_rect, series, palette.text);
+        if let Some(home) = home {
+            paint_sparkline(
+                ui.painter(),
+                chart_rect,
+                &home.streams_28d_series,
+                palette.text,
+            );
+        }
     }
 
     let btn_fill = if palette.dark {

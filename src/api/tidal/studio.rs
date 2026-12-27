@@ -575,15 +575,25 @@ impl TidalClient {
             .query("filter[subject]", subject)
             .query("deviceType", "DESKTOP")
             .query("systemType", "DESKTOP")
+            .query("clientVersion", super::CLIENT_VERSION)
             .query("locale", "en-us")
             .query("include", include)
     }
 
     pub async fn studio_home(&self, user_id: u64, artist_id: Option<u64>) -> Result<StudioHome> {
         let subject = format!("users:{user_id}");
-        let raw: Value = self
-            .get(self.studio_home_call(&subject, HOME_INCLUDE))
-            .await?;
+        // The profile and the streams have requests of their own, made below,
+        // so this one failing leaves them on the page.
+        let (raw, failed) = match self
+            .get::<Value>(self.studio_home_call(&subject, HOME_INCLUDE))
+            .await
+        {
+            Ok(raw) => (raw, None),
+            Err(error) => {
+                log::warn!("Studio's home page did not load: {error}");
+                (Value::Null, Some(error))
+            }
+        };
         let doc = Document::new(&raw);
         let inc = raw["included"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let mut home = inc
@@ -643,18 +653,26 @@ impl TidalClient {
             && aid != 0
         {
             home.artist_id = aid;
-            if let Ok(profile) = self.studio_profile(aid).await {
-                merge_artist_profile(&mut home, profile);
+            match self.studio_profile(aid).await {
+                Ok(profile) => merge_artist_profile(&mut home, profile),
+                Err(error) => log::warn!("Studio's profile did not load: {error}"),
             }
-            if home.streams_28d_series.is_empty()
-                && let Ok(reports) = self.artist_insights(aid).await
-                && let Some(r28) = reports
-                    .into_iter()
-                    .find(|r| r.range == InsightsRange::Days28)
-            {
-                home.streams_28d = r28.total_streams;
-                home.streams_28d_series = r28.series;
+            if home.streams_28d_series.is_empty() {
+                match self.artist_insights(aid).await {
+                    Ok(reports) => {
+                        if let Some(r28) = reports
+                            .into_iter()
+                            .find(|r| r.range == InsightsRange::Days28)
+                        {
+                            home.streams_28d = r28.total_streams;
+                            home.streams_28d_series = r28.series;
+                        }
+                    }
+                    Err(error) => log::warn!("Studio's streams did not load: {error}"),
+                }
             }
+        } else if let Some(error) = failed {
+            return Err(error);
         }
         Ok(home)
     }
