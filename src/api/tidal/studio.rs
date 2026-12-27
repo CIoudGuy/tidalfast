@@ -421,6 +421,36 @@ fn parse_insight(entry: &Value) -> Option<InsightsReport> {
     })
 }
 
+/// The Upload tile of Studio's page: how many albums, and the first four
+/// covers in the tile's own order, which `included` does not follow.
+fn parse_music_tile(root: &Value) -> (u64, Vec<String>) {
+    let doc = Document::new(root);
+    let included = root["included"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let Some(tile) = included
+        .iter()
+        .find(|e| e["type"].as_str() == Some("studioHomeMusicTiles"))
+    else {
+        return (0, Vec::new());
+    };
+    let albums: Vec<_> = doc
+        .related(tile, "items")
+        .into_iter()
+        .filter(|e| e["type"].as_str() == Some("albums"))
+        .collect();
+    let count = tile["attributes"]["contentCounts"]["albums"]
+        .as_u64()
+        .unwrap_or(albums.len() as u64);
+    let covers = albums
+        .into_iter()
+        .filter_map(|album| artwork_href(doc.related(album, "coverArt").first()?, 320))
+        .take(4)
+        .collect();
+    (count, covers)
+}
+
 fn parse_insights_doc(root: &Value) -> Vec<InsightsReport> {
     let mut out: Vec<_> = Document::new(root)
         .data()
@@ -575,15 +605,25 @@ impl TidalClient {
             .query("filter[subject]", subject)
             .query("deviceType", "DESKTOP")
             .query("systemType", "DESKTOP")
+            .query("clientVersion", super::CLIENT_VERSION)
             .query("locale", "en-us")
             .query("include", include)
     }
 
     pub async fn studio_home(&self, user_id: u64, artist_id: Option<u64>) -> Result<StudioHome> {
         let subject = format!("users:{user_id}");
-        let raw: Value = self
-            .get(self.studio_home_call(&subject, HOME_INCLUDE))
-            .await?;
+        // The profile and the streams have requests of their own, made below,
+        // so this one failing leaves them on the page.
+        let (raw, failed) = match self
+            .get::<Value>(self.studio_home_call(&subject, HOME_INCLUDE))
+            .await
+        {
+            Ok(raw) => (raw, None),
+            Err(error) => {
+                log::warn!("Studio's home page did not load: {error}");
+                (Value::Null, Some(error))
+            }
+        };
         let doc = Document::new(&raw);
         let inc = raw["included"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let mut home = inc
@@ -603,19 +643,9 @@ impl TidalClient {
             .studio_home_call(&subject, HOME_MUSIC_INCLUDE)
             .query("includeLinkage", "subject");
         if let Ok(music) = self.get::<Value>(mcall).await {
-            let mdoc = Document::new(&music);
-            for e in music["included"].as_array().into_iter().flatten() {
-                if e["type"].as_str() != Some("albums") {
-                    continue;
-                }
-                home.upload_album_count += 1;
-                if home.upload_preview_covers.len() < 4
-                    && let Some(art) = mdoc.related(e, "coverArt").first()
-                    && let Some(url) = artwork_href(art, 320)
-                {
-                    home.upload_preview_covers.push(url);
-                }
-            }
+            let (count, covers) = parse_music_tile(&music);
+            home.upload_album_count = count;
+            home.upload_preview_covers = covers;
         }
         if home.upload_album_count == 0
             && let Ok(page) = self.upload_albums(None).await
@@ -643,18 +673,26 @@ impl TidalClient {
             && aid != 0
         {
             home.artist_id = aid;
-            if let Ok(profile) = self.studio_profile(aid).await {
-                merge_artist_profile(&mut home, profile);
+            match self.studio_profile(aid).await {
+                Ok(profile) => merge_artist_profile(&mut home, profile),
+                Err(error) => log::warn!("Studio's profile did not load: {error}"),
             }
-            if home.streams_28d_series.is_empty()
-                && let Ok(reports) = self.artist_insights(aid).await
-                && let Some(r28) = reports
-                    .into_iter()
-                    .find(|r| r.range == InsightsRange::Days28)
-            {
-                home.streams_28d = r28.total_streams;
-                home.streams_28d_series = r28.series;
+            if home.streams_28d_series.is_empty() {
+                match self.artist_insights(aid).await {
+                    Ok(reports) => {
+                        if let Some(r28) = reports
+                            .into_iter()
+                            .find(|r| r.range == InsightsRange::Days28)
+                        {
+                            home.streams_28d = r28.total_streams;
+                            home.streams_28d_series = r28.series;
+                        }
+                    }
+                    Err(error) => log::warn!("Studio's streams did not load: {error}"),
+                }
             }
+        } else if let Some(error) = failed {
+            return Err(error);
         }
         Ok(home)
     }
@@ -1014,6 +1052,22 @@ mod tests {
         let serialized = bare_links.to_external_links_json();
         assert_eq!(serialized.len(), 1);
         assert_eq!(serialized[0]["href"], "https://artist.example.com");
+    }
+
+    #[test]
+    fn the_upload_tile_keeps_its_own_order_and_count() {
+        let album = |id: &str| json!({"id": id, "type": "albums", "relationships": {"coverArt": {"data": [{"id": id, "type": "artworks"}]}}});
+        let art = |id: &str| json!({"id": id, "type": "artworks", "attributes": {"files": [{"href": format!("https://img/{id}"), "meta": {"width": 320, "height": 320}}]}});
+        let item = |id: &str| json!({"id": id, "type": "albums"});
+        let root = json!({"data": [], "included": [
+            album("old"), album("new"), art("old"), art("new"),
+            {"id": "t", "type": "studioHomeMusicTiles", "attributes": {"contentCounts": {"albums": 10}},
+             "relationships": {"items": {"data": [item("new"), item("old")]}}},
+        ]});
+        let (count, covers) = parse_music_tile(&root);
+        assert_eq!(count, 10);
+        assert_eq!(covers, ["https://img/new", "https://img/old"]);
+        assert_eq!(parse_music_tile(&Value::Null), (0, Vec::new()));
     }
 
     #[test]
