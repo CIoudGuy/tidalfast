@@ -416,6 +416,8 @@ pub struct App {
     /// What the app may spend on drawing and polling, from the power state
     /// and the window's; worked out in each logic pass.
     pub budget: crate::power::Budget,
+    /// When a window that went away gives the memory back.
+    rest: crate::power::Rest,
     /// Whether the desktop asks for less motion.
     pub motion: crate::motion::Motion,
     pub window_hidden: bool,
@@ -1276,6 +1278,7 @@ impl App {
             reachable: true,
             playback_activity: None,
             budget: crate::power::Budget::default(),
+            rest: crate::power::Rest::default(),
             motion: crate::motion::Motion::default(),
             window_hidden: false,
             window_unseen: false,
@@ -15560,6 +15563,11 @@ impl App {
             self.budget = budget;
             self.power
                 .set_background(budget == crate::power::Budget::Background);
+        }
+        match self.rest.due(shown, Instant::now()) {
+            Some(Duration::ZERO) => crate::power::give_memory_back(),
+            Some(left) => ctx.request_repaint_after(left),
+            None => {}
         }
         // A window other windows fully cover draws for nobody: widgets get
         // the drawing budget of a hidden one, while polling, power and
