@@ -39,7 +39,7 @@
     <td><b>Offline mode</b><br>Download albums, playlists, and mixes. Zero network offline.</td>
   </tr>
   <tr>
-    <td><b>TIDAL Upload</b><br>Upload audio files and manage titles, covers, and tracks.</td>
+    <td><b>Studio & Upload</b><br>Studio hub, in-app Profile editing, Upload folders, mic recording, and Insights.</td>
     <td><b>Activity & scrobbling</b><br>My Activity stats, plus native Last.fm and ListenBrainz.</td>
     <td><b>TidaLuna plugins</b><br>Optional runtime (off by default) and 51 catalogue themes.</td>
   </tr>

@@ -9,7 +9,7 @@ Compatibility status of TidaLuna store plugins and catalogue themes running thro
 | Store plugins | 78 | 9 | 9 | 6 | 1 | 3 | 106 |
 | Catalogue themes | 51 | 0 | 0 | 0 | 0 | 0 | 51 |
 
-Store badges ("Not supported", "Partly supported", "Needs your permission") come from `COMPAT` in `src/luna/mod.rs` (checked by `luna::compat_label_tests`). `LastFM` is refused (`luna::UNSUPPORTED`) because it reads TIDAL's web-bundle Last.fm credentials; use Tidalfast's built-in Last.fm / ListenBrainz scrobbling under **Settings > Playback** instead.
+Store badges ("Not supported", "Partly supported", "Needs your permission") come from `COMPAT` in `src/luna/mod.rs` (checked by `luna::compat_label_tests`). `LastFM` is refused (`luna::UNSUPPORTED`) because it reads TIDAL's web-bundle Last.fm credentials; use Tidalfast's built-in Last.fm / ListenBrainz scrobbling under **Settings > General > Connect** instead.
 
 ## Status key
 
@@ -25,7 +25,7 @@ Store badges ("Not supported", "Partly supported", "Needs your permission") come
 | Plugin | Store | Status | Notes |
 | --- | --- | --- | --- |
 | DiscordRPC | Inrixia/luna-plugins | Live | Discord IPC presence + bundled llhttp WebAssembly |
-| ListenBrainz | Inrixia/luna-plugins | Live | Native ListenBrainz also built in under Settings > Playback |
+| ListenBrainz | Inrixia/luna-plugins | Live | Native ListenBrainz also built in under Settings > General > Connect |
 | NoBuffer | Inrixia/luna-plugins | Live | Stall detection + host-drained CDN kick without audio prompt |
 | PersistSettings | Inrixia/luna-plugins | Live | Prompts before switching exclusive mode |
 | RealMAX | Inrixia/luna-plugins | Live | Replaces playback queue items with Max quality versions |

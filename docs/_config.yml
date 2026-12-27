@@ -1,6 +1,6 @@
 title: Tidalfast
-tidalfast_version: "1.5.2"
-description: A fast, lightweight, native TIDAL client for Linux and Windows.
+tidalfast_version: "1.5.3"
+description: A fast, lightweight, native TIDAL client for Windows, Linux, and macOS.
 lang: en-US
 timezone: Europe/Berlin
 url: https://cioudguy.github.io/tidalfast
@@ -60,9 +60,9 @@ jekyll_vitepress:
   llms:
     title: Tidalfast
     description: >-
-      Documentation for a native TIDAL client for Linux
-      and Windows. It covers lossless playback, your TIDAL library, plugins,
-      and the now-playing view.
+      Documentation for a native TIDAL client for Windows, Linux,
+      and macOS. It covers lossless playback, your TIDAL library, Studio,
+      plugins, and the now-playing view.
     full: true
     details: >-
       Covers installation, sign-in, everyday use, plugins, and settings.

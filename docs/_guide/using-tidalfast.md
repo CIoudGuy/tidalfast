@@ -13,7 +13,7 @@ nav_order: 3
 
 ## Scrobbling
 
-Off by default under **Settings > Playback > Scrobbling**:
+Off by default under **Settings > General > Connect**:
 
 - **Last.fm:** save your API key and shared secret, then click **Connect**.
 - **ListenBrainz (free):** paste your user token (or custom server URL like Maloja/Koito) and click **Connect**.
@@ -23,7 +23,7 @@ Off by default under **Settings > Playback > Scrobbling**:
 
 - **Videos & modes:** Unprotected videos up to 1080p in queue or **My Collection > Videos**, Compact mode (`Ctrl+Shift+M`), resizable PiP, and fullscreen (`F11`).
 - **Playlists & drag-and-drop:** Multi-select (`Ctrl`/`Shift`-click, `Ctrl+A`), copy/cut/paste track links (`Ctrl+C`/`X`/`V`), `Delete` to remove, drag songs onto playlists or Favourites, `Shift`+wheel for horizontal shelves.
-- **Upload & My Activity:** Drop audio onto **Upload** to edit releases. **My Activity** shows monthly TIDAL Top Artists and local stats (Today through All Time, charts, artwork across tabs, Import/Export/Clear).
+- **Studio, Upload & My Activity:** Use **Studio** for in-app Profile editing (Color theme, Avatar/Banner/Logo, Bio, Social links), Upload folders and mic recording, and Insights charts. **My Activity** shows monthly TIDAL Top Artists and local stats (Today through All Time, charts, artwork across tabs, Import/Export/Clear).
 - **Offline mode:** Download albums, playlists, and mixes in the background; toggle **Settings > Downloads > Offline mode** for zero-network playback.
 
 ## Bit-perfect audio and Equalizer

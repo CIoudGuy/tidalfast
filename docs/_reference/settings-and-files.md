@@ -37,6 +37,7 @@ Signing out removes the TIDAL grant and account-scoped caches (`playlists/`, `li
 | `resampler_quality` | `system` | `system`, `standard`, `high`, or `best` |
 | `normalisation` / `gapless` / `autoplay` | `false` / `true` / `true` | ReplayGain, gapless playback, autoplay |
 | `allow_explicit` / `allow_ai` | `true` / `false` | Filter explicit or AI-labelled tracks |
+| `alphanumeric_keys` | `true` | Display track keys in Camelot alphanumeric format |
 | `eq_on`, `eq_mode`, `eq_crossfeed`, `eq_per_device` | `false`, `graphic`, `off`, `false` | EQ, BS2B crossfeed, per-device profiles |
 | `theme` / `language` / `accent_from_art` | `dark` / `system` / `true` | Appearance and language |
 | `custom_titlebar` / `keep_playing_when_closed` | `false` / `false` | Custom title bar and tray behaviour |
