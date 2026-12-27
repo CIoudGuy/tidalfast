@@ -25,7 +25,7 @@ Measured on Windows 11 (release build, `--features demo`, off-screen window):
 - **No click stutter on animated themes:** clicks invalidate only `:active`-matched CSS rules instead of recascading the whole page, and the runtime yields smoothly to due `requestAnimationFrame` callbacks under input bursts.
 - **Fewer idle wakeups and lighter frames:** skips redundant window wakeups, does less per-frame work on Home/sidebar/pages, blurs cover previews at half resolution, caches font hinting across sizes, and bypasses accessibility bookkeeping when no screen reader is active.
 - **Hybrid-CPU and laptop efficiency:** audio output threads opt out of EcoQoS throttling while background video/worker threads steer to efficiency cores on Windows and macOS laptops; animations and plugin loops pause when minimized or covered.
-- **Memory given back while away:** on Windows, ten seconds after the window is minimized or closed to the tray, the memory it held goes back to the system; what the app uses again returns as it is needed.
+- **Memory given back while away:** on Windows, ten seconds after the window is minimized or closed to the tray, and every five minutes while it stays away, the memory it held goes back to the system; what the app uses again returns as it is needed.
 - **Fast animated themes and plugins:** static vs animated layer splitting, cached gradient meshes and keyframes, copy-on-write overlays, blank/identical canvas frame skipping, and O(1) audio cache indexing.
 - **Bounded memory:** artwork textures, lyrics, audio buffers, and plugin caches are capped cleanly across long sessions.
 

@@ -52,32 +52,33 @@ pub fn playback_needs_activity(local: &LocalState) -> bool {
 /// How long the window is away before its memory is given back, so that one
 /// minimised by mistake or for a moment keeps it.
 const REST_AFTER: Duration = Duration::from_secs(10);
+/// How often it is given back again while the window stays away: each song
+/// that plays takes a little more.
+const REST_AGAIN: Duration = Duration::from_secs(300);
 
-/// Gives the memory back to the system once while no window shows (minimised
-/// or closed to the tray; one that others cover may show again at any
-/// moment). The pages stay the app's: those it uses again, as playback does
-/// at once, come back as they are touched.
+/// Gives the memory back to the system while no window shows (minimised or
+/// closed to the tray; one that others cover may show again at any moment).
+/// The pages stay the app's: those it uses again, as playback does at once,
+/// come back as they are touched.
 #[derive(Debug, Default)]
 pub struct Rest {
-    away_since: Option<Instant>,
-    given_back: bool,
+    /// When the memory is next given back, while the window is away.
+    next: Option<Instant>,
 }
 
 impl Rest {
     /// Called every logic pass. How long until the memory is due to be given
-    /// back: zero when that is now, once each time the window goes away, and
-    /// `None` while there is nothing to wait for.
+    /// back: zero when that is now, and `None` while a window shows.
     pub fn due(&mut self, shown: bool, now: Instant) -> Option<Duration> {
         if shown {
-            *self = Self::default();
+            self.next = None;
             return None;
         }
-        if self.given_back {
-            return None;
+        let next = self.next.get_or_insert(now + REST_AFTER);
+        let left = next.saturating_duration_since(now);
+        if left.is_zero() {
+            *next = now + REST_AGAIN;
         }
-        let since = *self.away_since.get_or_insert(now);
-        let left = REST_AFTER.saturating_sub(now.saturating_duration_since(since));
-        self.given_back = left.is_zero();
         Some(left)
     }
 }
@@ -88,10 +89,32 @@ impl Rest {
 pub fn give_memory_back() {
     use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let before = working_set_mb();
     // SAFETY: the handle stands for this process and needs no closing.
     if unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } == 0 {
-        log::debug!("memory not given back: {}", std::io::Error::last_os_error());
+        let error = std::io::Error::last_os_error();
+        log::debug!("memory not given back: {error}");
+        return;
     }
+    let after = working_set_mb();
+    log::info!("window away: memory in use from {before} to {after} MB");
+}
+
+/// The memory this process has in use, shared parts included.
+#[cfg(windows)]
+fn working_set_mb() -> usize {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: the counters are plain numbers, and `size` is their size.
+    let counters = unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size);
+        counters
+    };
+    counters.WorkingSetSize / (1024 * 1024)
 }
 
 /// Other systems have no such call.
@@ -103,19 +126,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn memory_is_given_back_once_each_time_the_window_goes_away() {
+    fn memory_is_given_back_now_and_then_while_the_window_is_away() {
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
+        let secs = |secs| Some(Duration::from_secs(secs));
         let mut rest = Rest::default();
         assert_eq!(rest.due(true, at(0)), None, "shown");
         assert_eq!(rest.due(false, at(1)), Some(REST_AFTER));
-        assert_eq!(rest.due(false, at(5)), Some(Duration::from_secs(6)));
+        assert_eq!(rest.due(false, at(5)), secs(6));
         assert_eq!(rest.due(true, at(6)), None, "back before it was due");
         assert_eq!(rest.due(false, at(20)), Some(REST_AFTER), "counts again");
-        assert_eq!(rest.due(false, at(31)), Some(Duration::ZERO), "now");
-        assert_eq!(rest.due(false, at(32)), None, "only once");
-        assert_eq!(rest.due(true, at(40)), None);
-        assert_eq!(rest.due(false, at(41)), Some(REST_AFTER), "next time");
+        assert_eq!(rest.due(false, at(31)), secs(0), "now");
+        assert_eq!(rest.due(false, at(32)), secs(299), "not at every pass");
+        assert_eq!(rest.due(false, at(331)), secs(0), "and again");
+        assert_eq!(rest.due(false, at(332)), secs(299));
+        assert_eq!(rest.due(true, at(340)), None);
+        assert_eq!(rest.due(false, at(341)), Some(REST_AFTER), "next time");
     }
 
     #[test]
