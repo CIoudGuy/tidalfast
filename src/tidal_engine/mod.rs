@@ -4030,20 +4030,19 @@ mod video_safety_tests {
 
         struct BlockingContextCatalog {
             song_url: String,
-            entered: Mutex<bool>,
-            release: Mutex<bool>,
+            state: Mutex<(bool, bool)>,
             changed: Condvar,
         }
 
         impl Catalog for BlockingContextCatalog {
             fn context_tracks(&self, _: &str) -> Result<Vec<LocalTrack>> {
-                *lock(&self.entered) = true;
+                let mut state = lock(&self.state);
+                state.0 = true;
                 self.changed.notify_all();
-                let mut released = lock(&self.release);
-                while !*released {
-                    released = self
+                while !state.1 {
+                    state = self
                         .changed
-                        .wait(released)
+                        .wait(state)
                         .unwrap_or_else(PoisonError::into_inner);
                 }
                 Ok(vec![local_track("tidal:track:2")])
@@ -4092,8 +4091,7 @@ mod video_safety_tests {
         let song = tests::serve(wav(decode::RATE, 4.0), None);
         let catalog = Arc::new(BlockingContextCatalog {
             song_url: song.url.clone(),
-            entered: Mutex::new(false),
-            release: Mutex::new(false),
+            state: Mutex::new((false, false)),
             changed: Condvar::new(),
         });
         let (sender, states) = mpsc::channel();
@@ -4171,17 +4169,17 @@ mod video_safety_tests {
             }))
             .unwrap();
         let entered_deadline = Instant::now() + Duration::from_secs(3);
-        let mut entered = lock(&catalog.entered);
-        while !*entered {
+        let mut state = lock(&catalog.state);
+        while !state.0 {
             let left = entered_deadline.saturating_duration_since(Instant::now());
             assert!(!left.is_zero(), "context_tracks was never called");
-            entered = catalog
+            state = catalog
                 .changed
-                .wait_timeout(entered, left)
+                .wait_timeout(state, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        drop(entered);
+        drop(state);
 
         engine.command(PlayerCommand::Pause).unwrap();
         let stop_deadline = Instant::now() + Duration::from_secs(3);
@@ -4195,7 +4193,7 @@ mod video_safety_tests {
         );
 
         // Release context load; track 2 settles into Paused without restarting the sink.
-        *lock(&catalog.release) = true;
+        lock(&catalog.state).1 = true;
         catalog.changed.notify_all();
         wait_state(&states, |s| {
             !s.loading
