@@ -151,6 +151,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [translating](docs/_reference/translatin
 - Fonts: [Hanken Grotesk](https://github.com/marcologous/hanken-grotesk), [Inter](https://github.com/rsms/inter), [Noto Emoji](https://github.com/googlefonts/noto-emoji) (OFL-1.1). Icons: [Lucide](https://lucide.dev) (ISC).
 - Turkish translation by Barış Berke Çetin. Runtime OpenH264 by Cisco Systems, Inc. outside Windows. Crates: [THIRD-PARTY.md](THIRD-PARTY.md).
 
+Tidalfast was developed with the help of AI coding tools.
+
 ## License
 
 [MIT](LICENSE). TIDAL is a trademark of its owner; Tidalfast is not affiliated with or endorsed by TIDAL.
