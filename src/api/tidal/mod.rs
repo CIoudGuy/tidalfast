@@ -3962,7 +3962,7 @@ fn search_results(raw: RawSearch) -> SearchResults {
 fn saved_tracks_page(page: RawPage<Wrapped<RawTrack>>, limit: u32) -> Page<SavedTrack> {
     page.map(limit, |wrapped| SavedTrack {
         added_at: wrapped.created,
-        track: wrapped.item.map(convert::track).unwrap_or_default(),
+        track: wrapped.item.map(convert::track).unwrap_or_default().into(),
     })
     .retain_items(|saved| saved.track.id.is_some())
 }
@@ -3997,7 +3997,7 @@ fn playlist_entry_track(wrapped: Wrapped<RawTrack>) -> Option<Track> {
 fn playlist_items_page(page: RawPage<Wrapped<RawTrack>>, limit: u32) -> Page<PlaylistItem> {
     page.map(limit, |wrapped| {
         let created = wrapped.created.clone();
-        let track = playlist_entry_track(wrapped).map(PlayableItem::Track);
+        let track = playlist_entry_track(wrapped).map(PlayableItem::from);
         PlaylistItem {
             added_at: created,
             added_by: None,

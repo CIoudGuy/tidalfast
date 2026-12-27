@@ -988,7 +988,7 @@ fn playable_from_top_entry(app: &App, entry: &TopEntry, art_url: Option<&str>) -
     if let Some(cached) = app.cached_item(&entry.uri) {
         let mut track = cached.clone();
         fill_track_art(&mut track, art_url);
-        return PlayableItem::Track(track);
+        return PlayableItem::Track(track.into());
     }
     let id = crate::util::uri_id(&entry.uri).map(str::to_string);
     let artists = if !entry.artists.is_empty() {
@@ -1029,15 +1029,18 @@ fn playable_from_top_entry(app: &App, entry: &TopEntry, art_url: Option<&str>) -
     } else {
         None
     };
-    PlayableItem::Track(Track {
-        id,
-        name: entry.name.clone(),
-        uri: entry.uri.clone(),
-        duration_ms: entry.duration_ms,
-        artists,
-        album,
-        ..Default::default()
-    })
+    PlayableItem::Track(
+        Track {
+            id,
+            name: entry.name.clone(),
+            uri: entry.uri.clone(),
+            duration_ms: entry.duration_ms,
+            artists,
+            album,
+            ..Default::default()
+        }
+        .into(),
+    )
 }
 
 fn playable_from_recent(app: &App, item: &RecentListen, art_url: Option<&str>) -> PlayableItem {
@@ -1046,7 +1049,7 @@ fn playable_from_recent(app: &App, item: &RecentListen, art_url: Option<&str>) -
     if let Some(cached) = app.cached_item(&uri) {
         let mut track = cached.clone();
         fill_track_art(&mut track, art_url);
-        return PlayableItem::Track(track);
+        return PlayableItem::Track(track.into());
     }
     let album = if !item.album_id.is_empty() || !item.album_name.is_empty() || art_url.is_some() {
         let images = art_url
@@ -1073,15 +1076,18 @@ fn playable_from_recent(app: &App, item: &RecentListen, art_url: Option<&str>) -
     } else {
         None
     };
-    PlayableItem::Track(Track {
-        id: (!item.track_id.is_empty()).then(|| item.track_id.clone()),
-        name: item.track_name.clone(),
-        uri,
-        duration_ms: item.duration_ms,
-        artists: artist_refs_from_pairs(&item.artists),
-        album,
-        ..Default::default()
-    })
+    PlayableItem::Track(
+        Track {
+            id: (!item.track_id.is_empty()).then(|| item.track_id.clone()),
+            name: item.track_name.clone(),
+            uri,
+            duration_ms: item.duration_ms,
+            artists: artist_refs_from_pairs(&item.artists),
+            album,
+            ..Default::default()
+        }
+        .into(),
+    )
 }
 
 fn top_list(

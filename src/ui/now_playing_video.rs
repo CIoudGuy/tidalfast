@@ -279,7 +279,7 @@ fn similar_row(app: &mut App, ui: &mut egui::Ui, video: &Video, list: &[Video], 
     widgets::track_drag_source(
         ui,
         &response,
-        &crate::api::models::PlayableItem::Track(video.as_track()),
+        &crate::api::models::PlayableItem::Track(video.as_track().into()),
         pick_image(&video.images, 160),
     );
     response.widget_info(|| {

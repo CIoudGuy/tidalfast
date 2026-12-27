@@ -1487,7 +1487,7 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
     let now = app.now_playing();
     let is_active = now.as_ref().is_some_and(|n| n.uri == song.uri);
     let is_playing = is_active && now.as_ref().is_some_and(|n| n.playing);
-    let item = PlayableItem::Track(song.clone());
+    let item = PlayableItem::Track(song.clone().into());
     widgets::track_drag_source(ui, &response, &item, song.image(80));
     if response.hovered() {
         ui.painter().rect_filled(

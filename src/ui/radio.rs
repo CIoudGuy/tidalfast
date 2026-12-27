@@ -134,7 +134,7 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui, seed: &str) {
                 .and_then(|page| page.songs.get())
                 .into_iter()
                 .flatten()
-                .map(|track| (PlayableItem::Track(track.clone()), None, None))
+                .map(|track| (PlayableItem::Track(track.clone().into()), None, None))
                 .collect();
             remember_table_items(app, key.clone(), generation, generation, names, rows)
         }
@@ -256,7 +256,7 @@ pub fn mix(app: &mut App, ui: &mut egui::Ui, id: &str) {
                     page.tracks
                         .items
                         .iter()
-                        .map(|track| (PlayableItem::Track(track.clone()), None, None))
+                        .map(|track| (PlayableItem::Track(track.clone().into()), None, None))
                         .collect()
                 })
                 .unwrap_or_default();

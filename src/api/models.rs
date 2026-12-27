@@ -616,11 +616,18 @@ impl Playlist {
     }
 }
 
-/// A song, as returned wherever TIDAL lists playable items.
+/// A song, as returned wherever TIDAL lists playable items. Copies share it: a
+/// page's list, the rows made of it and the queue then hold a song once.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum PlayableItem {
-    Track(Track),
+    Track(std::sync::Arc<Track>),
+}
+
+impl From<Track> for PlayableItem {
+    fn from(track: Track) -> Self {
+        Self::Track(track.into())
+    }
 }
 
 impl PlayableItem {
@@ -693,7 +700,7 @@ impl PlaylistItem {
 pub struct SavedTrack {
     #[serde(default)]
     pub added_at: Option<String>,
-    pub track: Track,
+    pub track: std::sync::Arc<Track>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

@@ -589,7 +589,7 @@ impl App {
                 .filter_map(|it| it.item.as_ref().or(it.track.as_ref()))
                 .map(|p| {
                     let PlayableItem::Track(t) = p;
-                    t
+                    t.as_ref()
                 })
                 .collect(),
             _ => return None,
@@ -945,7 +945,7 @@ impl App {
             .flat_map(|q| q.queue.iter())
             .filter_map(|item| {
                 let PlayableItem::Track(track) = item;
-                media_id_kind(&track.uri).map(|(id, kind)| ((id.to_string(), kind), track))
+                media_id_kind(&track.uri).map(|(id, kind)| ((id.to_string(), kind), track.as_ref()))
             })
             .collect();
         queue
@@ -2295,7 +2295,7 @@ impl App {
             .filter_map(|it| it.item.as_ref().or(it.track.as_ref()))
             .map(|p| {
                 let PlayableItem::Track(t) = p;
-                t
+                t.as_ref()
             })
             .find(is)
             .cloned()
@@ -2316,7 +2316,7 @@ impl App {
                 uri: uri.clone(),
                 ..Track::default()
             });
-        PlayableItem::Track(track)
+        PlayableItem::Track(track.into())
     }
 
     /// The actions that carry out a plugin's command.
@@ -2811,12 +2811,15 @@ mod tests {
 
         // More rows loaded: the longer list is given at once.
         let row = PlaylistItem {
-            item: Some(PlayableItem::Track(Track {
-                id: Some("987654".into()),
-                uri: "tidal:track:987654".into(),
-                name: "One more".into(),
-                ..Track::default()
-            })),
+            item: Some(PlayableItem::Track(
+                Track {
+                    id: Some("987654".into()),
+                    uri: "tidal:track:987654".into(),
+                    name: "One more".into(),
+                    ..Track::default()
+                }
+                .into(),
+            )),
             ..PlaylistItem::default()
         };
         app.playlist_pages
@@ -2853,13 +2856,16 @@ mod tests {
         use std::cell::Cell;
         let mut app = app("plugin-queue-shared");
         let song = |n: usize| {
-            PlayableItem::Track(Track {
-                id: Some(n.to_string()),
-                name: format!("Song {n}"),
-                uri: format!("tidal:track:{n}"),
-                duration_ms: 100_000 + n as u32,
-                ..Track::default()
-            })
+            PlayableItem::Track(
+                Track {
+                    id: Some(n.to_string()),
+                    name: format!("Song {n}"),
+                    uri: format!("tidal:track:{n}"),
+                    duration_ms: 100_000 + n as u32,
+                    ..Track::default()
+                }
+                .into(),
+            )
         };
         let queue = |playing: usize, next: std::ops::Range<usize>| {
             Loadable::Loaded(crate::api::models::Queue {
@@ -3572,9 +3578,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        let players_copy = PlayableItem::Track(crate::backend::track_from_local(
-            &crate::api::tidal_catalog::local_track(row.clone()),
-        ));
+        let players_copy = PlayableItem::Track(
+            crate::backend::track_from_local(&crate::api::tidal_catalog::local_track(row.clone()))
+                .into(),
+        );
         app.queue = crate::model::Loadable::Loaded(crate::api::models::Queue {
             currently_playing: None,
             queue: vec![players_copy],
@@ -3583,7 +3590,7 @@ mod tests {
         let Some(Action::InsertInQueue { items, .. }) = actions.first() else {
             panic!("{actions:?}");
         };
-        assert_eq!(items.as_slice(), [PlayableItem::Track(row)]);
+        assert_eq!(items.as_slice(), [PlayableItem::Track(row.into())]);
         app.backend.shutdown();
     }
 
@@ -3624,7 +3631,7 @@ mod tests {
         let Some(Action::InsertInQueue { items, .. }) = actions.first() else {
             panic!("{actions:?}");
         };
-        assert_eq!(items[0], PlayableItem::Track(song("7")));
+        assert_eq!(items[0], PlayableItem::Track(song("7").into()));
         let ctx = egui::Context::default();
         for action in actions {
             app.apply(action, &ctx);
@@ -3641,8 +3648,8 @@ mod tests {
         assert_eq!(
             rows.as_slice(),
             [
-                PlayableItem::Track(song("7")),
-                PlayableItem::Track(song("8"))
+                PlayableItem::Track(song("7").into()),
+                PlayableItem::Track(song("8").into())
             ]
         );
         app.backend.shutdown();
@@ -3684,7 +3691,7 @@ mod tests {
             uri: "tidal:track:7".into(),
             ..Track::default()
         };
-        let song = PlayableItem::Track(track.clone());
+        let song = PlayableItem::Track(track.clone().into());
         assert_eq!(app.row_title(&song), "Song");
         app.retitle_tracks(vec![("7".into(), "노래".into()), ("8".into(), "x".into())]);
         assert_eq!(app.row_title(&song), "노래");
@@ -3748,13 +3755,16 @@ mod tests {
     fn the_queues_songs_are_in_the_store_with_their_lengths() {
         let mut app = app("plugin-queue-items");
         let song = |id: &str, ms: u32| {
-            PlayableItem::Track(Track {
-                id: Some(id.into()),
-                name: format!("Song {id}"),
-                uri: format!("tidal:track:{id}"),
-                duration_ms: ms,
-                ..Track::default()
-            })
+            PlayableItem::Track(
+                Track {
+                    id: Some(id.into()),
+                    name: format!("Song {id}"),
+                    uri: format!("tidal:track:{id}"),
+                    duration_ms: ms,
+                    ..Track::default()
+                }
+                .into(),
+            )
         };
         app.queue = Loadable::Loaded(crate::api::models::Queue {
             currently_playing: Some(song("1", 100_000)),
@@ -3872,13 +3882,16 @@ for (const t of ["playbackControls/SET_PLAYBACK_STATE", "playbackControls/SEEK",
         app.plugins.luna = Some(luna);
 
         let song = |n: usize| {
-            PlayableItem::Track(Track {
-                id: Some(n.to_string()),
-                name: format!("Song {n}"),
-                uri: format!("tidal:track:{n}"),
-                duration_ms: 200_000,
-                ..Track::default()
-            })
+            PlayableItem::Track(
+                Track {
+                    id: Some(n.to_string()),
+                    name: format!("Song {n}"),
+                    uri: format!("tidal:track:{n}"),
+                    duration_ms: 200_000,
+                    ..Track::default()
+                }
+                .into(),
+            )
         };
         let queue = |playing: usize, next: std::ops::Range<usize>| {
             Loadable::Loaded(crate::api::models::Queue {

@@ -86,7 +86,7 @@ impl App {
             return item;
         }
         match self.known_item(item.uri()) {
-            Some(track) if detail(&track) > have => PlayableItem::Track(track),
+            Some(track) if detail(&track) > have => PlayableItem::Track(track.into()),
             _ => item,
         }
     }
@@ -141,13 +141,13 @@ impl App {
         if let Loadable::Loaded(queue) = &mut self.queue {
             for row in queue.currently_playing.iter_mut().chain(&mut queue.queue) {
                 if fuller(row) {
-                    *row = PlayableItem::Track(track.clone());
+                    *row = PlayableItem::Track(track.clone().into());
                 }
             }
         }
         for addition in &mut self.pending_queue_adds {
             if fuller(&addition.item) {
-                addition.item = PlayableItem::Track(track.clone());
+                addition.item = PlayableItem::Track(track.clone().into());
             }
         }
     }
@@ -203,7 +203,7 @@ impl App {
                         .as_ref()
                         .is_none_or(|item| detail(track_of(item)) < FULL)
                 {
-                    let known = self.known_item(row.uri()).map(PlayableItem::Track);
+                    let known = self.known_item(row.uri()).map(PlayableItem::from);
                     if known.as_ref().is_some_and(|known| {
                         fuller
                             .as_ref()
@@ -341,7 +341,7 @@ impl App {
                     .chain(self.home_tabs.values())
                     .flat_map(|page| shelves(page.get().map(|shelves| shelves.as_slice()))),
             );
-        let liked = paged(&self.library.liked).map(|saved| &saved.track);
+        let liked = paged(&self.library.liked).map(|saved| saved.track.as_ref());
         // TIDAL's plays, and the list on show with the plays made here.
         let recents = self
             .recents

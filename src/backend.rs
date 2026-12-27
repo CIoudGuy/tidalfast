@@ -4591,7 +4591,7 @@ pub fn track_from_local(track: &LocalTrack) -> Track {
 }
 
 fn playable(track: &LocalTrack) -> PlayableItem {
-    PlayableItem::Track(track_from_local(track))
+    PlayableItem::Track(track_from_local(track).into())
 }
 
 /// The songs kept offline, as rows, with their sizes.
@@ -5928,10 +5928,13 @@ mod playlist_cache_tests {
         ));
         let path = root.join("playlist.json");
         let row = |uri: &str| PlaylistItem {
-            item: Some(PlayableItem::Track(Track {
-                uri: uri.into(),
-                ..Track::default()
-            })),
+            item: Some(PlayableItem::Track(
+                Track {
+                    uri: uri.into(),
+                    ..Track::default()
+                }
+                .into(),
+            )),
             ..PlaylistItem::default()
         };
         let first = vec![row("tidal:track:one"), PlaylistItem::default()];
@@ -6222,12 +6225,15 @@ mod playlist_cache_tests {
             std::thread::current().id()
         ));
         let path = root.join("playlist.json");
-        let song = PlayableItem::Track(Track {
-            uri: "tidal:track:duplicate".into(),
-            name: "Song with \"quotes\", newlines\nand 日本語".into(),
-            is_playable: Some(false),
-            ..Track::default()
-        });
+        let song = PlayableItem::Track(
+            Track {
+                uri: "tidal:track:duplicate".into(),
+                name: "Song with \"quotes\", newlines\nand 日本語".into(),
+                is_playable: Some(false),
+                ..Track::default()
+            }
+            .into(),
+        );
         let rows = [
             PlaylistItem {
                 item: Some(song.clone()),

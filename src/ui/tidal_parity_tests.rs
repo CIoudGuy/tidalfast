@@ -363,7 +363,7 @@ fn logout_confirmation_escape_backdrop_cancel_and_confirm() {
 #[test]
 fn track_menu_shows_credits_for_any_numeric_track_and_hides_non_numeric() {
     let mut h = Harness::new("parity-track-credits-menu");
-    let numeric_other = PlayableItem::Track(sample_track("987654", "Any Other Song"));
+    let numeric_other = PlayableItem::Track(sample_track("987654", "Any Other Song").into());
     h.run_ui(vec![], |app, ui| {
         crate::ui::widgets::item_menu(ui, app, &numeric_other, None, None);
     });
@@ -379,24 +379,30 @@ fn track_menu_shows_credits_for_any_numeric_track_and_hides_non_numeric() {
     );
 
     // Non-numeric demo/local track (not playing) hides Credits cleanly.
-    let local_track = PlayableItem::Track(Track {
-        uri: "tidal:track:local-demo".into(),
-        id: None,
-        name: "Local File".into(),
-        ..Default::default()
-    });
+    let local_track = PlayableItem::Track(
+        Track {
+            uri: "tidal:track:local-demo".into(),
+            id: None,
+            name: "Local File".into(),
+            ..Default::default()
+        }
+        .into(),
+    );
     h.run_ui(vec![], |app, ui| {
         crate::ui::widgets::item_menu(ui, app, &local_track, None, None);
     });
     assert!(h.button_center("Credits").is_none());
 
     // Video URI item hides Credits cleanly.
-    let video = PlayableItem::Track(Track {
-        uri: "tidal:video:12345".into(),
-        id: Some("12345".into()),
-        name: "Music Video".into(),
-        ..Default::default()
-    });
+    let video = PlayableItem::Track(
+        Track {
+            uri: "tidal:video:12345".into(),
+            id: Some("12345".into()),
+            name: "Music Video".into(),
+            ..Default::default()
+        }
+        .into(),
+    );
     h.run_ui(vec![], |app, ui| {
         crate::ui::widgets::item_menu(ui, app, &video, None, None);
     });
@@ -1325,7 +1331,7 @@ fn menu_contrast_translucent_picked_menu_and_overline() {
     }
 
     let mut h = Harness::new("parity-menu-contrast-edges");
-    let song = crate::api::models::PlayableItem::Track(sample_track("10", "Menu Track"));
+    let song = crate::api::models::PlayableItem::Track(sample_track("10", "Menu Track").into());
 
     // 1. Unstyled #2d2d2d over light page: picked_menu heading, overline, secondary, disabled.
     let mut unstyled_light = Palette::light();
@@ -2270,7 +2276,7 @@ fn m4_gate_repair_no_full_rect_occlusion_and_native_claim_fixes() {
     plugin_dom::test_overlay(Some(overlay));
     let _ = plugin_dom::test_frame_reset(None);
     plugin_dom::note(|f| f.page = Some(dom_anchors::Page::default()));
-    let item = crate::api::models::PlayableItem::Track(track);
+    let item = crate::api::models::PlayableItem::Track(track.into());
     let row_ctx = crate::model::RowContext::Context {
         uri: "tidal:album:test".into(),
         editable_playlist: None,
@@ -2622,7 +2628,7 @@ fn multipage_playlist_header_keeps_total_duration() {
                 added_at: None,
                 is_local: false,
                 added_by: None,
-                item: Some(PlayableItem::Track(sample_track("1", "Song One"))),
+                item: Some(PlayableItem::Track(sample_track("1", "Song One").into())),
                 track: None,
             }],
             total: 593,
