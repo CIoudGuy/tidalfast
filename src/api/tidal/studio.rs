@@ -421,6 +421,36 @@ fn parse_insight(entry: &Value) -> Option<InsightsReport> {
     })
 }
 
+/// The Upload tile of Studio's page: how many albums, and the first four
+/// covers in the tile's own order, which `included` does not follow.
+fn parse_music_tile(root: &Value) -> (u64, Vec<String>) {
+    let doc = Document::new(root);
+    let included = root["included"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let Some(tile) = included
+        .iter()
+        .find(|e| e["type"].as_str() == Some("studioHomeMusicTiles"))
+    else {
+        return (0, Vec::new());
+    };
+    let albums: Vec<_> = doc
+        .related(tile, "items")
+        .into_iter()
+        .filter(|e| e["type"].as_str() == Some("albums"))
+        .collect();
+    let count = tile["attributes"]["contentCounts"]["albums"]
+        .as_u64()
+        .unwrap_or(albums.len() as u64);
+    let covers = albums
+        .into_iter()
+        .filter_map(|album| artwork_href(doc.related(album, "coverArt").first()?, 320))
+        .take(4)
+        .collect();
+    (count, covers)
+}
+
 fn parse_insights_doc(root: &Value) -> Vec<InsightsReport> {
     let mut out: Vec<_> = Document::new(root)
         .data()
@@ -613,19 +643,9 @@ impl TidalClient {
             .studio_home_call(&subject, HOME_MUSIC_INCLUDE)
             .query("includeLinkage", "subject");
         if let Ok(music) = self.get::<Value>(mcall).await {
-            let mdoc = Document::new(&music);
-            for e in music["included"].as_array().into_iter().flatten() {
-                if e["type"].as_str() != Some("albums") {
-                    continue;
-                }
-                home.upload_album_count += 1;
-                if home.upload_preview_covers.len() < 4
-                    && let Some(art) = mdoc.related(e, "coverArt").first()
-                    && let Some(url) = artwork_href(art, 320)
-                {
-                    home.upload_preview_covers.push(url);
-                }
-            }
+            let (count, covers) = parse_music_tile(&music);
+            home.upload_album_count = count;
+            home.upload_preview_covers = covers;
         }
         if home.upload_album_count == 0
             && let Ok(page) = self.upload_albums(None).await
@@ -1032,6 +1052,22 @@ mod tests {
         let serialized = bare_links.to_external_links_json();
         assert_eq!(serialized.len(), 1);
         assert_eq!(serialized[0]["href"], "https://artist.example.com");
+    }
+
+    #[test]
+    fn the_upload_tile_keeps_its_own_order_and_count() {
+        let album = |id: &str| json!({"id": id, "type": "albums", "relationships": {"coverArt": {"data": [{"id": id, "type": "artworks"}]}}});
+        let art = |id: &str| json!({"id": id, "type": "artworks", "attributes": {"files": [{"href": format!("https://img/{id}"), "meta": {"width": 320, "height": 320}}]}});
+        let item = |id: &str| json!({"id": id, "type": "albums"});
+        let root = json!({"data": [], "included": [
+            album("old"), album("new"), art("old"), art("new"),
+            {"id": "t", "type": "studioHomeMusicTiles", "attributes": {"contentCounts": {"albums": 10}},
+             "relationships": {"items": {"data": [item("new"), item("old")]}}},
+        ]});
+        let (count, covers) = parse_music_tile(&root);
+        assert_eq!(count, 10);
+        assert_eq!(covers, ["https://img/new", "https://img/old"]);
+        assert_eq!(parse_music_tile(&Value::Null), (0, Vec::new()));
     }
 
     #[test]
