@@ -46,11 +46,11 @@ pub const MAX_WINDOWS: usize = 8;
 const PAGE_MEMORY: usize = 128 << 20;
 /// How long one task of a page's scripts may run before it is stopped (a
 /// page stuck in a loop), as a browser offers to stop such a page.
-/// Debug builds get more room so unoptimised GC stress tests do not time out
-/// on slower CI runners.
-#[cfg(not(debug_assertions))]
+/// Debug builds and tests get more room so GC stress tests do not time out on
+/// slower CI runners. The Nix package runs its tests optimised.
+#[cfg(not(any(debug_assertions, test)))]
 const SCRIPT_BUDGET: Duration = Duration::from_secs(10);
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 const SCRIPT_BUDGET: Duration = Duration::from_secs(60);
 /// The element ids of window `n`'s page start at `n * VID_STRIDE` (dom.js
 /// `vidSeq`), apart from the app page's and every other window's: the UI
