@@ -1634,9 +1634,21 @@ fn public_box(
     super::widgets::switch(&mut child, palette, &gettext(locale, "Make it public"), on)
 }
 
-/// The cover of the playlist forms, 150 square.
-fn form_cover(ui: &mut egui::Ui, palette: &theme::Palette, url: Option<&str>, alt: &str) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(150.0, 150.0), egui::Sense::hover());
+/// The cover of the playlist forms, 150 square. Returns a clickable response
+/// when `editable` is true so clicking the cover itself opens the image picker.
+fn form_cover(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    url: Option<&str>,
+    alt: &str,
+    editable: bool,
+) -> egui::Response {
+    let sense = if editable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(150.0, 150.0), sense);
     match url {
         Some(url) => {
             egui::Image::new(url.to_string())
@@ -1657,6 +1669,84 @@ fn form_cover(ui: &mut egui::Ui, palette: &theme::Palette, url: Option<&str>, al
                 },
             );
         }
+    }
+    if editable {
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, 2.0, egui::Color32::from_black_alpha(115));
+            theme::paint_icon(ui, theme::Icon::Pencil, rect, 24.0, egui::Color32::WHITE);
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Change image")
+        });
+        theme::focus_ring(ui, &response);
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Secondary rounded action button under the playlist cover (`Change image`,
+/// `Remove image`), matching TIDAL desktop's Edit playlist card.
+fn cover_action_button(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    label: &str,
+    height: f32,
+    destructive: bool,
+    busy: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(150.0, height),
+        if busy {
+            egui::Sense::hover()
+        } else {
+            egui::Sense::click()
+        },
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled() && !busy, label)
+    });
+    if ui.is_rect_visible(rect) {
+        let fill = if destructive {
+            if response.hovered() && !busy {
+                palette.danger.gamma_multiply(0.18)
+            } else {
+                palette.danger.gamma_multiply(0.10)
+            }
+        } else if palette.dark {
+            egui::Color32::from_white_alpha(if response.hovered() && !busy { 34 } else { 22 })
+        } else if response.hovered() && !busy {
+            palette.surface_active.gamma_multiply(0.85)
+        } else {
+            palette.surface_active
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
+        if busy {
+            let mut spin_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+            );
+            theme::spinner(&mut spin_ui, 16.0, palette.text);
+        } else {
+            let ink = if destructive {
+                palette.danger
+            } else {
+                palette.text
+            };
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), theme::semibold(13.0), ink);
+            ui.painter()
+                .galley(rect.center() - galley.size() / 2.0, galley, ink);
+        }
+    }
+    theme::focus_ring(ui, &response);
+    if busy {
+        response
+    } else {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 }
 
@@ -1830,9 +1920,16 @@ fn collaborators(app: &mut App, ui: &mut egui::Ui, playlist_id: &str) {
     );
 }
 
-/// The body of the playlist forms: the cover at the left, the title and
-/// description at the right (570 across, 20 between). Returns the title
-/// field's response.
+/// Actions triggered from the playlist cover column inside `form_body`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct CoverClicks {
+    pick: bool,
+    remove: bool,
+}
+
+/// The body of the playlist forms: the cover (and optional Change/Remove image
+/// controls) at the left, the title and description at the right (570 across,
+/// 20 between). Returns the title field's response and any cover action clicks.
 #[allow(clippy::too_many_arguments)]
 fn form_body(
     ui: &mut egui::Ui,
@@ -1840,16 +1937,62 @@ fn form_body(
     locale: Locale,
     cover: Option<&str>,
     alt: &str,
+    editable_cover: bool,
+    cover_picking: bool,
+    can_remove_cover: bool,
+    cover_error: Option<&str>,
     name: &mut String,
     description: &mut String,
     title_id: &str,
-) -> egui::Response {
+) -> (egui::Response, CoverClicks) {
     let top = ui.cursor().top();
     let left = ui.cursor().left();
     let width = ui.available_width();
-    let cover_rect = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(150.0, 150.0));
-    let mut cover_ui = ui.new_child(egui::UiBuilder::new().max_rect(cover_rect));
-    form_cover(&mut cover_ui, palette, cover, alt);
+    let cover_col = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(150.0, 246.0));
+    let mut cover_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(cover_col)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    cover_ui.spacing_mut().item_spacing.y = 0.0;
+    let mut clicks = CoverClicks::default();
+    if form_cover(&mut cover_ui, palette, cover, alt, editable_cover).clicked() && !cover_picking {
+        clicks.pick = true;
+    }
+    if editable_cover {
+        cover_ui.add_space(12.0);
+        if cover_action_button(
+            &mut cover_ui,
+            palette,
+            "Change image",
+            36.0,
+            false,
+            cover_picking,
+        )
+        .clicked()
+        {
+            clicks.pick = true;
+        }
+        if let Some(err) = cover_error {
+            cover_ui.add_space(6.0);
+            cover_ui.add(
+                egui::Label::new(
+                    egui::RichText::new(err)
+                        .font(theme::regular(11.0))
+                        .color(palette.danger),
+                )
+                .wrap()
+                .selectable(false),
+            );
+        } else if can_remove_cover && !cover_picking {
+            cover_ui.add_space(8.0);
+            if cover_action_button(&mut cover_ui, palette, "Remove image", 30.0, true, false)
+                .clicked()
+            {
+                clicks.remove = true;
+            }
+        }
+    }
     let details = egui::Rect::from_min_max(
         egui::pos2(left + 170.0, top),
         egui::pos2(left + width, top + 246.0),
@@ -1869,7 +2012,7 @@ fn form_body(
         title_id,
     );
     ui.allocate_space(egui::vec2(width, 246.0));
-    response
+    (response, clicks)
 }
 
 /// The row at the foot of a form: the Save button at the right, 34 high.
@@ -1902,12 +2045,16 @@ fn create_playlist(app: &mut App, ui: &mut egui::Ui) {
         false,
         true,
     );
-    let title = form_body(
+    let (title, _) = form_body(
         ui,
         &palette,
         locale,
         None,
         &gettext(locale, "Playlist cover"),
+        false,
+        false,
+        false,
+        None,
         name,
         description,
         "playlist-name",
@@ -2073,19 +2220,36 @@ fn edit_playlist(app: &mut App, ui: &mut egui::Ui) {
             Some(selected.uri.to_string()),
             gettext(locale, "Selected playlist cover"),
         )
+    } else if cover.remove {
+        (None, gettext(locale, "Playlist cover"))
     } else {
-        (existing_image, gettext(locale, "Current playlist cover"))
+        (
+            existing_image.clone(),
+            gettext(locale, "Current playlist cover"),
+        )
     };
-    let title = form_body(
+    let cover_picking = cover.request.is_some();
+    let can_remove = cover.selection.is_some() || (existing_image.is_some() && !cover.remove);
+    let cover_err = cover.error.clone();
+    let (title, cover_clicks) = form_body(
         ui,
         &palette,
         locale,
         cover_url.as_deref(),
         &alt,
+        true,
+        cover_picking,
+        can_remove,
+        cover_err.as_deref(),
         name,
         description,
         "edit-name",
     );
+    if cover_clicks.remove {
+        cover.selection = None;
+        cover.remove = existing_image.is_some();
+        cover.error = None;
+    }
     ui.add_space(20.0);
     // Unknown shows as off; only a change of the switch is sent, so a
     // playlist nothing has described keeps whatever it was.
@@ -2100,6 +2264,13 @@ fn edit_playlist(app: &mut App, ui: &mut egui::Ui) {
     let name_value = name.trim().to_string();
     let description_value = description.trim().to_string();
     let public_value = *public;
+    let cover_change = if let Some(sel) = &cover.selection {
+        Some(Some(sel.jpeg.clone()))
+    } else if cover.remove {
+        Some(None)
+    } else {
+        None
+    };
     let mut save = false;
     save_row(ui, |ui| {
         if busy {
@@ -2113,10 +2284,19 @@ fn edit_playlist(app: &mut App, ui: &mut egui::Ui) {
             );
         }
     });
+    if cover_clicks.pick && !busy {
+        app.actions.push(Action::PickPlaylistCover);
+    }
     if close {
         app.actions.push(Action::CloseDialog);
     }
     if (save || submit) && !name_value.is_empty() && !busy {
+        if let Some(jpeg) = cover_change {
+            app.actions.push(Action::UpdatePlaylistCover {
+                id: id.clone(),
+                jpeg,
+            });
+        }
         app.actions.push(Action::UpdatePlaylist {
             id,
             name: name_value,
@@ -2743,6 +2923,131 @@ mod tests {
                     if id == "pl-1" && name == "Renamed Mix"
             )),
             "Enter in EditPlaylist title must submit UpdatePlaylist, got {:?}",
+            app.actions
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn edit_playlist_exposes_change_image_and_submits_cover_changes() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 700.0));
+        let mut app = test_app("edit-playlist-cover");
+        app.dialog = Some(crate::model::Dialog::EditPlaylist {
+            cover: crate::playlist_cover::Draft {
+                selection: Some(crate::playlist_cover::Cover {
+                    jpeg: std::sync::Arc::from([0xFFu8, 0xD8, 0xFF, 0xD9]),
+                    encoded: std::sync::Arc::from(""),
+                    uri: "bytes://playlist-cover-test.jpg".into(),
+                }),
+                ..Default::default()
+            },
+            id: "pl-cover".into(),
+            name: "My Mix".into(),
+            description: String::new(),
+            public: Some(false),
+        });
+        // Frame 1 sizes the centered modal area; Frame 2 lays out real bounds.
+        let mut warmup = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| super::show(&mut app, ui.ctx()),
+        );
+        warmup.textures_delta.clear();
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| super::show(&mut app, ui.ctx()),
+        );
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.expect("accesskit");
+        let change_btn = tree
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                (n.role() == egui::accesskit::Role::Button && n.label() == Some("Change image"))
+                    .then(|| n.bounds())
+                    .flatten()
+                    .filter(|b| b.height() <= 44.0)
+            })
+            .expect("EditPlaylist must render a Change image pill button");
+        assert!(change_btn.width() >= 140.0);
+        let save_btn = tree
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                (n.role() == egui::accesskit::Role::Button && n.label() == Some("Save"))
+                    .then(|| n.bounds())
+                    .flatten()
+            })
+            .expect("Save button");
+
+        // Click Save with selected cover -> emits UpdatePlaylistCover(Some(..)).
+        let click_at = |x: f64, y: f64| {
+            vec![
+                egui::Event::PointerMoved(egui::pos2(x as f32, y as f32)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(x as f32, y as f32),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(x as f32, y as f32),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        app.actions.clear();
+        let mut click_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: click_at(
+                    (change_btn.x0 + change_btn.x1) * 0.5,
+                    (change_btn.y0 + change_btn.y1) * 0.5,
+                ),
+                ..Default::default()
+            },
+            |ui| super::show(&mut app, ui.ctx()),
+        );
+        click_out.textures_delta.clear();
+        assert!(
+            app.actions
+                .iter()
+                .any(|a| matches!(a, crate::model::Action::PickPlaylistCover)),
+            "clicking Change image must emit PickPlaylistCover, got {:?}",
+            app.actions
+        );
+
+        app.actions.clear();
+        let mut save_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: click_at(
+                    (save_btn.x0 + save_btn.x1) * 0.5,
+                    (save_btn.y0 + save_btn.y1) * 0.5,
+                ),
+                ..Default::default()
+            },
+            |ui| super::show(&mut app, ui.ctx()),
+        );
+        save_out.textures_delta.clear();
+        assert!(
+            app.actions.iter().any(|a| matches!(
+                a,
+                crate::model::Action::UpdatePlaylistCover { id, jpeg: Some(_) }
+                    if id == "pl-cover"
+            )),
+            "Save with selected cover must emit UpdatePlaylistCover, got {:?}",
             app.actions
         );
         app.backend.shutdown();

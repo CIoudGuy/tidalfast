@@ -1954,6 +1954,30 @@ impl TidalClient {
         Ok(())
     }
 
+    /// Uploads a custom JPEG cover (`Some(bytes)`) or removes the custom cover
+    /// (`None`) on a playlist via TIDAL's OpenAPI v2 artworks + coverArt flow.
+    pub async fn update_playlist_cover(&self, id: &str, jpeg: Option<&[u8]>) -> Result<()> {
+        let path = format!("playlists/{id}/relationships/coverArt");
+        let body = match jpeg {
+            Some(bytes) => {
+                use md5::Digest;
+                use std::fmt::Write as _;
+                let mut hash = String::with_capacity(32);
+                for b in md5::Md5::digest(bytes) {
+                    let _ = write!(&mut hash, "{b:02x}");
+                }
+                let (artwork_id, link) = self.create_artwork(&hash, bytes.len() as u64).await?;
+                self.put_upload(&link, bytes.to_vec(), "image/jpeg").await?;
+                serde_json::json!({"data": [{"id": artwork_id, "type": "artworks"}]})
+            }
+            None => serde_json::json!({"data": []}),
+        };
+        let written = self.openapi_write(Method::PATCH, &path, Some(&body)).await;
+        self.forget_playlist_read(id);
+        written?;
+        Ok(())
+    }
+
     /// Adds songs or videos at the end of a playlist through the JSON:API
     /// relationship, preserving their order in `items` (`(kind, id)` where
     /// `kind` is `tracks` or `videos`), duplicates allowed.
@@ -5058,5 +5082,111 @@ mod video_api_tests {
                 "attempt {attempt} backoff {got}ms out of jitter band around {base}ms"
             );
         }
+    }
+
+    #[test]
+    fn update_playlist_cover_uploads_artwork_and_patches_or_clears_relationship() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upload_url = format!("http://{addr}/s3-upload");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen_srv = std::sync::Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(buf.len());
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let req_line = head.lines().next().unwrap_or_default().to_string();
+                let body = String::from_utf8_lossy(&buf[end..]).into_owned();
+                seen_srv.lock().unwrap().push((req_line.clone(), body));
+                let (status, resp_body) = if req_line.starts_with("POST /artworks") {
+                    (
+                        "201 Created",
+                        serde_json::json!({
+                            "data": {
+                                "id": "art-42",
+                                "type": "artworks",
+                                "attributes": {
+                                    "sourceFile": {
+                                        "uploadLink": {
+                                            "href": upload_url,
+                                            "meta": {"method": "PUT", "headers": {"x-test": "1"}}
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("204 No Content", String::new())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/vnd.api+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = mock_client(&format!("http://{addr}"));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            client
+                .update_playlist_cover("pl-99", Some(&[0xFF, 0xD8, 0xFF, 0xD9]))
+                .await
+                .unwrap();
+            client.update_playlist_cover("pl-99", None).await.unwrap();
+        });
+        server.join().unwrap();
+
+        let log = seen.lock().unwrap();
+        assert_eq!(log.len(), 4);
+        assert!(log[0].0.starts_with("POST /artworks"));
+        assert!(log[1].0.starts_with("PUT /s3-upload"));
+        assert!(
+            log[2]
+                .0
+                .starts_with("PATCH /playlists/pl-99/relationships/coverArt")
+        );
+        assert!(log[2].1.contains("\"art-42\""));
+        assert!(
+            log[3]
+                .0
+                .starts_with("PATCH /playlists/pl-99/relationships/coverArt")
+        );
+        assert!(log[3].1.contains("\"data\":[]"));
     }
 }

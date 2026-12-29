@@ -448,7 +448,7 @@ impl TidalClient {
         format!("{}/{path}", self.openapi_base)
     }
 
-    async fn openapi_write(
+    pub(super) async fn openapi_write(
         &self,
         method: Method,
         path: &str,

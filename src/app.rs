@@ -641,6 +641,10 @@ pub struct App {
     pub uploads: crate::uploads::Uploads,
     /// TIDAL 2.49.0 Studio, Edit Profile, Insights, and Upload folders.
     pub studio: crate::studio::StudioState,
+    /// Pending result from the background playlist cover picker/decoder.
+    playlist_cover_pick:
+        std::sync::Arc<std::sync::Mutex<Option<crate::playlist_cover::PickOutcome>>>,
+    playlist_cover_serial: u64,
     /// Collection > Purchases.
     pub purchases: Loadable<std::sync::Arc<crate::api::tidal::save_later::Purchases>>,
     pub accents: HashMap<String, Color32>,
@@ -1412,6 +1416,8 @@ impl App {
             save_later: Default::default(),
             uploads: Default::default(),
             studio: Default::default(),
+            playlist_cover_pick: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            playlist_cover_serial: 0,
             purchases: Loadable::NotLoaded,
             accents: HashMap::new(),
             accent_pending: HashSet::new(),
@@ -9082,6 +9088,36 @@ impl App {
                     }
                 }
             }
+            ApiResponse::PlaylistCoverUpdated {
+                id,
+                removed,
+                result,
+            } => {
+                self.playlist_write_answered();
+                match result {
+                    Ok(()) => {
+                        self.confirm_done(&format!("playlist-cover:{id}"));
+                        if removed {
+                            self.toast("Playlist image removed");
+                        } else {
+                            self.toast(
+                                "We're reviewing your image and will update it upon approval.",
+                            );
+                        }
+                        self.playlist_pages.remove(&id);
+                        self.load_playlists();
+                        if matches!(self.page(), Page::Playlist(current) if *current == id) {
+                            self.ensure_loaded(Page::Playlist(id));
+                        }
+                    }
+                    Err(error) => {
+                        self.confirm_failed(
+                            &format!("playlist-cover:{id}"),
+                            format!("Couldn't update playlist image: {error}"),
+                        );
+                    }
+                }
+            }
             ApiResponse::ContextSongs {
                 playlist_id,
                 playlist_name,
@@ -12725,10 +12761,38 @@ impl App {
 
     // ---- actions -----------------------------------------------------------------
 
+    fn poll_playlist_cover_pick(&mut self) {
+        let outcome = self
+            .playlist_cover_pick
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(outcome) = outcome else {
+            return;
+        };
+        if let Some(Dialog::EditPlaylist { cover, .. }) = &mut self.dialog
+            && cover.request == Some(outcome.request)
+        {
+            cover.request = None;
+            match outcome.result {
+                Some(Ok(selected)) => {
+                    cover.selection = Some(selected);
+                    cover.remove = false;
+                    cover.error = None;
+                }
+                Some(Err(err)) => {
+                    cover.error = Some(err);
+                }
+                None => {}
+            }
+        }
+    }
+
     fn apply_actions(&mut self, ctx: &egui::Context) {
         self.request_wanted_user_names();
         self.poll_uploads(ctx);
         self.poll_studio(ctx);
+        self.poll_playlist_cover_pick();
         if self.actions.is_empty() {
             return;
         }
@@ -13615,6 +13679,57 @@ impl App {
                         public: changes.public,
                     });
                 }
+            }
+            Action::PickPlaylistCover => {
+                let Some(Dialog::EditPlaylist { cover, .. }) = &mut self.dialog else {
+                    return;
+                };
+                if cover.request.is_some() {
+                    return;
+                }
+                self.playlist_cover_serial = self.playlist_cover_serial.wrapping_add(1).max(1);
+                let req_id = self.playlist_cover_serial;
+                cover.request = Some(req_id);
+                cover.error = None;
+                let slot = std::sync::Arc::clone(&self.playlist_cover_pick);
+                let wake = ctx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("playlist-cover-pick".into())
+                    .spawn(move || {
+                        let chosen = if let Some(override_path) =
+                            std::env::var_os("TIDALFAST_PLAYLIST_COVER_PATH")
+                        {
+                            let p = PathBuf::from(override_path);
+                            (!p.as_os_str().is_empty()).then_some(p)
+                        } else {
+                            rfd::FileDialog::new()
+                                .set_title("Change image")
+                                .add_filter("Image", &["jpg", "jpeg", "png"])
+                                .pick_file()
+                        };
+                        let result =
+                            chosen.map(|path| crate::playlist_cover::read_for_tidal(&path));
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(crate::playlist_cover::PickOutcome {
+                                request: req_id,
+                                result,
+                            });
+                        wake.request_repaint();
+                    });
+            }
+            Action::UpdatePlaylistCover { id, jpeg } => {
+                self.playlist_write_sent();
+                self.confirm(
+                    format!("playlist-cover:{id}"),
+                    if jpeg.is_some() {
+                        "Updating playlist image...".into()
+                    } else {
+                        "Removing playlist image...".into()
+                    },
+                    None,
+                );
+                self.backend
+                    .api(ApiRequest::UpdatePlaylistCover { id, jpeg });
             }
             Action::SetPlaylistPublic { id, public } => {
                 self.show_playlist_visibility(&id, public);

@@ -9,7 +9,7 @@ body:
 
         - Linux: `~/.local/state/tidalfast/tidalfast.log`
         - macOS: `~/Library/Application\ Support/rocks.tidalfast.tidalfast/tidalfast.log`
-        - Windows: `%LOCALAPPDATA%\paolino\tidalfast\data\tidalfast.log`
+        - Windows: `%LOCALAPPDATA%\tidalfast\tidalfast\data\tidalfast.log`
 
         If the app crashed or vanished, include `panic.log` from the same folder.
   - type: input

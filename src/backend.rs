@@ -202,6 +202,10 @@ pub enum ApiRequest {
         description: Option<String>,
         public: Option<bool>,
     },
+    UpdatePlaylistCover {
+        id: String,
+        jpeg: Option<Arc<[u8]>>,
+    },
     CheckPlaylistDuplicates {
         playlist_id: String,
         playlist_name: String,
@@ -551,6 +555,11 @@ pub enum ApiResponse {
         id: String,
         /// The visibility this request alone set, when that was all it did.
         visibility: Option<bool>,
+        result: ApiResult<()>,
+    },
+    PlaylistCoverUpdated {
+        id: String,
+        removed: bool,
         result: ApiResult<()>,
     },
     /// The songs of an album or playlist dropped on a playlist.
@@ -1563,7 +1572,8 @@ impl Backend {
             | ApiRequest::MoveToFolder { .. }
             | ApiRequest::CheckPlaylistDuplicates { .. }
             | ApiRequest::RemovePlaylistIndices { .. }
-            | ApiRequest::UpdatePlaylist { .. } => {
+            | ApiRequest::UpdatePlaylist { .. }
+            | ApiRequest::UpdatePlaylistCover { .. } => {
                 record(&self.playlist_add_requests, request.clone())
             }
             ApiRequest::Playlist { id, generation } => {
@@ -4667,6 +4677,7 @@ fn response_expired(response: &ApiResponse) -> bool {
         ApiResponse::PlaylistSample { result, .. } => expired(result),
         ApiResponse::PlaylistCreated(result) => expired(result),
         ApiResponse::PlaylistUpdated { result, .. } => expired(result),
+        ApiResponse::PlaylistCoverUpdated { result, .. } => expired(result),
         ApiResponse::ContextSongs { result, .. } => expired(result),
         ApiResponse::ContextQueueSongs { result, .. } => expired(result),
         ApiResponse::PlaylistFolders(result) => expired(result),
@@ -4975,6 +4986,11 @@ async fn handle(api: &ApiGateway, request: ApiRequest) -> ApiResponse {
                 description.as_deref(),
                 public
             )),
+            id,
+        },
+        ApiRequest::UpdatePlaylistCover { id, jpeg } => ApiResponse::PlaylistCoverUpdated {
+            removed: jpeg.is_none(),
+            result: call!(update_playlist_cover(&id, jpeg.as_deref())),
             id,
         },
         ApiRequest::CheckPlaylistDuplicates {

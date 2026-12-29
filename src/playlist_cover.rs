@@ -7,8 +7,10 @@ use std::sync::Arc;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ImageDecoder, ImageFormat, ImageReader};
 
-/// TIDAL limits the complete Base64 request body to 256 KB.
+/// TIDAL limits the complete Base64 request body to 256 KB on legacy flows.
 pub const MAX_PAYLOAD: usize = 256_000;
+/// Maximum JPEG payload uploaded to TIDAL's OpenAPI v2 artworks endpoint.
+pub const MAX_TIDAL_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FILE: usize = 20 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -21,9 +23,17 @@ pub struct Cover {
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
     pub selection: Option<Cover>,
+    pub remove: bool,
     pub request: Option<u64>,
     pub uploading: Option<u64>,
     pub error: Option<String>,
+}
+
+/// Result delivered from the background playlist cover picker/decoder thread.
+#[derive(Clone, Debug)]
+pub struct PickOutcome {
+    pub request: u64,
+    pub result: Option<Result<Cover, String>>,
 }
 
 /// Artwork held until the returned image is confirmed as this upload.
@@ -54,6 +64,18 @@ impl Cover {
 }
 
 pub fn read(path: &Path) -> Result<Cover, String> {
+    let bytes = read_bounded_file(path)?;
+    prepare(&bytes)
+}
+
+/// Reads and prepares a JPEG/PNG image for TIDAL's OpenAPI v2 `artworks`
+/// upload (up to 1280px side, crisp JPEG <= 8 MB, EXIF-oriented).
+pub fn read_for_tidal(path: &Path) -> Result<Cover, String> {
+    let bytes = read_bounded_file(path)?;
+    prepare_for_tidal(&bytes)
+}
+
+fn read_bounded_file(path: &Path) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path)
         .map_err(|_| "Couldn't open that image. Check that it is still available.".to_string())?;
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
@@ -63,7 +85,39 @@ pub fn read(path: &Path) -> Result<Cover, String> {
     file.take((MAX_FILE + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| "Couldn't read that image. Try another file.".to_string())?;
-    prepare(&bytes)
+    Ok(bytes)
+}
+
+pub fn prepare_for_tidal(bytes: &[u8]) -> Result<Cover, String> {
+    let image = bounded_decode(bytes)?;
+    let mut pixels = image.thumbnail(1280, 1280).into_rgba8();
+    for pixel in pixels.pixels_mut() {
+        let alpha = u32::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+        }
+        pixel[3] = 255;
+    }
+    let original = image::DynamicImage::ImageRgba8(pixels);
+    for size in [1280, 1080, 640] {
+        let rgb = original.thumbnail(size, size).into_rgb8();
+        for quality in [90, 82, 72] {
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
+                .encode_image(&rgb)
+                .map_err(|_| "Couldn't encode this image. Try another file.")?;
+            if jpeg.len() <= MAX_TIDAL_UPLOAD_BYTES {
+                use sha2::{Digest, Sha256};
+                let uri = format!("bytes://playlist-cover-{:x}.jpg", Sha256::digest(&jpeg));
+                return Ok(Cover {
+                    jpeg: jpeg.into(),
+                    encoded: Arc::from(""),
+                    uri,
+                });
+            }
+        }
+    }
+    Err("This image is too large for TIDAL's upload limit. Choose a smaller image.".into())
 }
 
 pub fn prepare(bytes: &[u8]) -> Result<Cover, String> {
@@ -197,6 +251,9 @@ mod tests {
         let mut jpeg = Cursor::new(Vec::new());
         image.write_to(&mut jpeg, ImageFormat::Jpeg).unwrap();
         assert!(prepare(jpeg.get_ref()).is_ok());
+        let tidal = prepare_for_tidal(jpeg.get_ref()).unwrap();
+        assert!(!tidal.jpeg.is_empty());
+        assert!(tidal.uri.starts_with("bytes://playlist-cover-"));
         let missing = std::env::temp_dir().join(format!(
             "tidalfast-missing-cover-{}.jpg",
             std::process::id()

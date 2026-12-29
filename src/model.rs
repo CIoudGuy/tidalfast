@@ -1777,6 +1777,14 @@ pub enum Action {
         description: String,
         public: Option<bool>,
     },
+    /// Open a native file picker to choose a new cover image for the open
+    /// Edit playlist dialog.
+    PickPlaylistCover,
+    /// Upload (`Some`) or clear (`None`) a playlist's custom cover image.
+    UpdatePlaylistCover {
+        id: String,
+        jpeg: Option<Arc<[u8]>>,
+    },
     /// Make one of the user's playlists public or private from its header
     /// or menu. Shown at once, put back if TIDAL refuses.
     SetPlaylistPublic {
