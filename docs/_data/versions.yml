@@ -1,7 +1,7 @@
-current: v1.5.4
+current: v1.5.5
 items:
-  - id: v1.5.4
-    title: v1.5.4
+  - id: v1.5.5
+    title: v1.5.5
     url: /download/
   - title: Changelog
     url: https://github.com/CIoudGuy/tidalfast/releases

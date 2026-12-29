@@ -1,6 +1,6 @@
 ---
 title: Performance
-description: Performance targets, v1.5.3 speedups, and built-in benchmarks.
+description: Performance targets, optimizations, and built-in benchmarks.
 nav_order: 12
 ---
 
@@ -19,7 +19,7 @@ Measured on Windows 11 (release build, `--features demo`, off-screen window):
 | Idle CPU while playing (plugins off) | < 1% of one core |
 | Long session (200 track changes, 4 plugins) | Flat ~370 MB (bounded caches) |
 
-## What makes v1.5.3 fast
+## What makes Tidalfast fast
 
 - **Zero overhead when TidaLuna is off:** the plugin runtime stays unloaded until enabled in **Settings > Plugins (TidaLuna)**.
 - **No click stutter on animated themes:** clicks invalidate only `:active`-matched CSS rules instead of recascading the whole page, and the runtime yields smoothly to due `requestAnimationFrame` callbacks under input bursts.
