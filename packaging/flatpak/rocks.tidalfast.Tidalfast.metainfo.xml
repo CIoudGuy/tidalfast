@@ -41,12 +41,21 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="1.6.0-beta.1" date="2026-12-29" type="development">
+      <url>https://github.com/CIoudGuy/tidalfast/releases/tag/v1.6.0-beta.1</url>
+    </release>
     <release version="1.5.5" date="2026-12-29">
       <url>https://github.com/CIoudGuy/tidalfast/releases/tag/v1.5.5</url>
     </release>
+    <release version="1.5.5-alpha.3" date="2026-12-27" type="development"/>
+    <release version="1.5.5-alpha.2" date="2026-12-27" type="development"/>
+    <release version="1.5.5-alpha.1" date="2026-12-27" type="development"/>
     <release version="1.5.4" date="2026-12-27">
       <url>https://github.com/CIoudGuy/tidalfast/releases/tag/v1.5.4</url>
     </release>
+    <release version="1.5.4-alpha.3" date="2026-12-27" type="development"/>
+    <release version="1.5.4-alpha.2" date="2026-12-27" type="development"/>
+    <release version="1.5.4-alpha.1" date="2026-12-27" type="development"/>
     <release version="1.5.3" date="2026-12-27">
       <url>https://github.com/CIoudGuy/tidalfast/releases/tag/v1.5.3</url>
     </release>

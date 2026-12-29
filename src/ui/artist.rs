@@ -2072,28 +2072,53 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
     layer.set_clip_rect(bar.intersect(ui.clip_rect()));
     layer.multiply_opacity(fade);
     let ui = &mut layer;
-    ui.painter().rect_filled(bar, 0.0, palette.window);
-    // TIDAL's blurred backdrop: the artist picture, blurred once and cached,
-    // under a veil of the window colour so the controls stay legible.
-    if let Some(url) = pick_image(&artist.images, 80) {
-        let art = app.backend.art().clone();
-        if let Some(texture) = app.softened_covers.wash(ui.ctx(), &art, url) {
-            widgets::paint_cover_wash(ui, &texture, bar, 0.0);
-        }
-    }
-    ui.painter()
-        .rect_filled(bar, 0.0, palette.window.gamma_multiply(0.62));
-    ui.painter().line_segment(
-        [bar.left_bottom(), bar.right_bottom()],
-        egui::Stroke::new(
-            1.0,
-            if palette.dark {
-                egui::Color32::from_white_alpha(18)
+    if let Some(nt) = crate::native_theme::active() {
+        let painted = crate::native_theme::paint::paint_region_bg(
+            ui,
+            bar,
+            egui::CornerRadius::ZERO,
+            crate::native_theme::RegionKind::Topbar,
+            &nt,
+        );
+        if !painted {
+            let fill = if nt.has_canvas_bg() {
+                nt.palette.panel.gamma_multiply(0.92)
             } else {
-                palette.outline
-            },
-        ),
-    );
+                nt.palette.window
+            };
+            ui.painter().rect_filled(bar, 0.0, fill);
+        }
+        let line_stroke = crate::native_theme::paint::region_stroke(&nt)
+            .unwrap_or_else(|| egui::Stroke::new(1.0, palette.hairline()));
+        ui.painter().hline(
+            bar.x_range(),
+            bar.bottom() - line_stroke.width * 0.5,
+            line_stroke,
+        );
+    } else {
+        ui.painter().rect_filled(bar, 0.0, palette.window);
+        // TIDAL's blurred backdrop: the artist picture, blurred once and cached,
+        // under a veil of the window colour so the controls stay legible.
+        if let Some(url) = pick_image(&artist.images, 80) {
+            let art = app.backend.art().clone();
+            if let Some(texture) = app.softened_covers.wash(ui.ctx(), &art, url) {
+                widgets::paint_cover_wash(ui, &texture, bar, 0.0);
+            }
+        }
+        ui.painter()
+            .rect_filled(bar, 0.0, palette.window.gamma_multiply(0.62));
+        ui.painter().line_segment(
+            [bar.left_bottom(), bar.right_bottom()],
+            egui::Stroke::new(
+                1.0,
+                if palette.dark {
+                    egui::Color32::from_white_alpha(18)
+                } else {
+                    palette.outline
+                },
+            ),
+        );
+    }
     let inner = bar.shrink2(vec2(widgets::PAGE_PADDING, 0.0));
     // Play, Shuffle, Follow, Artist radio, Share and More as icon-over-label
     // buttons; when the bar is too narrow the captions go, then Share (it is

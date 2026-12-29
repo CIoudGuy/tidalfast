@@ -76,6 +76,10 @@ pub struct AppHost {
     last_frame_wake: Mutex<Option<std::time::Instant>>,
     /// Spaces out the TIDAL calls plugins make with the user's session.
     tidal_pace: Pace,
+    /// In-flight deduplication for concurrent read-only `tracks/{id}` and
+    /// `tracks/{id}/playbackinfo` calls from multiple plugins.
+    inflight_gets: InflightDedup<Option<Value>>,
+    inflight_account: InflightDedup<NetVerdict>,
     /// The words the app shows for a song (TIDAL's, or LRCLIB's where
     /// TIDAL has none), as TIDAL's lyrics JSON: `(track id, None while the
     /// app looks them up, then what it found)`.
@@ -394,37 +398,222 @@ struct Merged {
 /// song's words when TIDAL has none.
 const APP_LYRICS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The least time between two TIDAL calls made for plugins (at most ten a
-/// second): a plugin looking up a few thousand tracks waits its turn
-/// instead of getting the account rate limited for the app itself.
-const TIDAL_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+/// Token-bucket rate limiter parameters for plugin TIDAL API calls:
+/// allows bursts of 10 immediate requests and refills at 25 req/s (40 ms/token).
+const TIDAL_BURST: usize = 10;
+const TIDAL_REFILL_GAP: std::time::Duration = std::time::Duration::from_millis(40);
 
-/// Hands out start times at least `gap` apart; callers sleep until theirs.
+/// Generic cell rate limiter (token bucket). `Pace::new(gap)` is a burst-1
+/// spacer (every call starts at least `gap` after the previous); `Pace::token_bucket`
+/// allows an immediate burst of `burst` calls and refills at `1 / gap`.
 struct Pace {
     next: Mutex<std::time::Instant>,
     gap: std::time::Duration,
+    burst_cap: std::time::Duration,
 }
 
 impl Pace {
+    #[cfg(test)]
     fn new(gap: std::time::Duration) -> Self {
+        Self::token_bucket(1, gap)
+    }
+
+    fn token_bucket(burst: usize, gap: std::time::Duration) -> Self {
+        let burst = burst.max(1) as u32;
         Pace {
             next: Mutex::new(std::time::Instant::now()),
             gap,
+            burst_cap: gap.saturating_mul(burst),
         }
     }
 
     fn wait(&self) {
         let now = std::time::Instant::now();
-        let at = {
-            let mut next = self.next.lock().unwrap_or_else(|l| l.into_inner());
-            let at = (*next).max(now);
-            *next = at + self.gap;
-            at
+        let sleep_for = {
+            let mut tat = self.next.lock().unwrap_or_else(|l| l.into_inner());
+            let new_tat = (*tat).max(now) + self.gap;
+            *tat = new_tat;
+            new_tat
+                .saturating_duration_since(now)
+                .saturating_sub(self.burst_cap)
         };
-        if at > now {
-            std::thread::sleep(at - now);
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
         }
     }
+}
+
+enum SlotState<T> {
+    Pending,
+    Done(T),
+    Aborted,
+}
+
+/// Coalesces identical concurrent read-only requests so N plugins requesting
+/// the same `tracks/{id}` or `playbackinfo` simultaneously perform 1 network call.
+struct InflightSlot<T> {
+    result: Mutex<SlotState<T>>,
+    ready: std::sync::Condvar,
+}
+
+struct InflightDedup<T> {
+    map: Mutex<std::collections::HashMap<String, Arc<InflightSlot<T>>>>,
+}
+
+impl<T> Default for InflightDedup<T> {
+    fn default() -> Self {
+        Self {
+            map: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+impl<T: Clone> InflightDedup<T> {
+    fn run(&self, key: String, f: impl FnOnce() -> T) -> T {
+        let (slot, leader) = {
+            let mut map = self.map.lock().unwrap_or_else(|l| l.into_inner());
+            if let Some(existing) = map.get(&key) {
+                (Arc::clone(existing), false)
+            } else {
+                let slot = Arc::new(InflightSlot {
+                    result: Mutex::new(SlotState::Pending),
+                    ready: std::sync::Condvar::new(),
+                });
+                map.insert(key.clone(), Arc::clone(&slot));
+                (slot, true)
+            }
+        };
+        if !leader {
+            let mut guard = slot.result.lock().unwrap_or_else(|l| l.into_inner());
+            while matches!(*guard, SlotState::Pending) {
+                guard = slot.ready.wait(guard).unwrap_or_else(|l| l.into_inner());
+            }
+            if let SlotState::Done(val) = &*guard {
+                return val.clone();
+            }
+            drop(guard);
+            return f();
+        }
+        struct Cleanup<'a, T> {
+            dedup: &'a InflightDedup<T>,
+            key: String,
+            slot: Arc<InflightSlot<T>>,
+            done: bool,
+        }
+        impl<T> Drop for Cleanup<'_, T> {
+            fn drop(&mut self) {
+                if !self.done {
+                    {
+                        let mut map = self.dedup.map.lock().unwrap_or_else(|l| l.into_inner());
+                        if map
+                            .get(&self.key)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+                        {
+                            map.remove(&self.key);
+                        }
+                    }
+                    {
+                        let mut guard = self.slot.result.lock().unwrap_or_else(|l| l.into_inner());
+                        if matches!(*guard, SlotState::Pending) {
+                            *guard = SlotState::Aborted;
+                        }
+                    }
+                    self.slot.ready.notify_all();
+                }
+            }
+        }
+        let mut cleanup = Cleanup {
+            dedup: self,
+            key,
+            slot: Arc::clone(&slot),
+            done: false,
+        };
+        let value = f();
+        {
+            let mut guard = slot.result.lock().unwrap_or_else(|l| l.into_inner());
+            *guard = SlotState::Done(value.clone());
+        }
+        self.map
+            .lock()
+            .unwrap_or_else(|l| l.into_inner())
+            .remove(&cleanup.key);
+        slot.ready.notify_all();
+        cleanup.done = true;
+        value
+    }
+}
+
+/// True for read-only track metadata or playbackinfo paths eligible for
+/// in-flight request deduplication.
+fn is_dedup_track_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts.as_slice() {
+        ["tracks", id] => numeric(id).is_some(),
+        ["tracks", id, sub] => {
+            numeric(id).is_some()
+                && (sub.eq_ignore_ascii_case("playbackinfo")
+                    || sub.eq_ignore_ascii_case("playbackinfopostpaywall"))
+        }
+        _ => false,
+    }
+}
+
+/// Sanitizes a single dialog extension entry (stripping leading `*.` / `.`,
+/// rejecting paths, wildcards, and invalid characters that break `rfd`).
+fn sanitize_dialog_extension(raw: &str) -> Option<&str> {
+    let mut s = raw.trim();
+    if s.is_empty() || s == "*" || s == "*.*" {
+        return None;
+    }
+    if s.contains('/') || s.contains('\\') || s.contains(':') {
+        return None;
+    }
+    while let Some(rest) = s.strip_prefix("*.") {
+        s = rest;
+    }
+    while let Some(rest) = s.strip_prefix('.') {
+        s = rest;
+    }
+    if let Some((_, after_dot)) = s.rsplit_once('.') {
+        s = after_dot;
+    }
+    if s.is_empty()
+        || s.len() > 16
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '_'))
+    {
+        return None;
+    }
+    Some(s)
+}
+
+fn sanitize_dialog_filters(filters: &[(String, Vec<String>)]) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for (name, extensions) in filters {
+        if extensions.is_empty() || extensions.iter().any(|e| matches!(e.trim(), "*" | "*.*")) {
+            continue;
+        }
+        let mut clean_exts: Vec<String> = Vec::new();
+        for ext in extensions {
+            if let Some(clean) = sanitize_dialog_extension(ext)
+                && !clean_exts.iter().any(|e| e.eq_ignore_ascii_case(clean))
+            {
+                clean_exts.push(clean.to_string());
+            }
+        }
+        if clean_exts.is_empty() {
+            continue;
+        }
+        let clean_name: String = name.chars().filter(|c| !c.is_control()).take(120).collect();
+        let clean_name = if clean_name.trim().is_empty() {
+            "Files".to_string()
+        } else {
+            clean_name
+        };
+        out.push((clean_name, clean_exts));
+    }
+    out
 }
 
 impl AppHost {
@@ -441,7 +630,9 @@ impl AppHost {
             next_pass: Mutex::new(None),
             hidden: std::sync::atomic::AtomicBool::new(false),
             last_frame_wake: Mutex::new(None),
-            tidal_pace: Pace::new(TIDAL_GAP),
+            tidal_pace: Pace::token_bucket(TIDAL_BURST, TIDAL_REFILL_GAP),
+            inflight_gets: InflightDedup::default(),
+            inflight_account: InflightDedup::default(),
             app_lyrics: Mutex::new(None),
             app_lyrics_ready: std::sync::Condvar::new(),
             dash_cache: Mutex::new(DashCache::default()),
@@ -726,9 +917,35 @@ impl AppHost {
     }
 
     fn get(&self, path: String, query: Vec<(&'static str, String)>) -> Option<Value> {
-        let tidal = self.tidal.as_ref()?;
-        self.tidal_pace.wait();
-        tidal.block_on(move |client| async move { client.v1_json(&path, &query).await })
+        self.tidal.as_ref()?;
+        let dedup_key = is_dedup_track_path(&path).then(|| {
+            let mut key = path.clone();
+            if !query.is_empty() {
+                let mut pairs: Vec<(&str, &str)> =
+                    query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                pairs.sort_unstable();
+                key.push('?');
+                for (i, (k, v)) in pairs.into_iter().enumerate() {
+                    if i > 0 {
+                        key.push('&');
+                    }
+                    key.push_str(k);
+                    key.push('=');
+                    key.push_str(v);
+                }
+            }
+            key
+        });
+        let run_once = || {
+            let tidal = self.tidal.as_ref()?;
+            self.tidal_pace.wait();
+            tidal.block_on(move |client| async move { client.v1_json(&path, &query).await })
+        };
+        if let Some(key) = dedup_key {
+            self.inflight_gets.run(key, run_once)
+        } else {
+            run_once()
+        }
     }
 
     /// TIDAL's words for a track, as a plugin reads them.
@@ -1115,28 +1332,17 @@ impl LunaHost for AppHost {
             dialog = dialog.set_title(title);
         }
         if let Some(start) = &request.default_path {
-            let start = std::path::Path::new(start);
-            // A folder, or a file name in a folder.
-            if start.is_dir() {
-                dialog = dialog.set_directory(start);
-            } else {
-                if let Some(folder) = start.parent().filter(|p| p.is_dir()) {
-                    dialog = dialog.set_directory(folder);
-                }
-                if request.save
-                    && let Some(name) = start.file_name()
-                {
-                    dialog = dialog.set_file_name(name.to_string_lossy());
-                }
+            let (folder, file_name) = resolve_dialog_default_path(request.save, start);
+            if let Some(folder) = folder {
+                dialog = dialog.set_directory(folder);
+            }
+            if let Some(name) = file_name {
+                dialog = dialog.set_file_name(name);
             }
         }
-        for (name, extensions) in &request.filters {
-            // "All files" has no extension to match.
-            if extensions.is_empty() || extensions.iter().any(|e| e == "*") {
-                continue;
-            }
+        for (name, extensions) in sanitize_dialog_filters(&request.filters) {
             let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
-            dialog = dialog.add_filter(name, &extensions);
+            dialog = dialog.add_filter(&name, &extensions);
         }
         if request.save {
             dialog.save_file().map(|path| vec![path])
@@ -1241,8 +1447,8 @@ impl LunaHost for AppHost {
             return NetVerdict::Deny("plugins cannot change the account here".into());
         };
         // The same check as the one that asked: only playlists and favourites.
-        let allowed =
-            account_api(url).is_some_and(|(_, path, _)| write_kind(method, &path).is_some());
+        let allowed = account_api(url)
+            .is_some_and(|(api, path, _)| write_kind_for(api, method, &path).is_some());
         if !allowed {
             return NetVerdict::Deny("plugins cannot change the account here".into());
         }
@@ -1422,13 +1628,16 @@ impl LunaHost for AppHost {
                 }
             }
             // Home's feed, the same permission: the app reads it for the plugin.
+            // Every decoded `/v2/home/...` path is handled here so trailing-slash,
+            // percent-encoded, or other sub-route variants never fall through to
+            // `account_api`.
             NetRequest::Fetch {
                 method,
                 url,
                 headers,
                 ..
-            } if account_request(headers) && tidal_v2_home_feed(url).is_some() => {
-                if method.eq_ignore_ascii_case("GET") {
+            } if account_request(headers) && tidal_v2_is_home(url) => {
+                if method.eq_ignore_ascii_case("GET") && tidal_v2_home_feed(url).is_some() {
                     NetVerdict::AskOpenApi
                 } else {
                     NetVerdict::Deny("plugins can only read TIDAL's Home feed".into())
@@ -1440,23 +1649,37 @@ impl LunaHost for AppHost {
                 headers,
                 ..
             } if account_request(headers) && account_api(url).is_some() => {
-                let path = account_api(url)
-                    .map(|(_, path, _)| path)
-                    .unwrap_or_default();
+                let (api, path) = account_api(url)
+                    .map(|(api, path, _)| (api, path))
+                    .unwrap_or((Api::V1, String::new()));
                 if !method.eq_ignore_ascii_case("GET") {
                     // Playlists and favourites, after the user said yes to
                     // this plugin (the runtime asks; see luna/writes.rs).
-                    return match write_kind(method, &path) {
+                    return match write_kind_for(api, method, &path) {
                         Some(what) => NetVerdict::Ask(what.into()),
                         None => NetVerdict::Deny(
                             "plugins can read the account through TIDAL's API, and change its playlists and favourites, nothing else".into(),
                         ),
                     };
                 }
+                if api == Api::V2 && !tidal_v2_read_allowed(&path) {
+                    return NetVerdict::Deny(
+                        "this TIDAL endpoint is not available to plugins through the account session"
+                            .into(),
+                    );
+                }
                 if stream_path(&path) {
                     return NetVerdict::ReadStream;
                 }
                 self.account_call(plugin, request, "read")
+            }
+            NetRequest::Fetch { url, headers, .. }
+                if account_request(headers) && is_tidal_host(url) =>
+            {
+                NetVerdict::Deny(
+                    "this TIDAL endpoint is not available to plugins through the account session"
+                        .into(),
+                )
             }
             NetRequest::Fetch { method, url, .. } if synth_dash_path(url).is_some() => {
                 if method.eq_ignore_ascii_case("GET") {
@@ -1522,65 +1745,97 @@ impl AppHost {
             .find(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
             .and_then(|(_, v)| v.as_str())
             .map(str::to_string);
-        let verb = method.clone();
-        let answer = self.tidal.as_ref().and_then(|tidal| {
-            self.tidal_pace.wait();
-            tidal.block_on(move |client| async move {
-                let query: Vec<(&str, String)> =
-                    query.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-                match api {
-                    Api::V1 => {
-                        client
-                            .v1_call(&verb, &path, &query, &form, if_none_match)
-                            .await
+        let dedup_key = (self.tidal.is_some()
+            && method == "GET"
+            && if_none_match.is_none()
+            && is_dedup_track_path(&shown))
+        .then(|| {
+            let mut key = format!("{}/{}", if api == Api::V1 { "v1" } else { "v2" }, shown);
+            if !query.is_empty() {
+                let mut pairs: Vec<(&str, &str)> = query
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                pairs.sort_unstable();
+                key.push('?');
+                for (i, (k, v)) in pairs.into_iter().enumerate() {
+                    if i > 0 {
+                        key.push('&');
                     }
-                    Api::V2 => {
-                        client
-                            .v2_call(&verb, &path, &query, &form, if_none_match)
-                            .await
-                    }
+                    key.push_str(k);
+                    key.push('=');
+                    key.push_str(v);
                 }
-            })
+            }
+            key
         });
-        let log_route = redact_user_path_for_log(&shown);
-        log::info!(
-            "Luna plugin {} {did} {method} {}/{log_route} through the app: {}",
-            plugin.unwrap_or("?"),
-            if api == Api::V1 { "v1" } else { "v2" },
-            match &answer {
-                Some((status, ..)) => status.to_string(),
-                None => "no answer".into(),
+        let exec = || {
+            let verb = method.clone();
+            let answer = self.tidal.as_ref().and_then(|tidal| {
+                self.tidal_pace.wait();
+                tidal.block_on(move |client| async move {
+                    let query: Vec<(&str, String)> =
+                        query.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                    match api {
+                        Api::V1 => {
+                            client
+                                .v1_call(&verb, &path, &query, &form, if_none_match)
+                                .await
+                        }
+                        Api::V2 => {
+                            client
+                                .v2_call(&verb, &path, &query, &form, if_none_match)
+                                .await
+                        }
+                    }
+                })
+            });
+            let log_route = redact_user_path_for_log(&shown);
+            log::info!(
+                "Luna plugin {} {did} {method} {}/{log_route} through the app: {}",
+                plugin.unwrap_or("?"),
+                if api == Api::V1 { "v1" } else { "v2" },
+                match &answer {
+                    Some((status, ..)) => status.to_string(),
+                    None => "no answer".into(),
+                }
+            );
+            match answer {
+                Some((status, body, etag)) => {
+                    // A change to the folders changes the account's list.
+                    let changed = match api {
+                        Api::V1 => playlist_changed(&shown),
+                        Api::V2 if shown.starts_with("my-collection/") => Some(None),
+                        Api::V2 => None,
+                    };
+                    if method != "GET"
+                        && (200..300).contains(&status)
+                        && let Some(changed) = changed
+                    {
+                        self.push(HostRequest::PlaylistChanged(changed));
+                    }
+                    let mut headers =
+                        vec![("Content-Type".to_string(), "application/json".to_string())];
+                    if let Some(etag) = etag {
+                        headers.push(("ETag".into(), etag));
+                    }
+                    NetVerdict::Respond {
+                        status,
+                        headers,
+                        body: body.into_bytes(),
+                    }
+                }
+                None => NetVerdict::Respond {
+                    status: 503,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                },
             }
-        );
-        match answer {
-            Some((status, body, etag)) => {
-                // A change to the folders changes the account's list.
-                let changed = match api {
-                    Api::V1 => playlist_changed(&shown),
-                    Api::V2 => Some(None),
-                };
-                if method != "GET"
-                    && (200..300).contains(&status)
-                    && let Some(changed) = changed
-                {
-                    self.push(HostRequest::PlaylistChanged(changed));
-                }
-                let mut headers =
-                    vec![("Content-Type".to_string(), "application/json".to_string())];
-                if let Some(etag) = etag {
-                    headers.push(("ETag".into(), etag));
-                }
-                NetVerdict::Respond {
-                    status,
-                    headers,
-                    body: body.into_bytes(),
-                }
-            }
-            None => NetVerdict::Respond {
-                status: 404,
-                headers: Vec::new(),
-                body: Vec::new(),
-            },
+        };
+        if let Some(key) = dedup_key {
+            self.inflight_account.run(key, exec)
+        } else {
+            exec()
         }
     }
 
@@ -1782,6 +2037,7 @@ fn tidal_v1(url: &str) -> Option<(String, Vec<(String, String)>)> {
 /// The path (under `my-collection/`) and query of a call to the account's
 /// playlist folders (`https://api.tidal.com/v2/my-collection/playlists/folders?folderId=root`),
 /// which TIDAL's own app makes in v2 (star-ratings' Rated folder).
+#[cfg(test)]
 fn tidal_v2_collection(url: &str) -> Option<(String, Vec<(String, String)>)> {
     tidal_path(url, "/v2/").filter(|(path, _)| path.starts_with("my-collection/"))
 }
@@ -1821,12 +2077,118 @@ fn tidal_v2_home_feed(url: &str) -> Option<(String, Vec<(String, String)>)> {
     })
 }
 
+/// Like [`write_kind`], scoped to the matching TIDAL API version so v2
+/// writes stay restricted to playlist folder operations and favourite mixes.
+fn write_kind_for(api: Api, method: &str, path: &str) -> Option<&'static str> {
+    match api {
+        Api::V1 => {
+            if path.starts_with("my-collection/") || path.starts_with("favorites/mixes/") {
+                return None;
+            }
+            write_kind(method, path)
+        }
+        Api::V2 => {
+            if path.starts_with("my-collection/") {
+                return write_kind(method, path);
+            }
+            if method.eq_ignore_ascii_case("PUT")
+                && matches!(path, "favorites/mixes/add" | "favorites/mixes/remove")
+            {
+                return Some("change your favourites");
+            }
+            None
+        }
+    }
+}
+
+/// True if `url` targets TIDAL's own domain (`*.tidal.com`).
+fn is_tidal_host(url: &str) -> bool {
+    url::Url::parse(url).ok().is_some_and(|u| {
+        u.host_str().is_some_and(|h| {
+            let h = h.trim_end_matches('.').to_ascii_lowercase();
+            h == "tidal.com" || h.ends_with(".tidal.com")
+        })
+    })
+}
+
+/// Resolves `(directory, file_name)` for an `rfd::FileDialog` from a plugin's
+/// `default_path`. For save dialogs, a bare filename (no path separator or
+/// drive/colon prefix) is treated strictly as a file name and never redirects
+/// the dialog directory even if a matching subdirectory exists in CWD.
+fn resolve_dialog_default_path(
+    save: bool,
+    raw: &str,
+) -> (Option<&std::path::Path>, Option<String>) {
+    let has_dir_sep = raw.contains('/') || raw.contains('\\') || raw.contains(':');
+    if save && !has_dir_sep {
+        let name = raw.trim();
+        if name.is_empty() || name == "." || name == ".." {
+            return (None, None);
+        }
+        return (None, Some(name.to_string()));
+    }
+    let start = std::path::Path::new(raw);
+    if start.is_dir() {
+        (Some(start), None)
+    } else {
+        let folder = start
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+        let name = save
+            .then(|| start.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .flatten();
+        (folder, name)
+    }
+}
+
+/// True for any TIDAL `/v2/` path whose decoded first non-empty path word is
+/// `"home"`, so all `/v2/home/...` variants stay inside the Home gate and
+/// never fall through to `account_api`.
+fn tidal_v2_is_home(url: &str) -> bool {
+    tidal_v2(url).is_some_and(|(path, _)| {
+        path_words(&path)
+            .into_iter()
+            .find(|word| !word.is_empty())
+            .is_some_and(|word| word == "home")
+    })
+}
+
+/// Read-only TIDAL `/v2/` top-level prefixes plugins may read through the
+/// app's session without an interactive prompt.
+const V2_READ_ALLOWLIST: &[&str] = &[
+    "my-collection",
+    "playlists",
+    "tracks",
+    "albums",
+    "artists",
+    "videos",
+    "mixes",
+    "search",
+    "suggestions",
+    "favorites",
+    "profiles",
+    "user-playlists",
+    "recommendations",
+    "artist",
+    "album",
+    "pages",
+];
+
+fn tidal_v2_read_allowed(path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or_default();
+    V2_READ_ALLOWLIST.contains(&first)
+}
+
+/// Any TIDAL v2 path on `api|desktop|listen.tidal.com/v2/*`.
+fn tidal_v2(url: &str) -> Option<(String, Vec<(String, String)>)> {
+    tidal_path(url, "/v2/")
+}
+
 /// Which API a plugin's call to the account goes to, its path and query.
 fn account_api(url: &str) -> Option<(Api, String, Query)> {
     tidal_v1(url)
         .map(|(path, query)| (Api::V1, path, query))
-        .or_else(|| tidal_v2_collection(url).map(|(path, query)| (Api::V2, path, query)))
-        .or_else(|| tidal_v2_home_feed(url).map(|(path, query)| (Api::V2, path, query)))
+        .or_else(|| tidal_v2(url).map(|(path, query)| (Api::V2, path, query)))
 }
 
 /// A path as a server reads it: decoded, in one case, cut at its separators.
@@ -1839,14 +2201,21 @@ fn path_words(path: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether a call under TIDAL's v1 reads a song's or video's playback answer
-/// (`tracks/{id}/playbackinfo`, `videos/{id}/urlpostpaywall`, ...), however
-/// it is spelled. Nothing a user names ever stands in a v1 path.
+/// Whether a call under TIDAL's v1/v2 reads a song's or video's playback answer
+/// (`tracks/{id}/playbackinfo`, `videos/{id}/urlpostpaywall`, `trackmanifests`,
+/// `videomanifests`, ...), however it is spelled.
 fn stream_path(path: &str) -> bool {
     path_words(path).iter().any(|word| {
-        ["playbackinfo", "urlpostpaywall", "streamurl", "offlineurl"]
-            .iter()
-            .any(|name| word.contains(name))
+        [
+            "playbackinfo",
+            "urlpostpaywall",
+            "streamurl",
+            "offlineurl",
+            "trackmanifests",
+            "videomanifests",
+        ]
+        .iter()
+        .any(|name| word.contains(name))
     })
 }
 
@@ -1972,9 +2341,10 @@ fn open_api_names_a_manifest(target: &str) -> bool {
 }
 
 /// The plugin's headers TIDAL reads on an openapi call. The placeholder
-/// sign-in and everything else stay behind; the body's type is the app's.
+/// sign-in and everything else stay behind; the body's type is the app's,
+/// and `Accept` defaults to `application/vnd.api+json` when omitted.
 fn open_api_headers(headers: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
-    headers
+    let mut out: Vec<(String, String)> = headers
         .iter()
         .filter(|(k, _)| {
             ["accept", "idempotency-key", "if-match", "if-none-match"]
@@ -1982,7 +2352,11 @@ fn open_api_headers(headers: &serde_json::Map<String, Value>) -> Vec<(String, St
                 .any(|name| k.eq_ignore_ascii_case(name))
         })
         .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-        .collect()
+        .collect();
+    if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+        out.push(("Accept".to_string(), "application/vnd.api+json".to_string()));
+    }
+    out
 }
 
 /// Which playlist an openapi write changed, as [`playlist_changed`] says it
@@ -2371,6 +2745,11 @@ mod tests {
             "tracks/1/offlineUrl",
             "tracks/1%2Fplayback%69nfo",
             "tracks/1/PLAYBACKINFO;a=b",
+            "trackManifests/1",
+            "tracks/1/trackmanifests",
+            "videoManifests/1",
+            "videos/1/videomanifests",
+            "track%4Danifests/1",
         ] {
             assert!(stream_path(path), "{path}");
         }
@@ -2550,15 +2929,15 @@ mod tests {
                 "{method} {path}"
             );
         }
-        // Allowed, with no TIDAL client (signed out): no answer.
+        // Allowed, with no TIDAL client (signed out): service unavailable.
         assert!(matches!(
             host.account_write(Some("P"), &request("DELETE")),
-            NetVerdict::Respond { status: 404, .. }
+            NetVerdict::Respond { status: 503, .. }
         ));
-        // No TIDAL client (signed out): nothing to read.
+        // No TIDAL client (signed out): service unavailable.
         assert!(matches!(
             host.outbound(Some("P"), &request("GET")),
-            NetVerdict::Respond { status: 404, .. }
+            NetVerdict::Respond { status: 503, .. }
         ));
     }
 
@@ -2584,14 +2963,14 @@ mod tests {
             body: None,
         };
         let folders = "https://api.tidal.com/v2/my-collection/playlists/folders";
-        // A read: made by the app (signed out here, so no answer), not sent
+        // A read: made by the app (signed out here, so 503), not sent
         // to TIDAL with the stand-in token.
         assert!(matches!(
             host.outbound(
                 Some("P"),
                 &call("GET", &format!("{folders}?folderId=root&countryCode=US"))
             ),
-            NetVerdict::Respond { status: 404, .. }
+            NetVerdict::Respond { status: 503, .. }
         ));
         assert_eq!(
             tidal_v2_collection(&format!("{folders}?folderId=root&countryCode=US")),
@@ -2619,7 +2998,7 @@ mod tests {
             assert!(
                 matches!(
                     host.account_write(Some("P"), &call("PUT", &url)),
-                    NetVerdict::Respond { status: 404, .. }
+                    NetVerdict::Respond { status: 503, .. }
                 ),
                 "{op}"
             );
@@ -3320,5 +3699,356 @@ mod tests {
             ctx.has_requested_repaint(),
             "boxes_changed keeps egui's settle pass for newly laid-out plugin elements"
         );
+    }
+
+    #[test]
+    fn allowlisted_tidal_v2_gets_are_proxied_and_unallowlisted_routes_are_denied() {
+        let mut headers = serde_json::Map::new();
+        headers.insert(
+            "Authorization".into(),
+            Value::from("Bearer tidalfast-account"),
+        );
+        let host = AppHost::new(None, None);
+        let call = |method: &str, url: &str| NetRequest::Fetch {
+            method: method.into(),
+            url: url.into(),
+            headers: headers.clone(),
+            body: None,
+        };
+        // Allowlisted read-only v2 endpoints are proxied via the app session
+        // (503 when signed out) rather than NetVerdict::Allow.
+        for url in [
+            "https://api.tidal.com/v2/my-collection/playlists/folders?folderId=root",
+            "https://api.tidal.com/v2/playlists/abc/items",
+            "https://api.tidal.com/v2/tracks/12345",
+            "https://api.tidal.com/v2/albums/67890",
+            "https://api.tidal.com/v2/artists/12345",
+            "https://api.tidal.com/v2/videos/98765",
+            "https://api.tidal.com/v2/mixes/0123/items",
+            "https://api.tidal.com/v2/search/?query=test&countryCode=US",
+            "https://api.tidal.com/v2/search?query=test",
+            "https://api.tidal.com/v2/suggestions/?query=test",
+            "https://api.tidal.com/v2/favorites/mixes/ids?limit=500",
+            "https://api.tidal.com/v2/profiles/42",
+            "https://api.tidal.com/v2/user-playlists/42/public",
+            "https://api.tidal.com/v2/recommendations/tracks",
+            "https://desktop.tidal.com/v2/artist/12345",
+            "https://listen.tidal.com/v2/album/67890",
+            "https://api.tidal.com/v2/pages/explore",
+        ] {
+            assert!(
+                matches!(
+                    host.outbound(Some("P"), &call("GET", url)),
+                    NetVerdict::Respond { status: 503, .. }
+                ),
+                "expected proxied 503 response for {url}"
+            );
+            // Non-GET writes on arbitrary v2 routes remain denied.
+            assert!(
+                matches!(
+                    host.outbound(Some("P"), &call("POST", url)),
+                    NetVerdict::Deny(_)
+                ),
+                "expected deny for POST {url}"
+            );
+        }
+        // Unallowlisted v2 endpoints and arbitrary TIDAL hosts with the account
+        // placeholder are explicitly denied (never proxied or leaked as Allow).
+        for url in [
+            "https://api.tidal.com/v2/feed/activities",
+            "https://api.tidal.com/v2/my-activity/timeline",
+            "https://api.tidal.com/v2/users/1/subscription",
+            "https://api.tidal.com/v2/sessions",
+            "https://api.tidal.com/v2/trackmanifests/1",
+            "https://api.tidal.com/v2/videomanifests/1",
+            "https://api.tidal.com/v2/search-evil/test",
+            "https://api.tidal.com/v3/other",
+        ] {
+            assert!(
+                matches!(
+                    host.outbound(Some("P"), &call("GET", url)),
+                    NetVerdict::Deny(_)
+                ),
+                "expected deny for GET {url}"
+            );
+        }
+        // Manifest reads under allowlisted prefixes still route to ReadStream.
+        assert_eq!(
+            host.outbound(
+                Some("P"),
+                &call("GET", "https://api.tidal.com/v2/tracks/1/trackmanifests")
+            ),
+            NetVerdict::ReadStream
+        );
+        assert_eq!(
+            host.outbound(
+                Some("P"),
+                &call("GET", "https://api.tidal.com/v1/videos/1/videomanifests")
+            ),
+            NetVerdict::ReadStream
+        );
+    }
+
+    #[test]
+    fn v2_home_variants_never_bypass_open_api_gate() {
+        let mut headers = serde_json::Map::new();
+        headers.insert(
+            "Authorization".into(),
+            Value::from("Bearer tidalfast-account"),
+        );
+        let host = AppHost::new(None, None);
+        let get = |url: &str| NetRequest::Fetch {
+            method: "GET".into(),
+            url: url.into(),
+            headers: headers.clone(),
+            body: None,
+        };
+        // Valid Home reads require explicit OpenAPI permission.
+        for ok in [
+            "https://api.tidal.com/v2/home/feed/static?deviceType=BROWSER",
+            "https://api.tidal.com/v2/home/pages/HOME_PAGE_MY_MIXES/view-all?deviceType=BROWSER",
+        ] {
+            assert_eq!(
+                host.outbound(Some("P"), &get(ok)),
+                NetVerdict::AskOpenApi,
+                "{ok}"
+            );
+        }
+        // Trailing-slash, percent-encoded, uppercase, leading-slash, and other
+        // `/v2/home/...` variants must be denied and never fall through to
+        // `account_api`.
+        for bypass in [
+            "https://api.tidal.com/v2/home/feed/static/",
+            "https://api.tidal.com/v2/home/feed/%73tatic",
+            "https://api.tidal.com/v2/%68ome/feed/static",
+            "https://api.tidal.com/v2/HOME/feed/static",
+            "https://api.tidal.com/v2//home/feed/static",
+            "https://api.tidal.com/v2/home/pages/HOME_PAGE_MY_MIXES/view-all/",
+            "https://api.tidal.com/v2/home/pages/x",
+            "https://api.tidal.com/v2/home/feed/static/more",
+            "https://api.tidal.com/v2/home/pages/%2e%2e/view-all",
+        ] {
+            assert!(
+                matches!(host.outbound(Some("P"), &get(bypass)), NetVerdict::Deny(_)),
+                "expected deny for home bypass candidate {bypass}"
+            );
+        }
+    }
+
+    #[test]
+    fn inflight_dedup_wakes_followers_when_leader_panics() {
+        use std::sync::mpsc;
+        let dedup = std::sync::Arc::new(InflightDedup::<usize>::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let d_leader = std::sync::Arc::clone(&dedup);
+        let leader = std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                d_leader.run("tracks/99".into(), || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    panic!("leader boom");
+                })
+            }));
+        });
+
+        entered_rx.recv().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let d_follower = std::sync::Arc::clone(&dedup);
+        let follower = std::thread::spawn(move || {
+            let val = d_follower.run("tracks/99".into(), || 42usize);
+            let _ = done_tx.send(val);
+        });
+
+        // Give the follower a moment to observe the slot and park on the condvar.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        release_tx.send(()).unwrap();
+
+        let follower_val = done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("follower must wake up and run fallback when leader panics");
+        assert_eq!(follower_val, 42);
+        leader.join().unwrap();
+        follower.join().unwrap();
+
+        // Subsequent callers under the same key run cleanly after cleanup.
+        assert_eq!(dedup.run("tracks/99".into(), || 99usize), 99);
+    }
+
+    #[test]
+    fn resolve_dialog_default_path_keeps_save_basename_without_directory() {
+        // Bare filename for a save dialog never sets a directory even when a
+        // matching directory name exists on disk in CWD (e.g. `src`).
+        assert_eq!(
+            resolve_dialog_default_path(true, "src"),
+            (None, Some("src".into()))
+        );
+        assert_eq!(
+            resolve_dialog_default_path(true, "playlist.json"),
+            (None, Some("playlist.json".into()))
+        );
+        assert_eq!(resolve_dialog_default_path(true, ".."), (None, None));
+        assert_eq!(resolve_dialog_default_path(true, "."), (None, None));
+        // An existing directory path for an open dialog still sets `directory`.
+        let temp = std::env::temp_dir();
+        let temp_str = temp.to_string_lossy().into_owned();
+        let (dir, name) = resolve_dialog_default_path(false, &temp_str);
+        assert_eq!(dir, Some(temp.as_path()));
+        assert_eq!(name, None);
+    }
+
+    #[test]
+    fn token_bucket_bursts_immediately_then_paces_refills() {
+        let pace = Pace::token_bucket(5, std::time::Duration::from_millis(20));
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            pace.wait();
+        }
+        let burst_elapsed = start.elapsed();
+        assert!(
+            burst_elapsed < std::time::Duration::from_millis(50),
+            "5-token burst should complete immediately, took {burst_elapsed:?}"
+        );
+        // 2 more calls past burst must wait ~40 ms total.
+        pace.wait();
+        pace.wait();
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(35),
+            "post-burst calls must pace at refill gap, elapsed {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn inflight_dedup_coalesces_concurrent_identical_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dedup = std::sync::Arc::new(InflightDedup::<usize>::default());
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let d = std::sync::Arc::clone(&dedup);
+                let c = std::sync::Arc::clone(&calls);
+                std::thread::spawn(move || {
+                    d.run("tracks/42".into(), || {
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        c.fetch_add(1, Ordering::SeqCst) + 1
+                    })
+                })
+            })
+            .collect();
+        let results: Vec<usize> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(results, vec![1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn file_dialog_filters_sanitize_extensions() {
+        let cleaned = sanitize_dialog_filters(&[
+            ("All".into(), vec!["*".into()]),
+            (
+                "Audio".into(),
+                vec![
+                    ".flac".into(),
+                    "*.mp3".into(),
+                    "FLAC".into(),
+                    "song.m4a".into(),
+                    "C:\\bad\\path.wav".into(),
+                    "../evil".into(),
+                    "bad;ext".into(),
+                ],
+            ),
+            ("".into(), vec!["json".into()]),
+        ]);
+        assert_eq!(
+            cleaned,
+            vec![
+                (
+                    "Audio".into(),
+                    vec!["flac".into(), "mp3".into(), "m4a".into()]
+                ),
+                ("Files".into(), vec!["json".into()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn v2_favorite_mix_writes_and_openapi_accept_and_dedup_paths_match_dec_2026_rules() {
+        let mut headers = serde_json::Map::new();
+        headers.insert(
+            "authorization".into(),
+            Value::from("Bearer tidalfast-account"),
+        );
+        let host = AppHost::new(None, None);
+        let call = |method: &str, url: &str| NetRequest::Fetch {
+            method: method.into(),
+            url: url.into(),
+            headers: headers.clone(),
+            body: None,
+        };
+        for op in ["add", "remove"] {
+            let url = format!("https://api.tidal.com/v2/favorites/mixes/{op}?mixIds=m1");
+            assert_eq!(
+                host.outbound(Some("P"), &call("PUT", &url)),
+                NetVerdict::Ask("change your favourites".into()),
+                "PUT v2/favorites/mixes/{op} should ask for favourites write"
+            );
+            assert!(
+                matches!(
+                    host.account_write(Some("P"), &call("PUT", &url)),
+                    NetVerdict::Respond { status: 503, .. }
+                ),
+                "approved PUT v2/favorites/mixes/{op} returns 503 when signed out"
+            );
+            assert!(
+                matches!(
+                    host.outbound(Some("P"), &call("POST", &url)),
+                    NetVerdict::Deny(_)
+                ),
+                "POST v2/favorites/mixes/{op} must be denied"
+            );
+            let v1_url = format!("https://api.tidal.com/v1/favorites/mixes/{op}?mixIds=m1");
+            assert!(
+                matches!(
+                    host.outbound(Some("P"), &call("PUT", &v1_url)),
+                    NetVerdict::Deny(_)
+                ),
+                "PUT v1/favorites/mixes/{op} must be denied"
+            );
+        }
+        assert!(matches!(
+            host.outbound(
+                Some("P"),
+                &call("PUT", "https://api.tidal.com/v2/favorites/mixes/other")
+            ),
+            NetVerdict::Deny(_)
+        ));
+
+        // open_api_headers adds default Accept when caller omits it, and keeps custom Accept.
+        let omitted = json!({"Authorization": "Bearer tidalfast-account", "Idempotency-Key": "k1"});
+        let mut defaulted = open_api_headers(omitted.as_object().unwrap());
+        defaulted.sort();
+        assert_eq!(
+            defaulted,
+            [
+                ("Accept".to_string(), "application/vnd.api+json".to_string()),
+                ("Idempotency-Key".to_string(), "k1".to_string()),
+            ]
+        );
+        let custom = json!({"accept": "application/json"});
+        assert_eq!(
+            open_api_headers(custom.as_object().unwrap()),
+            [("accept".to_string(), "application/json".to_string())]
+        );
+
+        // In-flight dedup covers both playbackinfo and playbackinfopostpaywall.
+        assert!(is_dedup_track_path("tracks/12345"));
+        assert!(is_dedup_track_path("tracks/12345/playbackinfo"));
+        assert!(is_dedup_track_path("tracks/12345/playbackinfopostpaywall"));
+        assert!(is_dedup_track_path("tracks/12345/PLAYBACKINFOPOSTPAYWALL"));
+        assert!(!is_dedup_track_path("tracks/12345/lyrics"));
+        assert!(!is_dedup_track_path(
+            "tracks/not-a-number/playbackinfopostpaywall"
+        ));
     }
 }

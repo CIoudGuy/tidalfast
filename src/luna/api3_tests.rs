@@ -105,7 +105,7 @@ fn a_dispatch_that_does_nothing_leaves_a_line_in_the_plugins_log() {
         r##"
 const d = (type, payload) => lib.redux.store.dispatch({ type, payload });
 d("route/LOADER_DATA__ALBUM", {});
-d("settings/SET_AUTOPLAY", true);
+d("settings/SET_LANGUAGE", "en");
 d("made/UP_ACTION", {});
 d("playQueue/MOVE_TRACK", {});
 d("search/SEARCH_COMMIT", { searchPhrase: "  " });
@@ -126,7 +126,7 @@ R.done = true;
             );
             assert!(
                 has(
-                    "Redux action settings/SET_AUTOPLAY does nothing in Tidalfast: Tidalfast's settings belong to the user"
+                    "Redux action settings/SET_LANGUAGE does nothing in Tidalfast: Tidalfast's settings belong to the user"
                 ),
                 "{logs:?}"
             );
@@ -546,7 +546,7 @@ R.done = true;
     );
     assert_eq!(
         r["palette"],
-        "light|#eeeeee|rgba(0, 0, 0, 0.87)|#31d8ff|#eeeeee|#a7a7a9|#212121|#d32f2f|#fff",
+        "dark|#eeeeee|rgba(0, 0, 0, 0.87)|#31d8ff|#eeeeee|#a7a7a9|#212121|#d32f2f|#fff",
         "{r}"
     );
     assert_eq!(r["type"], "14|1.2rem|1.05rem|500|1.5rem|#bdbdbd", "{r}");
@@ -561,7 +561,7 @@ R.done = true;
         "{r}"
     );
     assert_eq!(r["over"], "#212121|12|#eeeeee|#31d8ff|#eeeeee", "{r}");
-    assert_eq!(r["apply"], "[{\"a\":1},{}]", "{r}");
+    assert_eq!(r["apply"], "[{},{\"a\":1}]", "{r}");
 }
 
 /// QuickJS has no `Intl`, so `Number#toLocaleString` was `toString`:

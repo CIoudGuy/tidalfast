@@ -145,7 +145,7 @@ impl TidalClient {
         let mut entries = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
-            let mut call = Call::new(Method::GET, url.clone()).query("include", INCLUDE);
+            let mut call = Call::openapi(Method::GET, url.clone()).query("include", INCLUDE);
             if let Some(cursor) = &cursor {
                 call = call.query("page[cursor]", cursor);
             }
@@ -190,12 +190,12 @@ impl TidalClient {
     }
 
     async fn track_json(&self, id: &str) -> Result<Value> {
-        self.get(Call::new(Method::GET, self.v1(&format!("tracks/{id}"))))
+        self.get(Call::v1(Method::GET, self.v1(&format!("tracks/{id}"))))
             .await
     }
 
     async fn video_json(&self, id: &str) -> Result<Value> {
-        self.get(Call::new(Method::GET, self.v1(&format!("videos/{id}"))))
+        self.get(Call::v1(Method::GET, self.v1(&format!("videos/{id}"))))
             .await
     }
 
@@ -240,7 +240,7 @@ impl TidalClient {
         let url = format!("{}/playlists/{id}/relationships/items", self.openapi_base);
         for chunk in targets.chunks(super::REMOVE_CHUNK) {
             let body = json!({ "data": chunk });
-            self.send(Call::new(Method::DELETE, url.clone()).json_api(&body))
+            self.send(Call::openapi(Method::DELETE, url.clone()).json_api(&body))
                 .await?;
         }
         let mut state = V2Playlists::lock(self);
@@ -304,7 +304,7 @@ impl TidalClient {
             json!({ "data": [moved] })
         };
         let url = format!("{}/playlists/{id}/relationships/items", self.openapi_base);
-        self.send(Call::new(Method::PATCH, url).json_api(&body))
+        self.send(Call::openapi(Method::PATCH, url).json_api(&body))
             .await?;
         let mut state = V2Playlists::lock(self);
         state.insert_broken(id.to_string(), Instant::now());

@@ -64,7 +64,52 @@ fn id(name: &str) -> Id {
     Id::new(("scroll-anchor", name))
 }
 
+/// Local per-frame block accumulator that avoids acquiring `ctx.data_mut` on
+/// every card or row. Call [`start`], record each block with
+/// [`AnchorPass::block`], and commit once at the end of the page with
+/// [`AnchorPass::settle`].
+pub struct AnchorPass {
+    pass: Pass,
+}
+
+impl AnchorPass {
+    /// Record a block of the page from `top` to `bottom` on screen; `acted`
+    /// when the user interacted with it this frame.
+    pub fn block(&mut self, key: impl Hash + std::fmt::Debug, top: f32, bottom: f32, acted: bool) {
+        let block_id = Id::new(key);
+        let at = self.pass.origin;
+        self.pass.blocks.push(Block {
+            id: block_id,
+            top: top - at,
+            bottom: bottom - at,
+        });
+        if acted {
+            self.pass.acted = Some(block_id);
+        }
+    }
+
+    /// Commit the accumulated blocks with a single `ctx.data_mut` lock.
+    pub fn settle(self, ui: &Ui) {
+        settle_with_pass(ui, self.pass);
+    }
+}
+
+/// Start a local per-frame anchor pass without touching `ctx.data_mut`.
+pub fn start(ui: &Ui) -> AnchorPass {
+    let origin = ui.cursor().top();
+    let clip = ui.clip_rect();
+    AnchorPass {
+        pass: Pass {
+            origin,
+            view: (clip.top() - origin, clip.bottom() - origin),
+            blocks: Vec::with_capacity(24),
+            acted: None,
+        },
+    }
+}
+
 /// Start of the page's content: call first, before anything the page draws.
+#[allow(dead_code)]
 pub fn begin(ui: &Ui) {
     let origin = ui.cursor().top();
     let clip = ui.clip_rect();
@@ -82,6 +127,7 @@ pub fn begin(ui: &Ui) {
 
 /// A block of the page, from `top` to `bottom` on screen; `acted` when the
 /// user did something in it this frame.
+#[allow(dead_code)]
 pub fn block(ui: &Ui, key: impl Hash + std::fmt::Debug, top: f32, bottom: f32, acted: bool) {
     let block_id = Id::new(key);
     ui.ctx().data_mut(|d| {
@@ -105,25 +151,29 @@ pub fn reset(ctx: &Context) {
 
 /// The end of the page: works out how far the view has to move to keep
 /// what the user is looking at where it was.
+#[allow(dead_code)]
 pub fn settle(ui: &Ui) {
+    let pass = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<Pass>(id("pass")))
+        .unwrap_or_default();
+    settle_with_pass(ui, pass);
+}
+
+fn settle_with_pass(ui: &Ui, pass: Pass) {
     let ctx = ui.ctx();
-    let offset = offset(ctx);
-    let (pass, memory) = ctx.data_mut(|d| {
-        (
-            d.get_temp::<Pass>(id("pass")).unwrap_or_default(),
-            d.get_temp::<Memory>(id("memory")).unwrap_or_default(),
-        )
-    });
-    let acted = pass.acted.or(memory.acted);
-    let shift = anchor_shift(&memory, &pass, acted, offset > 0.0);
-    // The block acted on stays the anchor while it is in view.
-    let acted = acted.filter(|a| {
-        pass.blocks
-            .iter()
-            .find(|b| b.id == *a)
-            .is_some_and(|b| in_view(b, pass.view))
-    });
     ctx.data_mut(|d| {
+        let offset = d.get_temp::<f32>(id("offset")).unwrap_or(0.0);
+        let memory = d.remove_temp::<Memory>(id("memory")).unwrap_or_default();
+        let acted = pass.acted.or(memory.acted);
+        let shift = anchor_shift(&memory, &pass, acted, offset > 0.0);
+        // The block acted on stays the anchor while it is in view.
+        let acted = acted.filter(|a| {
+            pass.blocks
+                .iter()
+                .find(|b| b.id == *a)
+                .is_some_and(|b| in_view(b, pass.view))
+        });
         d.insert_temp(
             id("memory"),
             Memory {

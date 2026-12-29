@@ -299,17 +299,36 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         app.settings.lyrics_width,
         ui.available_width() - super::topbar::least_width(ui.ctx()),
     );
+    let native = crate::native_theme::active();
+    let frame_fill = if let Some(nt) = native.as_deref() {
+        let reg = nt.region(crate::native_theme::RegionKind::Queue);
+        if reg.has_fill || reg.has_glass() {
+            egui::Color32::TRANSPARENT
+        } else {
+            palette.panel
+        }
+    } else {
+        palette.panel
+    };
+    let margin = Margin::symmetric(12, 12);
+    let mut native_painted = false;
     let panel = egui::Panel::right("lyrics-panel")
         .resizable(true)
         .default_size(app.settings.lyrics_width)
         .size_range(fit.range.clone())
         .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .fill(palette.panel)
-                .inner_margin(Margin::symmetric(12, 12)),
-        );
+        .frame(Frame::new().fill(frame_fill).inner_margin(margin));
     let response = panel.show(ui, |ui| {
+        if let Some(nt) = native.as_deref() {
+            let full = ui.max_rect() + margin;
+            native_painted = crate::native_theme::paint::paint_region_bg(
+                ui,
+                full,
+                egui::CornerRadius::ZERO,
+                crate::native_theme::RegionKind::Queue,
+                nt,
+            );
+        }
         let window_controls = super::window_controls_reservation(
             ui.ctx(),
             false,
@@ -355,7 +374,17 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         contents(app, ui);
     });
-    let current_width = response.response.rect.width();
+    let edge = response.response.rect;
+    if let Some(nt) = native.as_deref() {
+        let native_stroke = crate::native_theme::paint::region_stroke(nt);
+        if !(native_painted && native_stroke.is_some()) {
+            let stroke =
+                native_stroke.unwrap_or_else(|| egui::Stroke::new(1.0, palette.hairline()));
+            ui.painter()
+                .vline(edge.left() + stroke.width * 0.5, edge.y_range(), stroke);
+        }
+    }
+    let current_width = edge.width();
     if (app.settings.lyrics_width - current_width).abs() > 1.0
         && super::panel_width_chosen(ui.ctx(), "lyrics-panel", &fit)
     {
@@ -462,7 +491,11 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     if let Some(offset) = lyrics_follow::offset(ui.ctx(), scope) {
         scroll_area = scroll_area.vertical_scroll_offset(offset);
     }
+    let prev_scroll_style = super::apply_scrollbar_theme(ui);
     let scroll = crate::autoscroll::show(ui, scroll_area, egui::Vec2b::new(false, true), |ui| {
+        if let Some(prev) = &prev_scroll_style {
+            *ui.style_mut() = (**prev).clone();
+        }
         let origin = ui.cursor().top();
         let wrap_width = ui.available_width();
         let font = theme::semibold(LINE_SIZE);
@@ -540,6 +573,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
         // Room for the last line to rise to where a sung line sits.
         ui.add_space((height * (1.0 - SUNG_LINE_AT)).max(60.0));
     });
+    if let Some(prev) = prev_scroll_style {
+        *ui.style_mut() = (*prev).clone();
+    }
     if let Some(at_ms) = seek {
         app.actions.push(Action::Seek(at_ms));
         app.lyrics_following = true;

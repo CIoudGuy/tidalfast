@@ -314,7 +314,14 @@ pub(crate) mod css {
     }
 
     fn strip_important(value: &str) -> &str {
-        value.trim().trim_end_matches("!important").trim()
+        let v = value.trim();
+        if let Some(rest) = strip_suffix_ignore_ascii_case(v, "important") {
+            let before = rest.trim_end();
+            if let Some(clean) = before.strip_suffix('!') {
+                return clean.trim_end();
+            }
+        }
+        v
     }
 
     /// A CSS colour: hex, `rgb[a]()`, `hsl[a]()`, `color-mix(in srgb, ...)`,
@@ -628,11 +635,31 @@ pub(crate) mod css {
             (Some(kw), Some(sp), _, _) if kw.eq_ignore_ascii_case("in") => (sp, "shorter"),
             _ => ("srgb", "shorter"),
         };
+        fn separate_glued_pct(input: &str) -> Cow<'_, str> {
+            let bytes = input.as_bytes();
+            let needs_split = bytes.windows(2).any(|w| {
+                w[0] == b')' && (w[1].is_ascii_digit() || matches!(w[1], b'.' | b'+' | b'-'))
+            });
+            if !needs_split {
+                return Cow::Borrowed(input);
+            }
+            let mut out = String::with_capacity(input.len() + 4);
+            let mut prev_close = false;
+            for ch in input.chars() {
+                if prev_close && (ch.is_ascii_digit() || matches!(ch, '.' | '+' | '-')) {
+                    out.push(' ');
+                }
+                out.push(ch);
+                prev_close = ch == ')';
+            }
+            Cow::Owned(out)
+        }
         let side = |p: &str| -> Option<(Color32, Option<f32>)> {
+            let normalized = separate_glued_pct(p.trim());
             let mut pct = None;
             let mut first_col: Option<&str> = None;
             let mut multi_col: Option<String> = None;
-            for tok in words_iter(p.trim()) {
+            for tok in words_iter(&normalized) {
                 if tok.ends_with('%') {
                     if pct.is_none() {
                         pct = tok
@@ -3848,6 +3875,8 @@ struct Xf {
     fy: f32,
     scale: f32,
     rot: f32,
+    flip_x: bool,
+    flip_y: bool,
 }
 
 impl Default for Xf {
@@ -3859,6 +3888,8 @@ impl Default for Xf {
             fy: 0.0,
             scale: 1.0,
             rot: 0.0,
+            flip_x: false,
+            flip_y: false,
         }
     }
 }
@@ -3947,10 +3978,26 @@ impl Xf {
                 "scale" | "scale3d" => {
                     let sx = args.first().and_then(|a| num(a)).unwrap_or(1.0);
                     let sy = args.get(1).and_then(|a| num(a)).unwrap_or(sx);
-                    x.scale *= (sx + sy) / 2.0;
+                    if sx < 0.0 {
+                        x.flip_x = !x.flip_x;
+                    }
+                    if sy < 0.0 {
+                        x.flip_y = !x.flip_y;
+                    }
+                    x.scale *= (sx.abs() + sy.abs()) / 2.0;
                 }
-                // One-axis scales stretch the box itself (see `stretch`).
-                "scalex" | "scaley" => {}
+                // One-axis scales stretch the box itself (see `stretch`), while
+                // negative values mirror the rendered shapes.
+                "scalex" => {
+                    if args.first().and_then(|a| num(a)).is_some_and(|v| v < 0.0) {
+                        x.flip_x = !x.flip_x;
+                    }
+                }
+                "scaley" => {
+                    if args.first().and_then(|a| num(a)).is_some_and(|v| v < 0.0) {
+                        x.flip_y = !x.flip_y;
+                    }
+                }
                 "rotate" | "rotatez" => x.rot += angle(args.first().copied().unwrap_or("0")),
                 _ => {}
             }
@@ -3967,11 +4014,13 @@ impl Xf {
             fy: l(a.fy, b.fy),
             scale: l(a.scale, b.scale),
             rot: l(a.rot, b.rot),
+            flip_x: if t < 0.5 { a.flip_x } else { b.flip_x },
+            flip_y: if t < 0.5 { a.flip_y } else { b.flip_y },
         }
     }
 
     fn css(&self) -> String {
-        format!(
+        let mut out = format!(
             "translate({}px,{}px) translate({}%,{}%) scale({}) rotate({}rad)",
             self.tx,
             self.ty,
@@ -3979,7 +4028,14 @@ impl Xf {
             self.fy * 100.0,
             self.scale,
             self.rot
-        )
+        );
+        if self.flip_x {
+            out.push_str(" scaleX(-1)");
+        }
+        if self.flip_y {
+            out.push_str(" scaleY(-1)");
+        }
+        out
     }
 
     fn offset(&self, size: Vec2) -> Vec2 {
@@ -5780,15 +5836,18 @@ fn positioned(ui: &mut egui::Ui, node: &VNode, container: Rect, inherit: Inherit
     if let Some(h) = height {
         styled.style.height = Some(format!("{h}px"));
     }
-    // The translation is applied here; draw() only rotates/scales.
-    styled.style.transform = (xf.rot != 0.0 || xf.scale != 1.0).then(|| {
-        Xf {
-            scale: xf.scale,
-            rot: xf.rot,
-            ..Xf::default()
-        }
-        .css()
-    });
+    // The translation is applied here; draw() only rotates/scales/flips.
+    styled.style.transform =
+        (xf.rot != 0.0 || xf.scale != 1.0 || xf.flip_x || xf.flip_y).then(|| {
+            Xf {
+                scale: xf.scale,
+                rot: xf.rot,
+                flip_x: xf.flip_x,
+                flip_y: xf.flip_y,
+                ..Xf::default()
+            }
+            .css()
+        });
     // Its position and translation are worked out here and taken off the
     // style below; whether it forms a stacking context goes with it.
     let context = stacking_context(style);
@@ -5993,6 +6052,8 @@ fn block(tag: &str) -> bool {
             | "tr"
             | "hr"
             | "menu"
+            | "details"
+            | "summary"
     )
 }
 
@@ -7389,7 +7450,16 @@ fn draw_styled(ui: &mut egui::Ui, node: &VNode, style: &Style, parent: Inherit, 
         let r = ui
             .with_visual_transform(t, |ui| {
                 ui.set_clip_rect(clip);
-                shown = draw_turned(ui, node, style, xf.rot, stretch, parent, cx);
+                shown = draw_turned(
+                    ui,
+                    node,
+                    style,
+                    xf.rot,
+                    [xf.flip_x, xf.flip_y],
+                    stretch,
+                    parent,
+                    cx,
+                );
             })
             .response
             .rect;
@@ -7399,19 +7469,30 @@ fn draw_styled(ui: &mut egui::Ui, node: &VNode, style: &Style, parent: Inherit, 
         }
         return shown;
     }
-    draw_turned(ui, node, style, xf.rot, stretch, parent, cx)
+    draw_turned(
+        ui,
+        node,
+        style,
+        xf.rot,
+        [xf.flip_x, xf.flip_y],
+        stretch,
+        parent,
+        cx,
+    )
 }
 
-/// [`draw_box`] for a box its transform turns. A box holding words or other
-/// elements (custom-fonts' tilted Comic Sans tag) is drawn upright, then
-/// everything it painted is turned about its centre, words included, as a
-/// browser turns the whole box; its place in the layout stays upright. A
-/// picture or an empty box (a spinner's ring) turns itself.
+/// [`draw_box`] for a box its transform turns or mirrors. A box holding words
+/// or other elements (custom-fonts' tilted Comic Sans tag) is drawn upright,
+/// then everything it painted is turned/flipped about its centre, words
+/// included, as a browser transforms the whole box; its place in the layout
+/// stays upright. A picture or an empty box (a spinner's ring) turns itself.
+#[allow(clippy::too_many_arguments)]
 fn draw_turned(
     ui: &mut egui::Ui,
     node: &VNode,
     style: &Style,
     rot: f32,
+    flip: [bool; 2],
     stretch: Vec2,
     parent: Inherit,
     cx: &Cx,
@@ -7429,7 +7510,7 @@ fn draw_turned(
         };
         let layer = ui.layer_id();
         let from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
-        let r = ui.scope(|ui| draw_turned(ui, node, &plain, rot, stretch, parent, cx));
+        let r = ui.scope(|ui| draw_turned(ui, node, &plain, rot, flip, stretch, parent, cx));
         apply_mask(ui.ctx(), layer, from, r.response.rect, &mask);
         return r.inner;
     }
@@ -7438,25 +7519,31 @@ fn draw_turned(
     if holds && clips_to_text(style) {
         return draw_clipped_to_text(ui, node, style, stretch, parent, cx);
     }
-    if rot == 0.0
-        || !holds
-        || matches!(
-            node.tag.as_str(),
-            "img" | "svg" | "canvas" | "video" | "input" | "textarea" | "select"
-        )
-    {
+    let replaced = matches!(
+        node.tag.as_str(),
+        "img" | "svg" | "canvas" | "video" | "input" | "textarea" | "select"
+    );
+    let post_turn = rot != 0.0 && holds && !replaced;
+    let post_flip = flip[0] || flip[1];
+    if !post_turn && !post_flip {
         return draw_box(ui, node, style, rot, stretch, parent, cx);
     }
     let layer = ui.layer_id();
     let from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
-    let r = ui.scope(|ui| draw_box(ui, node, style, 0.0, stretch, parent, cx));
+    let inner_rot = if post_turn { 0.0 } else { rot };
+    let r = ui.scope(|ui| draw_box(ui, node, style, inner_rot, stretch, parent, cx));
     let to = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
     let centre = r.response.rect.center();
     ui.ctx().graphics_mut(|g| {
         let list = g.entry(layer);
         for i in from..to {
             list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
-                turn_shape(&mut c.shape, centre, rot);
+                if post_turn {
+                    turn_shape(&mut c.shape, centre, rot);
+                }
+                if post_flip {
+                    flip_shape(&mut c.shape, centre, flip[0], flip[1]);
+                }
             });
         }
     });
@@ -7919,7 +8006,110 @@ fn turn_shape(shape: &mut egui::Shape, centre: Pos2, rot: f32) {
     }
 }
 
+/// Mirror a painted shape horizontally (`flip_x`) and/or vertically (`flip_y`)
+/// about `centre` (for CSS `scaleX(-1)` / `scaleY(-1)` / `scale(-1, 1)`).
+fn flip_shape(shape: &mut egui::Shape, centre: Pos2, flip_x: bool, flip_y: bool) {
+    let at = |p: Pos2| {
+        Pos2::new(
+            if flip_x { 2.0 * centre.x - p.x } else { p.x },
+            if flip_y { 2.0 * centre.y - p.y } else { p.y },
+        )
+    };
+    let odd = flip_x ^ flip_y;
+    match shape {
+        egui::Shape::Vec(shapes) => {
+            for s in shapes {
+                flip_shape(s, centre, flip_x, flip_y);
+            }
+        }
+        egui::Shape::Rect(r) => {
+            r.rect = Rect::from_center_size(at(r.rect.center()), r.rect.size());
+            if odd {
+                r.angle = -r.angle;
+            }
+            let c = r.corner_radius;
+            let c = if flip_x {
+                CornerRadius {
+                    nw: c.ne,
+                    ne: c.nw,
+                    se: c.sw,
+                    sw: c.se,
+                }
+            } else {
+                c
+            };
+            r.corner_radius = if flip_y {
+                CornerRadius {
+                    nw: c.sw,
+                    ne: c.se,
+                    se: c.ne,
+                    sw: c.nw,
+                }
+            } else {
+                c
+            };
+            if let Some(brush) = r.brush.as_mut() {
+                let b = std::sync::Arc::make_mut(brush);
+                if flip_x {
+                    std::mem::swap(&mut b.uv.min.x, &mut b.uv.max.x);
+                }
+                if flip_y {
+                    std::mem::swap(&mut b.uv.min.y, &mut b.uv.max.y);
+                }
+            }
+        }
+        egui::Shape::Text(t) => {
+            t.pos = at(t.pos);
+            if odd {
+                t.angle = -t.angle;
+            }
+        }
+        egui::Shape::Circle(c) => c.center = at(c.center),
+        egui::Shape::Ellipse(e) => {
+            e.center = at(e.center);
+            if odd {
+                e.angle = -e.angle;
+            }
+        }
+        egui::Shape::LineSegment { points, .. } => {
+            for p in points {
+                *p = at(*p);
+            }
+        }
+        egui::Shape::Path(p) => {
+            for q in &mut p.points {
+                *q = at(*q);
+            }
+        }
+        egui::Shape::Mesh(m) => {
+            let m = std::sync::Arc::make_mut(m);
+            for v in &mut m.vertices {
+                v.pos = at(v.pos);
+            }
+            if odd {
+                for tri in m.indices.as_chunks_mut::<3>().0 {
+                    tri.swap(1, 2);
+                }
+            }
+        }
+        egui::Shape::QuadraticBezier(b) => {
+            for p in &mut b.points {
+                *p = at(*p);
+            }
+        }
+        egui::Shape::CubicBezier(b) => {
+            for p in &mut b.points {
+                *p = at(*p);
+            }
+        }
+        egui::Shape::Noop | egui::Shape::Callback(_) => {}
+    }
+}
+
 thread_local! {
+    /// Active `<details>` element's first `<summary>` child id and open state,
+    /// so `<summary>` draws its disclosure chevron cleanly even when nested.
+    static DETAILS_SUMMARY: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
     /// The element about to be drawn is an item of a column that centres
     /// its items (`align-items: center`): like a flex item there, a row
     /// with no width of its own takes its content's width, not the column's.
@@ -8668,6 +8858,17 @@ fn draw_box(
         || dash.is_some()
         || deferred_pct_radius;
     let is_link = node.tag == "a";
+    let is_summary = node.tag == "summary";
+    let is_details = node.tag == "details";
+    let details_open = is_details && attr(node, "open").is_some();
+    let summary_disclosure = if is_summary {
+        DETAILS_SUMMARY.with(|s| {
+            s.get()
+                .and_then(|(id, open)| (id == node.id).then_some(open))
+        })
+    } else {
+        None
+    };
     let listens = |kind: &str| node.listens.iter().any(|l| l == kind);
     let inert = style
         .pointer_events
@@ -8678,6 +8879,7 @@ fn draw_box(
         && !disabled_control
         && (is_button
             || is_link
+            || is_summary
             || listens("click")
             || listens("dblclick")
             || listens("contextmenu"));
@@ -8874,6 +9076,8 @@ fn draw_box(
             .is_some_and(|d| d.starts_with("column"))
     } else if display.contains("grid") {
         false
+    } else if is_summary && display.is_empty() {
+        true
     } else {
         !block(&node.tag)
     };
@@ -8886,6 +9090,8 @@ fn draw_box(
     let gap = cx.len(&style.gap, font, 0.0).unwrap_or(
         if display.contains("flex") || display.contains("grid") || plugin_dom::drawing_page() {
             0.0
+        } else if is_summary && display.is_empty() {
+            6.0
         } else if row {
             4.0
         } else {
@@ -8962,17 +9168,20 @@ fn draw_box(
     if ellipsis && !display.contains("flex") && !display.contains("grid") {
         inherit.ellipsis = true;
     }
-    let (flow, placed): (Vec<&VNode>, Vec<&VNode>) = node
+    let (mut flow, placed): (Vec<&VNode>, Vec<&VNode>) = node
         .children
         .iter()
         .partition(|c| positioned_kind(&c.style).is_none());
+    let details_summary_id = is_details
+        .then(|| flow.iter().find(|c| c.tag == "summary").map(|c| c.id))
+        .flatten();
     // Positioned children with a negative `z-index` go under the flow
     // (betterFullscreen's background layer under its art and title), in
     // the box this element took last frame. An element that forms a
     // stacking context paints its own background first and them over it
     // (radiant-lyrics' backdrop canvas over its container's black); one
     // that does not leaves them under its background too.
-    let (under, placed): (Vec<&VNode>, Vec<&VNode>) =
+    let (mut under, placed): (Vec<&VNode>, Vec<&VNode>) =
         placed.into_iter().partition(|c| z_index(&c.style) < 0);
     // A child in the flow that is positioned (`relative`, `sticky`) with
     // a `z-index` stacks by it (CSS 2.1 Appendix E): the absolutely placed
@@ -8993,13 +9202,23 @@ fn draw_box(
     let (mut between, mut placed): (Vec<&VNode>, Vec<&VNode>) = placed
         .into_iter()
         .partition(|c| flow_z.is_some_and(|z| z_index(&c.style) < z));
+    // A closed `<details>` renders only its first `<summary>` child.
+    if is_details && !details_open {
+        under.clear();
+        between.clear();
+        placed.clear();
+        if let Some(sid) = details_summary_id {
+            flow.retain(|c| c.id == sid);
+        } else {
+            flow.clear();
+        }
+    }
     // Placed children stack by `z-index`, in tree order within one.
     between.sort_by_key(|c| z_index(&c.style));
     placed.sort_by_key(|c| z_index(&c.style));
     let flows = inline_flow(&node.tag, display, &flow);
     // White space between children is a gap only in a line of inline
     // boxes; a column, row or grid has no place for it.
-    let mut flow = flow;
     if !flows {
         flow.retain(|c| {
             c.tag != "#text" || c.text.as_deref().is_some_and(|t| !t.trim().is_empty())
@@ -9178,6 +9397,9 @@ fn draw_box(
     };
     let own_context = placed_context || stacking_context(style);
     let outer_basis = CONTAINER_HEIGHT.with(|c| c.replace(definite));
+    let prev_details_summary = is_details.then(|| {
+        DETAILS_SUMMARY.with(|s| s.replace(details_summary_id.map(|id| (id, details_open))))
+    });
     if !own_context {
         drawn |= paint_under(ui, false);
     }
@@ -9563,6 +9785,27 @@ fn draw_box(
                             drawn |= leaf_drawn;
                             if resp.is_some() {
                                 leaf_response = resp;
+                            }
+                            if let Some(open) = summary_disclosure
+                                && inherit.marker != Marker::None
+                            {
+                                let glyph = if open { "▾" } else { "▸" };
+                                add_text(
+                                    ui,
+                                    rich(ui.ctx(), glyph, inherit, style),
+                                    Some(egui::TextWrapMode::Extend),
+                                    inherit,
+                                );
+                                drawn = true;
+                            }
+                            if is_details && !details_open && details_summary_id.is_none() {
+                                add_text(
+                                    ui,
+                                    rich(ui.ctx(), "▸ Details", inherit, style),
+                                    Some(egui::TextWrapMode::Extend),
+                                    inherit,
+                                );
+                                drawn = true;
                             }
                             if let Some(text) = node.text.as_deref().filter(|t| !t.is_empty())
                                 && !matches!(
@@ -10555,6 +10798,9 @@ fn draw_box(
     }
     NESTED.with(|n| n.set(nested));
     CONTAINER_HEIGHT.with(|c| c.set(outer_basis));
+    if let Some(prev) = prev_details_summary {
+        DETAILS_SUMMARY.with(|s| s.set(prev));
+    }
     if list {
         LIST_ITEMS.with(|l| l.borrow_mut().pop());
     }
@@ -10713,17 +10959,19 @@ fn draw_box(
             ui.interact(rect, egui::Id::new(("luna-node", node.id)), sense)
         }
     };
-    let pointer =
-        !disabled_control && (style.cursor.as_deref() == Some("pointer") || is_button || is_link);
+    let pointer = !disabled_control
+        && (style.cursor.as_deref() == Some("pointer") || is_button || is_link || is_summary);
     let response = if pointer {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         response
     };
-    if let Some(title) = attr(node, "title").or_else(|| attr(node, "aria-label"))
-        && !title.is_empty()
-        && (is_button || is_link)
-    {
+    let tooltip = attr(node, "title").filter(|t| !t.is_empty()).or_else(|| {
+        (is_button || is_link)
+            .then(|| attr(node, "aria-label").filter(|t| !t.is_empty()))
+            .flatten()
+    });
+    if let Some(title) = tooltip {
         response.clone().on_hover_text(title);
     }
     events(ui, node, &response);
@@ -10779,7 +11027,11 @@ fn events(ui: &egui::Ui, node: &VNode, response: &egui::Response) {
     if !disabled
         && !is_check_or_radio
         && response.clicked()
-        && (listens("click") || node.tag == "button" || node.tag == "a" || is_clickable_input)
+        && (listens("click")
+            || node.tag == "button"
+            || node.tag == "a"
+            || node.tag == "summary"
+            || is_clickable_input)
     {
         plugin_dom::send(target.clone(), "click", data(ui));
     }
@@ -10994,6 +11246,25 @@ fn rich(ctx: &egui::Context, text: &str, inherit: Inherit, style: &Style) -> Ric
     text
 }
 
+/// Computes the normalized UV rect (`[0..1]×[0..1]`) for CSS `object-fit: cover`
+/// that center-crops an image of `natural` dimensions into a `target` box.
+fn object_fit_cover_uv(natural: Vec2, target: Vec2) -> Rect {
+    if natural.x <= 0.0 || natural.y <= 0.0 || target.x <= 0.0 || target.y <= 0.0 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    let nat_aspect = natural.x / natural.y;
+    let box_aspect = target.x / target.y;
+    if nat_aspect > box_aspect {
+        let u_span = (box_aspect / nat_aspect).clamp(0.0, 1.0);
+        let u0 = (1.0 - u_span) * 0.5;
+        Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(u0 + u_span, 1.0))
+    } else {
+        let v_span = (nat_aspect / box_aspect).clamp(0.0, 1.0);
+        let v0 = (1.0 - v_span) * 0.5;
+        Rect::from_min_max(Pos2::new(0.0, v0), Pos2::new(1.0, v0 + v_span))
+    }
+}
+
 /// Replaced elements: images, SVG, form controls. `true` when drawn, plus any
 /// interactive widget response so `draw_box` avoids layering a competing hit rect.
 fn leaf(
@@ -11005,16 +11276,38 @@ fn leaf(
     rot: f32,
     cx: &Cx,
 ) -> (bool, Option<egui::Response>) {
-    let attr_len =
-        |name: &str| attr(node, name).and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
+    let attr_len = |name: &str, reference: f32| {
+        attr(node, name).and_then(|v| {
+            let resolved = css::resolve_vars_cow(v, cx.vars);
+            let s = resolved.trim();
+            css::length(s, inherit.size, reference, cx.viewport)
+                .or_else(|| s.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0))
+        })
+    };
     match node.tag.as_str() {
         "canvas" => (super::luna_canvas::show(ui, node, width, height), None),
         "video" => (super::luna_video::show(ui, node, width, height), None),
         "svg" | "img" => {
-            let (w, h) = (width.or(attr_len("width")), height.or(attr_len("height")));
-            // An image CSS gives no size keeps its natural one (and its
-            // shape when only one side is set), within the room it has.
-            let natural = node.natural.filter(|[nw, nh]| *nw > 0.0 && *nh > 0.0);
+            let (w, h) = (
+                width.or_else(|| attr_len("width", ui.available_width())),
+                height.or_else(|| attr_len("height", ui.available_height())),
+            );
+            // An image or inline SVG CSS gives no size keeps its natural/viewBox
+            // dimensions (and its aspect ratio when only one side is set), within
+            // the room it has.
+            let natural = node
+                .natural
+                .filter(|[nw, nh]| *nw > 0.0 && *nh > 0.0)
+                .or_else(|| {
+                    (node.tag == "svg")
+                        .then(|| {
+                            node.markup
+                                .as_deref()
+                                .and_then(|m| svg_intrinsic_size(m.as_bytes()))
+                                .map(|v| [v.x, v.y])
+                        })
+                        .flatten()
+                });
             let size = match (w, h, natural) {
                 (Some(w), Some(h), _) => vec2(w, h),
                 (Some(w), None, Some([nw, nh])) => vec2(w, w * nh / nw),
@@ -11051,7 +11344,99 @@ fn leaf(
                 .image_rendering
                 .as_deref()
                 .is_some_and(|r| r.contains("pixel") || r.contains("crisp"));
-            let mut image = image.fit_to_exact_size(size).maintain_aspect_ratio(true);
+            let object_fit = node
+                .style
+                .object_fit
+                .as_deref()
+                .map(|v| css::resolve_vars_cow(v, cx.vars))
+                .map(|v| {
+                    v.trim()
+                        .trim_end_matches("!important")
+                        .trim()
+                        .to_ascii_lowercase()
+                });
+            if matches!(object_fit.as_deref(), Some("cover" | "none" | "scale-down")) {
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                let img = image.texture_options(if pixelated {
+                    egui::TextureOptions::NEAREST
+                } else {
+                    egui::TextureOptions::LINEAR
+                });
+                match img.load_for_size(ui.ctx(), size) {
+                    Ok(egui::load::TexturePoll::Ready { texture }) => {
+                        let nat = texture.size;
+                        if nat.x > 0.0 && nat.y > 0.0 && rect.is_positive() {
+                            let (paint_rect, uv) = match object_fit.as_deref() {
+                                Some("cover") => (rect, object_fit_cover_uv(nat, rect.size())),
+                                Some("scale-down") => {
+                                    let s =
+                                        (rect.width() / nat.x).min(rect.height() / nat.y).min(1.0);
+                                    (
+                                        Rect::from_center_size(rect.center(), nat * s),
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    )
+                                }
+                                _ => {
+                                    // `object-fit: none`: center at 1:1 natural size,
+                                    // cropping UVs if larger than `rect`.
+                                    let placed = Rect::from_center_size(rect.center(), nat);
+                                    let clip = placed.intersect(rect);
+                                    let uv = Rect::from_min_max(
+                                        Pos2::new(
+                                            ((clip.min.x - placed.min.x) / nat.x).clamp(0.0, 1.0),
+                                            ((clip.min.y - placed.min.y) / nat.y).clamp(0.0, 1.0),
+                                        ),
+                                        Pos2::new(
+                                            ((clip.max.x - placed.min.x) / nat.x).clamp(0.0, 1.0),
+                                            ((clip.max.y - placed.min.y) / nat.y).clamp(0.0, 1.0),
+                                        ),
+                                    );
+                                    (clip, uv)
+                                }
+                            };
+                            if paint_rect.is_positive() {
+                                let mut mesh = egui::Mesh::with_texture(texture.id);
+                                mesh.add_rect_with_uv(
+                                    paint_rect,
+                                    uv,
+                                    Color32::WHITE.gamma_multiply(ui.opacity()),
+                                );
+                                if rot != 0.0 {
+                                    let c = rect.center();
+                                    let rotation = egui::emath::Rot2::from_angle(rot);
+                                    for v in &mut mesh.vertices {
+                                        v.pos = c + rotation * (v.pos - c);
+                                    }
+                                }
+                                if let Some(corners) =
+                                    image_radius(&node.style, size, inherit.size, cx)
+                                {
+                                    mesh = plugin_dom::clip_mesh_rounded(&mesh, rect, corners);
+                                }
+                                if let Some((cr, cc)) = OVERFLOW_CLIP.with(|c| c.get()) {
+                                    mesh = plugin_dom::clip_mesh_rounded(&mesh, cr, cc);
+                                }
+                                if !mesh.is_empty() {
+                                    ui.painter().add(egui::Shape::mesh(mesh));
+                                }
+                            }
+                        }
+                    }
+                    Ok(egui::load::TexturePoll::Pending { .. }) => {
+                        if !crate::theme::unseen(ui.ctx()) {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(100));
+                        }
+                    }
+                    Err(_) => {}
+                }
+                return (true, None);
+            }
+            let maintain = !matches!(object_fit.as_deref(), Some("fill"))
+                && (natural.is_none() || (w.is_some() && h.is_some()));
+            let mut image = image
+                .fit_to_exact_size(size)
+                .maintain_aspect_ratio(maintain);
             if pixelated {
                 image = image.texture_options(egui::TextureOptions::NEAREST);
             }
@@ -11066,7 +11451,7 @@ fn leaf(
         }
         "input" => input(ui, node, inherit, width, height, cx),
         "textarea" => text_input(ui, node, inherit, width, true),
-        "select" => select(ui, node, width),
+        "select" => select(ui, node, inherit, width, cx),
         _ => (false, None),
     }
 }
@@ -12538,7 +12923,13 @@ fn text_input(
     (true, Some(response))
 }
 
-fn select(ui: &mut egui::Ui, node: &VNode, width: Option<f32>) -> (bool, Option<egui::Response>) {
+fn select(
+    ui: &mut egui::Ui,
+    node: &VNode,
+    inherit: Inherit,
+    width: Option<f32>,
+    cx: &Cx,
+) -> (bool, Option<egui::Response>) {
     enum SelectItem {
         Group(String),
         Option {
@@ -12591,46 +12982,131 @@ fn select(ui: &mut egui::Ui, node: &VNode, width: Option<f32>) -> (bool, Option<
             _ => None,
         })
         .unwrap_or_else(|| current.clone());
+    let st = &node.style;
+    let sel_w = width.unwrap_or(120.0);
+    let bg = cx.color(&st.background_color);
+    let border_str = st
+        .border
+        .as_deref()
+        .map(|b| css::resolve_vars_cow(b, cx.vars));
+    let border_stroke = border_str.as_deref().and_then(|b| {
+        if borderless(b) {
+            Some(Stroke::NONE)
+        } else {
+            css::border(b).map(|(w, c)| Stroke::new(w, c))
+        }
+    });
+    let corners = st.border_radius.as_deref().map(|r| {
+        let resolved = css::resolve_vars_cow(r, cx.vars);
+        corners_u8(parse_corners_f32(
+            &resolved,
+            sel_w,
+            28.0,
+            inherit.size,
+            cx.viewport,
+        ))
+    });
+    let font_id = font_of(ui.ctx(), inherit, st);
+    let text_color = st.color.is_some().then_some(inherit.color);
+    let selected_rt = {
+        let mut rt = RichText::new(shown).font(font_id.clone());
+        if let Some(c) = text_color {
+            rt = rt.color(c);
+        }
+        rt
+    };
     let combo = ui
-        .add_enabled_ui(!disabled, |ui| {
-            egui::ComboBox::from_id_salt(("luna-select", node.id))
-                .width(width.unwrap_or(120.0))
-                .selected_text(shown)
-                .show_ui(ui, |ui| {
-                    for item in &items {
-                        match item {
-                            SelectItem::Group(label) => {
-                                ui.label(egui::RichText::new(label).strong().small().weak());
-                            }
-                            SelectItem::Option {
-                                value,
-                                label,
-                                disabled: opt_disabled,
-                                indented,
-                            } => {
-                                let text = if *indented {
-                                    format!("  {label}")
-                                } else {
-                                    label.clone()
-                                };
-                                let resp = ui
-                                    .add_enabled_ui(!*opt_disabled, |ui| {
-                                        ui.selectable_label(*value == current, text)
-                                    })
-                                    .inner;
-                                if !*opt_disabled && resp.clicked() && *value != current {
-                                    let data = json!({ "value": value });
-                                    plugin_dom::send(
-                                        DomTarget::Node(node.id),
-                                        "input",
-                                        data.clone(),
-                                    );
-                                    plugin_dom::send(DomTarget::Node(node.id), "change", data);
+        .scope(|ui| {
+            let visuals = ui.visuals_mut();
+            if let Some(fill) = bg {
+                for w in [
+                    &mut visuals.widgets.inactive,
+                    &mut visuals.widgets.hovered,
+                    &mut visuals.widgets.active,
+                    &mut visuals.widgets.open,
+                ] {
+                    w.weak_bg_fill = fill;
+                    w.bg_fill = fill;
+                }
+                if fill.a() >= 200 {
+                    visuals.window_fill = fill;
+                }
+            }
+            if let Some(stroke) = border_stroke {
+                for w in [
+                    &mut visuals.widgets.inactive,
+                    &mut visuals.widgets.hovered,
+                    &mut visuals.widgets.active,
+                    &mut visuals.widgets.open,
+                ] {
+                    w.bg_stroke = stroke;
+                }
+            }
+            if let Some(cr) = corners {
+                for w in [
+                    &mut visuals.widgets.inactive,
+                    &mut visuals.widgets.hovered,
+                    &mut visuals.widgets.active,
+                    &mut visuals.widgets.open,
+                ] {
+                    w.corner_radius = cr;
+                }
+            }
+            if let Some(c) = text_color {
+                for w in [
+                    &mut visuals.widgets.inactive,
+                    &mut visuals.widgets.hovered,
+                    &mut visuals.widgets.active,
+                    &mut visuals.widgets.open,
+                ] {
+                    w.fg_stroke.color = c;
+                }
+            }
+            ui.add_enabled_ui(!disabled, |ui| {
+                egui::ComboBox::from_id_salt(("luna-select", node.id))
+                    .width(sel_w)
+                    .selected_text(selected_rt)
+                    .show_ui(ui, |ui| {
+                        for item in &items {
+                            match item {
+                                SelectItem::Group(label) => {
+                                    ui.label(egui::RichText::new(label).strong().small().weak());
+                                }
+                                SelectItem::Option {
+                                    value,
+                                    label,
+                                    disabled: opt_disabled,
+                                    indented,
+                                } => {
+                                    let text = if *indented {
+                                        format!("  {label}")
+                                    } else {
+                                        label.clone()
+                                    };
+                                    let mut rt = RichText::new(text).font(font_id.clone());
+                                    if let Some(c) = text_color {
+                                        rt = rt.color(c);
+                                    }
+                                    let resp = ui
+                                        .add_enabled_ui(!*opt_disabled, |ui| {
+                                            ui.selectable_label(*value == current, rt)
+                                        })
+                                        .inner;
+                                    if !*opt_disabled && resp.clicked() && *value != current {
+                                        let data = json!({ "value": value });
+                                        plugin_dom::send(
+                                            DomTarget::Node(node.id),
+                                            "input",
+                                            data.clone(),
+                                        );
+                                        plugin_dom::send(DomTarget::Node(node.id), "change", data);
+                                    }
                                 }
                             }
                         }
-                    }
-                })
+                    })
+            })
+            .inner
         })
         .inner;
     (true, Some(combo.response))
@@ -21082,5 +21558,257 @@ unloads.add(() => {
             }),
             [false, true, false, false]
         );
+    }
+
+    #[test]
+    fn css_color_strips_important_on_color_mix() {
+        let base =
+            css::color("color-mix(in srgb, #ffffff, transparent 70%)").expect("plain color-mix");
+        assert_eq!(
+            css::color("color-mix(in srgb, #ffffff, transparent 70%) !important"),
+            Some(base)
+        );
+        assert_eq!(
+            css::color("color-mix(in srgb, #ffffff, transparent 70%) ! IMPORTANT"),
+            Some(base)
+        );
+    }
+
+    #[test]
+    fn object_fit_cover_uv_center_crops_wider_and_taller_images() {
+        // 200x100 wide image inside 100x100 square -> crop 25% off left and right.
+        let wide = object_fit_cover_uv(vec2(200.0, 100.0), vec2(100.0, 100.0));
+        assert!((wide.min.x - 0.25).abs() < 1e-4, "{wide:?}");
+        assert!((wide.max.x - 0.75).abs() < 1e-4, "{wide:?}");
+        assert!((wide.min.y - 0.0).abs() < 1e-4, "{wide:?}");
+        assert!((wide.max.y - 1.0).abs() < 1e-4, "{wide:?}");
+
+        // 100x200 tall image inside 100x100 square -> crop 25% off top and bottom.
+        let tall = object_fit_cover_uv(vec2(100.0, 200.0), vec2(100.0, 100.0));
+        assert!((tall.min.x - 0.0).abs() < 1e-4, "{tall:?}");
+        assert!((tall.max.x - 1.0).abs() < 1e-4, "{tall:?}");
+        assert!((tall.min.y - 0.25).abs() < 1e-4, "{tall:?}");
+        assert!((tall.max.y - 0.75).abs() < 1e-4, "{tall:?}");
+    }
+
+    #[test]
+    fn xf_parse_preserves_negative_axis_flips() {
+        let fx = Xf::parse("scaleX(-1)", 14.0);
+        assert!(fx.flip_x && !fx.flip_y);
+        let fy = Xf::parse("scaleY(-2)", 14.0);
+        assert!(!fy.flip_x && fy.flip_y);
+        let both = Xf::parse("scale(-1, -1.5)", 14.0);
+        assert!(both.flip_x && both.flip_y);
+        assert!((both.scale - 1.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn details_collapsed_hides_body_and_shows_summary_chevron() {
+        let make_details = |open: bool| VNode {
+            id: 500,
+            tag: "details".into(),
+            attrs: if open {
+                vec![("open".into(), String::new())]
+            } else {
+                Vec::new()
+            },
+            children: vec![
+                VNode {
+                    id: 501,
+                    tag: "summary".into(),
+                    children: vec![VNode {
+                        id: 502,
+                        tag: "#text".into(),
+                        text: Some("More info".into()),
+                        ..VNode::default()
+                    }],
+                    ..VNode::default()
+                },
+                VNode {
+                    id: 503,
+                    tag: "div".into(),
+                    children: vec![VNode {
+                        id: 504,
+                        tag: "#text".into(),
+                        text: Some("Hidden body".into()),
+                        ..VNode::default()
+                    }],
+                    ..VNode::default()
+                },
+            ],
+            ..VNode::default()
+        };
+        let collect_texts = |node: VNode| -> Vec<String> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let ctx = egui::Context::default();
+            let o = DomOverlay {
+                version: 1,
+                injected: vec![Injected {
+                    anchor: "main".into(),
+                    position: Position::Append,
+                    nodes: vec![node],
+                }],
+                ..DomOverlay::default()
+            };
+            plugin_dom::test_overlay(Some(o));
+            let mut texts = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                inline(ui, "main", Position::Append);
+            });
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut texts);
+            }
+            out.textures_delta.clear();
+            plugin_dom::test_overlay(None);
+            texts
+        };
+
+        let closed = collect_texts(make_details(false));
+        assert!(
+            closed.iter().any(|t| t.contains("▸")),
+            "closed details must paint collapsed chevron: {closed:?}"
+        );
+        assert!(
+            closed.iter().any(|t| t.contains("More info")),
+            "closed details must paint summary text: {closed:?}"
+        );
+        assert!(
+            !closed.iter().any(|t| t.contains("Hidden body")),
+            "closed details must hide non-summary children: {closed:?}"
+        );
+
+        let opened = collect_texts(make_details(true));
+        assert!(
+            opened.iter().any(|t| t.contains("▾")),
+            "open details must paint expanded chevron: {opened:?}"
+        );
+        assert!(
+            opened.iter().any(|t| t.contains("Hidden body")),
+            "open details must paint body children: {opened:?}"
+        );
+    }
+
+    #[test]
+    fn title_tooltip_shows_on_non_button_div_element() {
+        fn has_text(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text().contains(needle),
+                egui::Shape::Vec(v) => v.iter().any(|s| has_text(s, needle)),
+                _ => false,
+            }
+        }
+        let div = VNode {
+            id: 600,
+            tag: "div".into(),
+            attrs: vec![("title".into(), "Total Play Time of Remaining Queue".into())],
+            children: vec![VNode {
+                id: 601,
+                tag: "#text".into(),
+                text: Some("00:42:10".into()),
+                ..VNode::default()
+            }],
+            ..VNode::default()
+        };
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let o = DomOverlay {
+            version: 1,
+            injected: vec![Injected {
+                anchor: "main".into(),
+                position: Position::Append,
+                nodes: vec![div],
+            }],
+            ..DomOverlay::default()
+        };
+        plugin_dom::test_overlay(Some(o));
+        let mut rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let before = ui.cursor().min;
+            inline(ui, "main", Position::Append);
+            rect = Rect::from_min_max(before, ui.min_rect().max);
+        });
+        out.textures_delta.clear();
+
+        let mut tooltip_shown = false;
+        for step in 0..3 {
+            let mut raw = egui::RawInput {
+                time: Some(1.0 + f64::from(step)),
+                ..egui::RawInput::default()
+            };
+            if step == 0 {
+                raw.events.push(egui::Event::PointerMoved(rect.center()));
+            }
+            let mut out = ctx.run_ui(raw, |ui| {
+                inline(ui, "main", Position::Append);
+            });
+            if out
+                .shapes
+                .iter()
+                .any(|c| has_text(&c.shape, "Total Play Time of Remaining Queue"))
+            {
+                tooltip_shown = true;
+            }
+            out.textures_delta.clear();
+        }
+        plugin_dom::test_overlay(None);
+        assert!(
+            tooltip_shown,
+            "non-button <div> with title attribute must show tooltip on hover"
+        );
+    }
+
+    #[test]
+    fn inline_svg_respects_viewbox_aspect_ratio_and_em_attrs() {
+        let wide_svg = VNode {
+            id: 700,
+            tag: "svg".into(),
+            attrs: vec![("height".into(), "20".into())],
+            markup: Some(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 24"><rect width="120" height="24"/></svg>"#
+                    .into(),
+            ),
+            ..VNode::default()
+        };
+        let size = layout(
+            DomOverlay {
+                version: 1,
+                injected: vec![Injected {
+                    anchor: "main".into(),
+                    position: Position::Append,
+                    nodes: vec![wide_svg],
+                }],
+                ..DomOverlay::default()
+            },
+            "main",
+        );
+        assert!(
+            (size.x - 100.0).abs() < 2.0 && (size.y - 20.0).abs() < 2.0,
+            "viewBox 120x24 at height=20 must size to ~100x20, got {size:?}"
+        );
+    }
+
+    #[test]
+    fn color_mix_separates_glued_percentages_after_closing_paren() {
+        let a = css::color("color-mix(in srgb, rgb(255, 0, 128)60%, rgb(0, 128, 255)40%)")
+            .expect("rgb()60% glued percent");
+        let b = css::color("color-mix(in srgb, rgb(255, 0, 128) 60%, rgb(0, 128, 255) 40%)")
+            .expect("spaced percent");
+        assert_eq!(a, b);
+
+        let nested = css::color(
+            "color-mix(in srgb, color-mix(in srgb, rgb(255, 100, 200)60%, white)35%, rgb(19, 5, 65)95%)",
+        )
+        .expect("nested color-mix(...)35% glued percent");
+        assert!(nested.a() > 0);
     }
 }

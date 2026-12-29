@@ -67,7 +67,7 @@
 			sendMessage("message/MESSAGE_INFO", "INFO", d);
 		}
 		static Warn(...d) {
-			sendMessage("message/MESSAGE_WARN", "MESSAGE_WARN", d);
+			sendMessage("message/MESSAGE_WARN", "WARN", d);
 		}
 		static Error(...d) {
 			sendMessage("message/MESSAGE_ERROR", "ERROR", d);
@@ -510,6 +510,9 @@
 			}
 		}
 		_put(value, key, add) {
+			if (key === undefined && typeof this.keyPath === "string" && value && typeof value === "object") {
+				key = this.keyPath.split(".").reduce((o, k) => (o == null ? undefined : o[k]), value);
+			}
 			if (key === undefined) throw dataError("Evaluating the object store's key path did not yield a value.");
 			return this.transaction._request(this, () => {
 				if (add && (callOp("storage.keys", { store: this._name }) ?? []).includes(encodeKey(key))) throw new DOMException("A mutation operation in the transaction failed because a key constraint was not satisfied.", "ConstraintError");
@@ -618,6 +621,161 @@
 			return Promise.resolve().then(() => callback(new IdbTransaction(db, mode).objectStore()));
 		};
 	};
+	// Expose standard globalThis.indexedDB backed by the same persistent store engine.
+	L.idbInRange = (key, range) => inRange(key, range);
+	if (typeof g.indexedDB === "undefined") {
+		const IDB_META_STORE = "@luna/idb-meta";
+		const idbMeta = () => {
+			const raw = callOp("storage.get", { store: IDB_META_STORE, key: "databases" });
+			return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+		};
+		const saveIdbMeta = (meta) => {
+			try {
+				callOp("storage.set", { store: IDB_META_STORE, key: "databases", value: meta });
+			} catch {}
+		};
+		const makeStoreNameList = (names) => {
+			const arr = [...names];
+			arr.contains = (n) => arr.includes(n);
+			arr.item = (i) => arr[i] ?? null;
+			return arr;
+		};
+		const makeIdbDb = (name, version, stores) => {
+			const storeSet = new Set(stores);
+			const db = {
+				name,
+				version,
+				get objectStoreNames() {
+					return makeStoreNameList(storeSet);
+				},
+				onabort: null,
+				onclose: null,
+				onerror: null,
+				onversionchange: null,
+				createObjectStore(storeName, opts = {}) {
+					const sn = String(storeName);
+					storeSet.add(sn);
+					const meta = idbMeta();
+					meta[name] = { version: db.version, stores: [...storeSet] };
+					saveIdbMeta(meta);
+					const storeDb = { idbName: `idb:${name}:${sn}`, _objectStore: (tx) => new IdbObjectStore(storeDb, tx) };
+					const tx = new IdbTransaction(storeDb, "readwrite");
+					const os = tx.objectStore();
+					os.keyPath = opts?.keyPath ?? null;
+					os.autoIncrement = !!opts?.autoIncrement;
+					return os;
+				},
+				deleteObjectStore(storeName) {
+					const sn = String(storeName);
+					storeSet.delete(sn);
+					const backing = `idb:${name}:${sn}`;
+					for (const k of callOp("storage.keys", { store: backing }) ?? []) {
+						callOp("storage.del", { store: backing, key: k });
+					}
+					const meta = idbMeta();
+					meta[name] = { version: db.version, stores: [...storeSet] };
+					saveIdbMeta(meta);
+				},
+				transaction(storeNames, mode = "readonly") {
+					const list = Array.isArray(storeNames) ? storeNames.map(String) : [String(storeNames)];
+					const first = list[0];
+					if (first && !storeSet.has(first)) {
+						throw new DOMException(`No objectStore named ${first} in this database.`, "NotFoundError");
+					}
+					const makeStoreDb = (sn) => {
+						const sdb = { idbName: `idb:${name}:${sn}`, _objectStore: (t) => new IdbObjectStore(sdb, t) };
+						return sdb;
+					};
+					const primary = makeStoreDb(first ?? "default");
+					const tx = new IdbTransaction(primary, mode === "versionchange" ? "readwrite" : mode);
+					tx.db = db;
+					tx.objectStoreNames = makeStoreNameList(list);
+					tx.objectStore = (sn) => {
+						const targetName = sn ? String(sn) : first;
+						if (!targetName || !storeSet.has(targetName)) throw new DOMException(`No objectStore named ${targetName} in this database.`, "NotFoundError");
+						return new IdbObjectStore(makeStoreDb(targetName), tx);
+					};
+					return tx;
+				},
+				close() {},
+				addEventListener() {},
+				removeEventListener() {},
+			};
+			return db;
+		};
+		const okReq = (req, val) => {
+			req.result = val;
+			req.error = null;
+			req.readyState = "done";
+			req._fire("success");
+		};
+		const failReq = (req, err) => {
+			req.error = err;
+			req.readyState = "done";
+			req._fire("error");
+		};
+		g.indexedDB = {
+			open(name, version) {
+				const dbName = String(name);
+				const req = new IdbRequest(null, null);
+				req.onupgradeneeded = null;
+				req.onblocked = null;
+				req._l.upgradeneeded = new Set();
+				req._l.blocked = new Set();
+				Promise.resolve().then(() => {
+					const meta = idbMeta();
+					const existing = meta[dbName];
+					const oldVersion = existing?.version ?? 0;
+					const targetVersion = version === undefined ? Math.max(1, oldVersion) : Number(version);
+					if (!Number.isInteger(targetVersion) || targetVersion < 1) {
+						failReq(req, new TypeError("IDBFactory.open: version must be a positive integer"));
+						return;
+					}
+					if (oldVersion > targetVersion) {
+						failReq(req, new DOMException("The requested version is less than the existing version.", "VersionError"));
+						return;
+					}
+					const db = makeIdbDb(dbName, targetVersion, existing?.stores ?? []);
+					if (targetVersion > oldVersion) {
+						meta[dbName] = { version: targetVersion, stores: [...db.objectStoreNames] };
+						saveIdbMeta(meta);
+						req.result = db;
+						req.readyState = "done";
+						const ev = Object.assign(idbEvent("upgradeneeded", req), { oldVersion, newVersion: targetVersion });
+						req.onupgradeneeded?.(ev);
+						for (const fn of [...(req._l.upgradeneeded ?? [])]) fn.call(req, ev);
+					}
+					okReq(req, db);
+				});
+				return req;
+			},
+			deleteDatabase(name) {
+				const dbName = String(name);
+				const req = new IdbRequest(null, null);
+				Promise.resolve().then(() => {
+					const meta = idbMeta();
+					const existing = meta[dbName];
+					for (const sn of existing?.stores ?? []) {
+						const backing = `idb:${dbName}:${sn}`;
+						for (const k of callOp("storage.keys", { store: backing }) ?? []) {
+							callOp("storage.del", { store: backing, key: k });
+						}
+					}
+					delete meta[dbName];
+					saveIdbMeta(meta);
+					okReq(req, undefined);
+				});
+				return req;
+			},
+			async databases() {
+				const meta = idbMeta();
+				return Object.entries(meta).map(([name, info]) => ({ name, version: info?.version ?? 1 }));
+			},
+			cmp(a, b) {
+				return compareKeys(a, b);
+			},
+		};
+	}
 	class ReactiveStore {
 		static Storages = {};
 		static async getPluginStorage(pluginName, defaultValue) {
@@ -676,6 +834,10 @@
 			return value;
 		}
 		async del(key) {
+			if (this.saveTimers[key]) {
+				clearTimeout(this.saveTimers[key]);
+				delete this.saveTimers[key];
+			}
 			delete this.reactiveCache[key];
 			callOp("storage.del", { store: this.idbName, key });
 		}
@@ -1040,6 +1202,17 @@
 			case "featureFlags/SET_USER_OVERRIDE":
 				if (p?.name !== undefined) set("featureFlags", { userOverrides: { ...local.featureFlags.userOverrides, [p.name]: p.value ?? !local.featureFlags.userOverrides[p.name] } });
 				return;
+			case "featureFlags/SET_USER_OVERRIDES": {
+				const next = { ...local.featureFlags.userOverrides };
+				const src = p?.userOverrides ?? p?.overrides ?? p;
+				if (Array.isArray(src)) {
+					for (const item of src) if (item?.name !== undefined) next[item.name] = item.value;
+				} else if (src && typeof src === "object") {
+					for (const [k, v] of Object.entries(src)) next[k] = v;
+				}
+				set("featureFlags", { userOverrides: next });
+				return;
+			}
 			case "router/PUSH":
 			case "router/REPLACE":
 			case "router/NAVIGATED": {
@@ -1243,9 +1416,10 @@
 				try {
 					const r = onlyPlugin !== undefined ? cb(payload, type, onlyPlugin) : cb(payload, type);
 					if (r === true) dispatch = false;
-					else if (r instanceof Promise) r.catch(L.reportError);
+					else if (r instanceof Promise) r.catch((err) => (L.listenerError ? L.listenerError(`redux.intercept(${type})`, L.reportError)(err) : L.reportError(err)));
 				} catch (err) {
-					L.reportError(err);
+					if (L.listenerError) L.listenerError(`redux.intercept(${type})`, L.reportError)(err);
+					else L.reportError(err);
 				}
 			}
 		}
@@ -1256,7 +1430,8 @@
 			try {
 				s();
 			} catch (err) {
-				L.reportError(err);
+				if (L.listenerError) L.listenerError("redux.subscribe", L.reportError)(err);
+				else L.reportError(err);
 			}
 		}
 	};
@@ -1287,7 +1462,12 @@
 			localReducer(action.type, action.payload, who);
 		} catch {}
 		try {
-			const reply = callOp("redux.dispatch", { type: action.type, payload: action.payload === undefined ? null : action.payload, plugin: who });
+			let wirePayload = action.payload === undefined ? null : action.payload;
+			if (wirePayload === null) {
+				if (action.type === "settings/TOGGLE_AUTOPLAY") wirePayload = !!local.settings.autoPlay;
+				else if (action.type === "settings/TOGGLE_NORMALIZATION") wirePayload = local.settings.audioNormalization !== "NONE";
+			}
+			const reply = callOp("redux.dispatch", { type: action.type, payload: wirePayload, plugin: who });
 			// The host refused a store write the reducer made (an exclusive
 			// output the platform lacks): put the slice's value back.
 			if (reply && reply.patch) for (const [slice, patch] of Object.entries(reply.patch)) local[slice] = { ...local[slice], ...patch };
@@ -1424,7 +1604,7 @@
 		dispatch,
 		subscribe(fn) {
 			subscribers.add(fn);
-			const plugin = L.pluginFromStack();
+			const plugin = L.currentPlugin();
 			if (plugin !== undefined) subscriberOwners.set(fn, plugin);
 			return () => {
 				subscriberOwners.delete(fn);
@@ -1822,7 +2002,7 @@
 		// A listener for the player's signals hears where the song is now,
 		// as TIDAL's next signal would tell it (media.js).
 		if (channel === "client.playback.playersignal") queueMicrotask(() => L.media?.playerSignalNow?.());
-		const plugin = L.pluginFromStack();
+		const plugin = L.currentPlugin();
 		if (plugin !== undefined) ipcOwners.set(wrapped, [channel, plugin]);
 		const unload = () => {
 			ipcOwners.delete(wrapped);
@@ -1841,7 +2021,7 @@
 		}
 	};
 	const ipcRemoveAll = (channel) => {
-		const caller = L.pluginFromStack() ?? L.running;
+		const caller = L.currentPlugin();
 		const channels = channel === undefined ? [...ipcListeners.keys()] : [channel];
 		for (const ch of channels) {
 			const set = ipcListeners.get(ch);
@@ -2180,6 +2360,29 @@
 		},
 		send(channel, ...args) {
 			if (devLog.render) callOp("log", { plugin: null, level: "info", msg: `(IPC Render > Native) ${channel} ${devText(args)}` });
+			if (channel === "player.message") {
+				const who = L.pluginFromStack() ?? L.running ?? null;
+				const first = args[0];
+				const cmd = typeof first === "string" ? first : first?.command ?? first?.type ?? first?.action;
+				const rawVol =
+					cmd === "media.volume"
+						? typeof first === "string"
+							? args[1]
+							: (first?.volume ?? first?.level ?? first?.value ?? first?.payload?.volume ?? first?.payload)
+						: first?.media?.volume;
+				if (typeof rawVol === "number" && Number.isFinite(rawVol)) {
+					if (rawVol <= 0) {
+						L.setPluginHostMute?.(who ?? "__ipc__", true);
+					} else {
+						L.setPluginHostMute?.(who ?? "__ipc__", false);
+						const pct = rawVol <= 1 ? Math.round(rawVol * 100) : Math.round(Math.min(100, rawVol));
+						try {
+							callOp("redux.dispatch", { type: "playbackControls/SET_VOLUME", payload: { volume: pct }, plugin: who });
+						} catch {}
+					}
+					return;
+				}
+			}
 			const heard = L.node?.ipcMainSend?.(channel, args);
 			if (!heard) coreTrace.debug("ipcRenderer.send", channel);
 		},
@@ -2223,7 +2426,77 @@
 
 	// ---------------------------------------------------------------- plugins
 	const modules = {};
+	const makeMuiStylesModule = () => {
+		const theme = () => L.ui?.MuiTheme?.current ?? L.ui?.lunaMuiTheme;
+		const createTheme = (opts = {}, ...rest) => {
+			const base = theme();
+			const merge = (a, b) => {
+				if (!b || typeof b !== "object" || Array.isArray(b)) return b === undefined ? a : b;
+				const out = a && typeof a === "object" && !Array.isArray(a) ? { ...a } : {};
+				for (const [k, v] of Object.entries(b)) if (v !== undefined) out[k] = v && typeof v === "object" && !Array.isArray(v) ? merge(out[k], v) : v;
+				return out;
+			};
+			return [opts, ...rest].reduce((acc, patch) => merge(acc, patch), base);
+		};
+		const styled = (Component) => () => Component;
+		const useTheme = () => theme();
+		const alpha = (c, v) => theme().alpha(c, v);
+		const lighten = (c, k) => theme().lighten(c, k);
+		const darken = (c, k) => theme().darken(c, k);
+		const responsiveFontSizes = (t) => t;
+		const unstable_createBreakpoints = (bp) => ({ ...theme().breakpoints, ...(bp ?? {}) });
+		const createTransitions = (tr) => ({ ...theme().transitions, ...(tr ?? {}) });
+		return {
+			createTheme,
+			createMuiTheme: createTheme,
+			styled,
+			useTheme,
+			ThemeProvider: L.mui.ThemeProvider,
+			StyledEngineProvider: L.mui.StyledEngineProvider,
+			alpha,
+			lighten,
+			darken,
+			responsiveFontSizes,
+			unstable_createBreakpoints,
+			createTransitions,
+			default: { createTheme, styled, useTheme, ThemeProvider: L.mui.ThemeProvider, alpha, lighten, darken },
+		};
+	};
+	const makeIconMark = (iconName) => {
+		const { React } = L.react;
+		const C = (props) => React.createElement(C, props);
+		Object.defineProperty(C, "name", { value: iconName });
+		C.__luna = "none";
+		C.displayName = iconName;
+		return C;
+	};
+	const muiIcons = {};
+	const muiIconsModule = new Proxy(muiIcons, {
+		get(target, key) {
+			if (key in target || typeof key !== "string" || !/^[A-Z]/.test(key)) return target[key];
+			return (target[key] = makeIconMark(key));
+		},
+	});
+	const ensureShim = (spec) => {
+		if (Object.prototype.hasOwnProperty.call(modules, spec)) return modules[spec];
+		if (spec === "@mui/material/styles") return (modules[spec] = makeMuiStylesModule());
+		if (spec.startsWith("@mui/material/")) {
+			const sub = spec.slice("@mui/material/".length).split("/")[0];
+			const comp = L.mui[sub];
+			const mod = comp !== undefined ? { default: comp, [sub]: comp } : { default: L.mui };
+			return (modules[spec] = mod);
+		}
+		if (spec === "@mui/icons-material") return (modules[spec] = muiIconsModule);
+		if (spec.startsWith("@mui/icons-material/")) {
+			const icon = spec.slice("@mui/icons-material/".length).split("/")[0];
+			const comp = muiIconsModule[icon] ?? makeIconMark(icon);
+			return (modules[spec] = { default: comp, [icon]: comp });
+		}
+		if (spec === "@luna/linux") return (modules[spec] = L.guardModule("@luna/linux", { default: {} }));
+		return undefined;
+	};
 	g.require = (name) => {
+		ensureShim(name);
 		if (Object.prototype.hasOwnProperty.call(modules, name)) return modules[name];
 		throw new Error(`Dynamic require called for '${name}' does not exist in core.modules!`);
 	};
@@ -2811,8 +3084,10 @@
 		L.sweepWorkers?.(name);
 		L.sweepBlobs?.(name);
 		L.sweepObserve?.(name);
+		L.sweepImageOverrides?.(name);
 		L.clearTidalFetches?.(name);
 		L.domFlagReset(name);
+		L.dom?.flushNow?.();
 		let droppedTracks = false;
 		for (const [id, rec] of [...pluginMediaItems.entries()]) {
 			if (rec.plugin !== name) continue;
@@ -2911,7 +3186,10 @@
 				return void syncSettings();
 			case "settings_input": {
 				const root = settingsRoots[arg.name];
-				if (!root) throw new Error(`${arg.name} has no settings`);
+				if (!root) {
+					if (L.customTabInput?.(arg.name, arg.id, arg.value)) return;
+					throw new Error(`${arg.name} has no settings`);
+				}
 				// The card closed before the input arrived.
 				if (!root.mounted) return;
 				const r = root.input(arg.id, arg.value);
@@ -2921,10 +3199,27 @@
 			}
 			case "theme": {
 				// Luna's ThemesTab: one <style> per theme in the document.
+				if (arg.clear_all) {
+					for (const el of [...document.querySelectorAll("style[data-luna-theme]")]) el.remove();
+					for (const k of Object.keys(themeTags)) {
+						themeTags[k]?.remove?.();
+						delete themeTags[k];
+					}
+					L.dom?.bumpDomGen?.();
+					L.dom?.cssChanged?.();
+					L.dom?.flushNow?.();
+					return;
+				}
 				let el = themeTags[arg.url];
 				if (arg.css === null || arg.css === undefined || String(arg.css).trim() === "") {
 					el?.remove();
 					delete themeTags[arg.url];
+					for (const tag of [...document.querySelectorAll("style[data-luna-theme]")]) {
+						if (tag.getAttribute("data-luna-theme") === String(arg.url ?? "")) tag.remove();
+					}
+					L.dom?.bumpDomGen?.();
+					L.dom?.cssChanged?.();
+					L.dom?.flushNow?.();
 					return;
 				}
 				if (!el) {
@@ -2948,6 +3243,7 @@
 				return;
 			}
 			case "visibility":
+				L.node?.windowStateEvent?.(arg);
 				return void L.dom.setHidden(arg.hidden);
 			case "editor":
 				return void L.node.editorEvent(arg);
@@ -2956,6 +3252,7 @@
 			case "screen":
 				return void L.node.screenChanged?.();
 			case "focus":
+				L.node?.windowStateEvent?.(arg);
 				L.setTimersFocused(arg.focused);
 				return void L.dom.setFocused(arg.focused);
 			case "context_menu":
@@ -3258,6 +3555,7 @@
 		tidalModules,
 		SettingsTransfer,
 	};
+	core.__ensureShim = ensureShim;
 	core.default = core;
 	modules["@luna/core"] = L.guardModule("@luna/core", core);
 	// @luna/dev, TidaLuna's developer tools: the IPC and redux logs (the
@@ -3331,6 +3629,9 @@
 	modules["react-dom/client"] = L.react.reactDomClient;
 	modules["@luna/ui"] = L.guardModule("@luna/ui", L.ui);
 	modules["@mui/material"] = L.mui;
+	modules["@mui/material/styles"] = makeMuiStylesModule();
+	modules["@mui/icons-material"] = muiIconsModule;
+	modules["@luna/linux"] = L.guardModule("@luna/linux", { default: {} });
 	modules["@luna/lib.native"] = L.guardModule("@luna/lib.native", libNative);
 	g.luna = { core, modules };
 	// What `.native` code finds on `globalThis.luna` in Luna's main process.

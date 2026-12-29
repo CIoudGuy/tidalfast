@@ -480,7 +480,15 @@ async fn an_expired_token_is_refreshed_once_and_the_request_retried() {
     assert!(seen[0].contains("authorization: Bearer stale"));
     assert!(seen[1].contains("authorization: Bearer fresh-1"));
     assert!(seen[1].starts_with("GET /tracks/77646168?countryCode=US "));
-    assert!(seen[1].contains("x-tidal-client-version"));
+    let retry_head = seen[1].to_ascii_lowercase();
+    assert!(
+        !retry_head.contains("x-tidal-client-version"),
+        "{retry_head}"
+    );
+    assert!(
+        retry_head.contains("accept: application/json"),
+        "{retry_head}"
+    );
 }
 
 #[tokio::test]

@@ -1439,6 +1439,12 @@ pub enum Dialog {
     ConfirmSignOut,
     /// Explicit confirmation before wiping locally tracked listening history.
     ConfirmClearActivityStats,
+    /// Explicit confirmation before deleting a custom or installed theme.
+    ConfirmDeleteTheme {
+        id: Option<String>,
+        name: String,
+        luna_url: Option<String>,
+    },
     TrackCredits {
         track: Box<Track>,
     },
@@ -1925,6 +1931,33 @@ pub enum Action {
     /// Offline mode on or off (the banner's "Go online", the settings switch).
     SetOfflineMode(bool),
     SetTheme(crate::settings::ThemeChoice),
+    /// Activate a native theme by id (`None` or `"builtin:default"` restores
+    /// stock TIDAL).
+    SetNativeTheme(Option<String>),
+    /// Save a custom or edited native theme to disk and activate it.
+    SaveNativeTheme(Box<crate::native_theme::NativeTheme>),
+    /// Delete a custom or imported native theme from disk.
+    DeleteNativeTheme(String),
+    /// Confirmed theme deletion (native theme and/or installed Luna theme URL).
+    ConfirmDeleteTheme {
+        id: Option<String>,
+        luna_url: Option<String>,
+    },
+    /// Compile a TidaLuna CSS stylesheet into a native theme, saving it to disk.
+    ImportCssTheme {
+        id: Option<String>,
+        name: String,
+        author: Option<String>,
+        source_url: Option<String>,
+        css: String,
+        activate: bool,
+    },
+    /// Open a native file picker to import a `.tidalfast-theme.json` or `.css` file.
+    ImportNativeThemeFile,
+    /// Export a native theme by id to a `.tidalfast-theme.json` file.
+    ExportNativeTheme(String),
+    /// Open the visual Theme Studio drawer for the given theme id (or active theme).
+    OpenThemeStudio(Option<String>),
     /// Draw the interface in this language from the next frame on.
     SetLanguage(crate::settings::LanguageChoice),
     SetLibraryByYou(bool),

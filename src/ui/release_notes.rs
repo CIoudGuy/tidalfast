@@ -1,62 +1,249 @@
-//! Release notes drawn as TIDAL-styled text: version headings with a date,
-//! section headings, round bullets with a hanging indent, bold lead-ins in
-//! the primary colour. Used by the What's new dialog and the update popup.
+//! Release notes drawn with calm borderless tonal pills, inline clickable
+//! `#PR` and `@handle` links, hanging bullets, nested sub-bullets, and an
+//! optional two-column version browser. Used by the What's New modal and
+//! update modal.
 
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, FontId, Id, Sense, Vec2};
+use egui::{Color32, CornerRadius, FontId, Id, Sense, Stroke, Vec2};
 
+use crate::settings::UpdateChannel;
 use crate::theme::{self, Icon, Palette};
-use crate::whats_new::{Block, Entry, Span, display_date};
+use crate::whats_new::{
+    Block, Category, Entry, Span, SpanKind, compare_label, display_date, display_date_long,
+    release_channel,
+};
 
 /// Sizes of the rendering, shared by the dialog and the update popup.
 #[derive(Clone, Copy)]
 struct Metrics {
     body: f32,
     line: f32,
-    heading: f32,
     gap: f32,
+    bullet_indent: f32,
 }
 
 const ROOMY: Metrics = Metrics {
-    body: 15.0,
-    line: 23.0,
-    heading: 18.0,
-    gap: 9.0,
+    body: 14.0,
+    line: 21.5,
+    gap: 8.0,
+    bullet_indent: 18.0,
 };
+
+const COMPACT: Metrics = Metrics {
+    body: 13.0,
+    line: 19.5,
+    gap: 6.0,
+    bullet_indent: 16.0,
+};
+
+/// True when a custom Luna/native theme is active (as opposed to stock TIDAL
+/// Dark or Light defaults).
+#[inline]
+fn is_themed(palette: &Palette) -> bool {
+    palette.themed || crate::native_theme::is_active()
+}
+
+/// Borderless tonal pill fill lifted gently from the modal surface so pills
+/// read cleanly over Default Dark, Default Light, and any custom theme without
+/// needing 1px outlines.
+pub(crate) fn tonal_fill(palette: &Palette, strength: f32) -> Color32 {
+    palette.overlay.lerp_to_gamma(palette.text, strength)
+}
+
+/// Calm blue accent for links and subtle channel cues on unthemed defaults;
+/// honors the active theme's accent when a custom theme is enabled.
+pub(crate) fn link_accent(palette: &Palette) -> Color32 {
+    if is_themed(palette) {
+        palette.accent
+    } else if palette.dark {
+        Color32::from_rgb(138, 176, 245)
+    } else {
+        Color32::from_rgb(47, 91, 191)
+    }
+}
+
+/// Calm, non-neon tonal `(fill, ink)` for a release-notes section tag.
+fn category_colors(palette: &Palette, _category: Category) -> (Color32, Color32) {
+    let fill = tonal_fill(palette, if palette.dark { 0.065 } else { 0.055 });
+    let ink = if palette.dark {
+        palette.text.lerp_to_gamma(palette.secondary, 0.15)
+    } else {
+        palette.text
+    };
+    (fill, ink)
+}
+
+/// Calm, borderless `(fill, ink)` for a release channel tag (`Stable`, `Beta`, `Dev`).
+pub fn channel_colors(palette: &Palette, channel: UpdateChannel) -> (Color32, Color32) {
+    match channel {
+        UpdateChannel::Stable => (
+            tonal_fill(palette, if palette.dark { 0.06 } else { 0.05 }),
+            palette.secondary,
+        ),
+        UpdateChannel::Beta => {
+            let accent = link_accent(palette);
+            let tint = accent.lerp_to_gamma(palette.text, 0.25);
+            (
+                palette
+                    .overlay
+                    .lerp_to_gamma(tint, if palette.dark { 0.11 } else { 0.09 }),
+                tint,
+            )
+        }
+        UpdateChannel::Dev => {
+            let accent = link_accent(palette);
+            (
+                palette
+                    .overlay
+                    .lerp_to_gamma(accent, if palette.dark { 0.15 } else { 0.11 }),
+                accent,
+            )
+        }
+    }
+}
+
+/// Draws a borderless rounded tonal pill (used for versions, channels, categories).
+pub fn badge_pill(ui: &mut egui::Ui, text: &str, font_size: f32, fill: Color32, ink: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), theme::semibold(font_size), ink);
+    let pad = Vec2::new(8.0, 3.0);
+    let size = galley.size() + pad * 2.0;
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+        ui.painter().galley(rect.min + pad, galley, ink);
+    }
+}
+
+/// Draws a borderless channel tag (`Stable`, `Beta`, `Dev`).
+pub fn channel_pill(ui: &mut egui::Ui, palette: &Palette, channel: UpdateChannel) {
+    let (fill, ink) = channel_colors(palette, channel);
+    badge_pill(ui, channel.label(), 11.0, fill, ink);
+}
+
+/// Neutral TIDAL accent on unthemed Default Dark/Light; full custom accent when
+/// a custom or native theme is active.
+pub(crate) fn ui_accent(palette: &Palette) -> Color32 {
+    if is_themed(palette) {
+        palette.accent
+    } else if palette.dark {
+        Color32::from_rgb(228, 228, 231)
+    } else {
+        palette.text
+    }
+}
+
+/// Draws a borderless version tag (`v1.5.5-alpha.2` or `1.5.4 -> 1.5.5`).
+pub fn version_pill(ui: &mut egui::Ui, palette: &Palette, label: &str, accent: bool) {
+    let strength = if accent {
+        if palette.dark { 0.095 } else { 0.08 }
+    } else if palette.dark {
+        0.065
+    } else {
+        0.055
+    };
+    badge_pill(ui, label, 11.5, tonal_fill(palette, strength), palette.text);
+}
+
+fn category_pill(ui: &mut egui::Ui, palette: &Palette, title: &str) {
+    let category = Category::from_heading(title);
+    let (fill, ink) = category_colors(palette, category);
+    badge_pill(ui, title, 11.5, fill, ink);
+}
+
+fn format_for(span: &Span, palette: &Palette, metrics: Metrics) -> TextFormat {
+    let (font_id, color) = if span.code {
+        (FontId::monospace(metrics.body - 1.0), palette.text)
+    } else if span.bold {
+        (theme::semibold(metrics.body), palette.text)
+    } else {
+        (theme::regular(metrics.body), palette.secondary)
+    };
+    TextFormat {
+        font_id,
+        color,
+        italics: span.italic && !span.code,
+        line_height: Some(metrics.line),
+        ..Default::default()
+    }
+}
 
 fn job(spans: &[Span], palette: &Palette, metrics: Metrics) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     for span in spans {
-        let (font, color) = if span.code {
-            (FontId::monospace(metrics.body - 1.0), palette.text)
-        } else if span.bold {
-            (theme::semibold(metrics.body), palette.text)
-        } else {
-            (theme::regular(metrics.body), palette.secondary)
-        };
-        job.append(
-            &span.text,
-            0.0,
-            TextFormat {
-                font_id: font,
-                color,
-                line_height: Some(metrics.line),
-                background: if span.code {
-                    palette.surface
-                } else {
-                    Color32::TRANSPARENT
-                },
-                ..Default::default()
-            },
-        );
+        job.append(&span.text, 0.0, format_for(span, palette, metrics));
     }
     job
 }
 
-/// One paragraph or bullet's text. A line with links is laid out run by
-/// run so each link is its own clickable piece (underlined, hand pointer,
-/// opens the address); a line without links is one wrapped label.
+/// Clean borderless inline link for `#PR`, `@handle`, or `Compare A...B`.
+fn inline_link(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    url: &str,
+    kind: SpanKind,
+    metrics: Metrics,
+) {
+    let accent = link_accent(palette);
+    let base_color = match kind {
+        SpanKind::UserMention => palette.text,
+        SpanKind::PrRef | SpanKind::CompareLink | SpanKind::Link | SpanKind::Plain => accent,
+    };
+    let font = theme::medium(metrics.body);
+    let id = ui.make_persistent_id(("rn-link", label, url));
+    let hovered_last = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let ink = if hovered_last && kind == SpanKind::UserMention {
+        accent
+    } else {
+        base_color
+    };
+    let mut rich = egui::RichText::new(label)
+        .font(font)
+        .color(ink)
+        .line_height(Some(metrics.line));
+    if hovered_last {
+        rich = rich.underline();
+    }
+    let response = ui
+        .add(
+            egui::Label::new(rich)
+                .sense(Sense::click())
+                .selectable(false),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(url);
+    ui.ctx().data_mut(|d| d.insert_temp(id, response.hovered()));
+    if response.clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+    }
+}
+
+/// Splits plain text into word-sized tokens so `horizontal_wrapped` wraps
+/// smoothly at word boundaries instead of pushing whole clauses to a new line.
+fn word_tokens(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut in_space = false;
+    for (idx, ch) in text.char_indices() {
+        let is_space = ch.is_whitespace();
+        if idx > start && in_space && !is_space {
+            out.push(&text[start..idx]);
+            start = idx;
+        }
+        in_space = is_space;
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+/// One paragraph or bullet's text. Lines without links render as one wrapped
+/// `LayoutJob`; lines with links/PR refs/mentions wrap token-by-token so
+/// interactive pills flow naturally inline.
 fn line(ui: &mut egui::Ui, palette: &Palette, spans: &[Span], metrics: Metrics) {
     if spans.iter().all(|span| span.link.is_none()) {
         ui.add(
@@ -66,33 +253,56 @@ fn line(ui: &mut egui::Ui, palette: &Palette, spans: &[Span], metrics: Metrics) 
         );
         return;
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
-        for span in spans {
-            let run = job(std::slice::from_ref(span), palette, metrics);
-            match &span.link {
-                Some(address) => {
-                    let text = egui::RichText::new(&span.text)
-                        .font(if span.bold {
-                            theme::semibold(metrics.body)
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.horizontal_wrapped(|ui| {
+            for span in spans {
+                match (&span.link, span.kind) {
+                    (Some(address), SpanKind::PrRef | SpanKind::UserMention) => {
+                        inline_link(ui, palette, &span.text, address, span.kind, metrics);
+                    }
+                    (Some(address), SpanKind::CompareLink) => {
+                        let label = compare_label(address).unwrap_or_else(|| span.text.clone());
+                        inline_link(ui, palette, &label, address, SpanKind::CompareLink, metrics);
+                    }
+                    (Some(address), _) => {
+                        let mut text = egui::RichText::new(&span.text)
+                            .font(if span.bold {
+                                theme::semibold(metrics.body)
+                            } else {
+                                theme::regular(metrics.body)
+                            })
+                            .color(link_accent(palette))
+                            .line_height(Some(metrics.line))
+                            .underline();
+                        if span.italic {
+                            text = text.italics();
+                        }
+                        let response = ui
+                            .add(egui::Label::new(text).sense(Sense::click()).wrap())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(address.as_str());
+                        if response.clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(address));
+                        }
+                    }
+                    (None, _) => {
+                        if span.code {
+                            let run = job(std::slice::from_ref(span), palette, metrics);
+                            ui.add(egui::Label::new(run).selectable(false));
                         } else {
-                            theme::regular(metrics.body)
-                        })
-                        .color(palette.text)
-                        .line_height(Some(metrics.line))
-                        .underline();
-                    let response = ui
-                        .add(egui::Label::new(text).sense(Sense::click()).wrap())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if response.clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(address));
+                            let fmt = format_for(span, palette, metrics);
+                            for token in word_tokens(&span.text) {
+                                let mut token_job = LayoutJob::default();
+                                token_job.append(token, 0.0, fmt.clone());
+                                ui.add(egui::Label::new(token_job).selectable(false));
+                            }
+                        }
                     }
                 }
-                None => {
-                    ui.add(egui::Label::new(run).wrap().selectable(false));
-                }
             }
-        }
+        });
     });
 }
 
@@ -100,9 +310,9 @@ fn blocks(ui: &mut egui::Ui, palette: &Palette, blocks: &[Block], metrics: Metri
     for (index, block) in blocks.iter().enumerate() {
         match block {
             Block::Heading(title) => {
-                ui.add_space(if index == 0 { 0.0 } else { metrics.gap + 12.0 });
-                theme::text(ui, title, theme::bold(metrics.heading), palette.text);
-                ui.add_space(metrics.gap - 1.0);
+                ui.add_space(if index == 0 { 0.0 } else { metrics.gap + 8.0 });
+                category_pill(ui, palette, title);
+                ui.add_space(metrics.gap);
             }
             Block::Paragraph(spans) => {
                 line(ui, palette, spans, metrics);
@@ -111,24 +321,249 @@ fn blocks(ui: &mut egui::Ui, palette: &Palette, blocks: &[Block], metrics: Metri
             Block::Bullet(spans) => {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let (dot, _) =
-                        ui.allocate_exact_size(Vec2::new(20.0, metrics.line), Sense::hover());
+                    let (dot, _) = ui.allocate_exact_size(
+                        Vec2::new(metrics.bullet_indent, metrics.line),
+                        Sense::hover(),
+                    );
                     ui.painter().circle_filled(
                         dot.left_center() + Vec2::new(5.0, 0.0),
-                        3.0,
+                        2.6,
                         palette.secondary,
                     );
                     ui.vertical(|ui| line(ui, palette, spans, metrics));
                 });
                 ui.add_space(metrics.gap);
             }
+            Block::SubBullet(spans) => {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(metrics.bullet_indent);
+                    let (dot, _) = ui.allocate_exact_size(
+                        Vec2::new(metrics.bullet_indent, metrics.line),
+                        Sense::hover(),
+                    );
+                    ui.painter().circle_stroke(
+                        dot.left_center() + Vec2::new(5.0, 0.0),
+                        2.3,
+                        Stroke::new(1.2, palette.secondary),
+                    );
+                    ui.vertical(|ui| line(ui, palette, spans, metrics));
+                });
+                ui.add_space((metrics.gap - 2.0).max(4.0));
+            }
         }
     }
 }
 
-/// One release's notes, for the update popup.
+/// One release's notes, roomy sizing.
 pub fn show_blocks(ui: &mut egui::Ui, palette: &Palette, notes: &[Block]) {
     blocks(ui, palette, notes, ROOMY);
+}
+
+/// One release's notes, compact sizing (for nested changelog inside Update modal).
+pub fn show_blocks_compact(ui: &mut egui::Ui, palette: &Palette, notes: &[Block]) {
+    blocks(ui, palette, notes, COMPACT);
+}
+
+/// Two-column What's New version browser: scrollable left version rail with
+/// active selection pill, vertical hairline, and right scrollable release body.
+/// Gracefully stacks to a horizontal chip strip on narrow viewports.
+pub fn show_version_browser(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    entries: &[&Entry],
+    selected_version: &mut String,
+    max_height: f32,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    if !entries.iter().any(|e| e.version == *selected_version) {
+        *selected_version = entries[0].version.clone();
+    }
+    let active = entries
+        .iter()
+        .copied()
+        .find(|e| e.version == *selected_version)
+        .unwrap_or(entries[0]);
+
+    let avail_w = ui.available_width();
+    let two_column = avail_w >= 460.0;
+
+    if !two_column {
+        // Compact horizontal version selector strip on narrow screens.
+        egui::ScrollArea::horizontal()
+            .id_salt("whats-new-narrow-rail")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for entry in entries {
+                        let is_selected = entry.version == *selected_version;
+                        let label = format!("v{}", entry.version);
+                        let fill = if is_selected {
+                            tonal_fill(palette, if palette.dark { 0.11 } else { 0.09 })
+                        } else {
+                            tonal_fill(palette, if palette.dark { 0.045 } else { 0.04 })
+                        };
+                        let ink = if is_selected {
+                            palette.text
+                        } else {
+                            palette.secondary
+                        };
+                        let galley = ui
+                            .painter()
+                            .layout_no_wrap(label, theme::semibold(12.0), ink);
+                        let pad = Vec2::new(10.0, 5.0);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::click());
+                        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+                        ui.painter().galley(rect.min + pad, galley, ink);
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            *selected_version = entry.version.clone();
+                        }
+                    }
+                });
+            });
+        ui.add_space(10.0);
+        crate::autoscroll::show(
+            ui,
+            egui::ScrollArea::vertical()
+                .id_salt(("whats-new-body", &active.version))
+                .max_height((max_height - 40.0).max(120.0))
+                .auto_shrink([false, false]),
+            egui::Vec2b::new(false, true),
+            |ui| {
+                show_blocks(ui, palette, &active.blocks);
+            },
+        );
+        return;
+    }
+
+    let rail_width = 176.0;
+    let body_width = (avail_w - rail_width - 25.0).max(200.0);
+    let height = max_height.max(180.0);
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+
+        // Left version rail
+        ui.allocate_ui_with_layout(
+            Vec2::new(rail_width, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("whats-new-version-rail")
+                    .max_height(height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let item_w = (rail_width - 10.0).max(100.0);
+                        for entry in entries {
+                            let is_selected = entry.version == *selected_version;
+                            let row_h = if entry.date.is_some() { 44.0 } else { 32.0 };
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(item_w, row_h), Sense::click());
+                            let hovered = resp.hovered();
+                            if ui.is_rect_visible(rect) {
+                                let fill = if is_selected {
+                                    tonal_fill(palette, if palette.dark { 0.09 } else { 0.075 })
+                                } else if hovered {
+                                    tonal_fill(palette, if palette.dark { 0.045 } else { 0.04 })
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+                                // Subtle channel dot for prereleases
+                                let ch = release_channel(&entry.version);
+                                let title_x = rect.left() + 10.0;
+                                let ver_ink = if is_selected {
+                                    palette.text
+                                } else {
+                                    palette.secondary
+                                };
+                                let ver_font = if is_selected {
+                                    theme::semibold(13.0)
+                                } else {
+                                    theme::medium(13.0)
+                                };
+                                let ver_galley = ui.painter().layout_no_wrap(
+                                    format!("v{}", entry.version),
+                                    ver_font,
+                                    ver_ink,
+                                );
+                                let top_y = if entry.date.is_some() {
+                                    rect.top() + 7.0
+                                } else {
+                                    rect.center().y - ver_galley.size().y * 0.5
+                                };
+                                ui.painter().galley(
+                                    egui::pos2(title_x, top_y),
+                                    ver_galley,
+                                    ver_ink,
+                                );
+                                if ch != UpdateChannel::Stable {
+                                    let (_, dot_ink) = channel_colors(palette, ch);
+                                    ui.painter().circle_filled(
+                                        egui::pos2(rect.right() - 10.0, top_y + 7.5),
+                                        3.0,
+                                        dot_ink,
+                                    );
+                                }
+                                if let Some(date) =
+                                    entry.date.as_deref().and_then(display_date_long)
+                                {
+                                    let date_galley = ui.painter().layout_no_wrap(
+                                        date,
+                                        theme::regular(11.0),
+                                        palette.secondary.gamma_multiply(0.85),
+                                    );
+                                    ui.painter().galley(
+                                        egui::pos2(title_x, rect.bottom() - 17.0),
+                                        date_galley,
+                                        palette.secondary.gamma_multiply(0.85),
+                                    );
+                                }
+                            }
+                            if hovered {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                *selected_version = entry.version.clone();
+                            }
+                        }
+                    });
+            },
+        );
+
+        ui.add_space(10.0);
+        let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, height), Sense::hover());
+        ui.painter()
+            .rect_filled(sep_rect, 0.0, palette.outline.gamma_multiply(0.65));
+        ui.add_space(14.0);
+
+        // Right release notes body
+        ui.allocate_ui_with_layout(
+            Vec2::new(body_width, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                crate::autoscroll::show(
+                    ui,
+                    egui::ScrollArea::vertical()
+                        .id_salt(("whats-new-body", &active.version))
+                        .max_height(height)
+                        .auto_shrink([false, false]),
+                    egui::Vec2b::new(false, true),
+                    |ui| {
+                        ui.set_width((body_width - 10.0).max(160.0));
+                        show_blocks(ui, palette, &active.blocks);
+                    },
+                );
+            },
+        );
+    });
 }
 
 /// Every release, newest first: the newest open (all of them with
@@ -140,7 +575,8 @@ pub fn show_entries(ui: &mut egui::Ui, palette: &Palette, entries: &[Entry], all
             ui.add_space(14.0);
             let (line, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().rect_filled(line, 0.0, palette.outline);
+            ui.painter()
+                .rect_filled(line, 0.0, palette.outline.gamma_multiply(0.7));
             ui.add_space(14.0);
         }
         let id = Id::new(("whats-new-open", &entry.version));
@@ -165,7 +601,7 @@ pub fn show_entries(ui: &mut egui::Ui, palette: &Palette, entries: &[Entry], all
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(format!("v{}", entry.version))
-                        .font(theme::bold(26.0))
+                        .font(theme::bold(20.0))
                         .color(palette.text),
                 )
                 .selectable(false),
@@ -174,7 +610,7 @@ pub fn show_entries(ui: &mut egui::Ui, palette: &Palette, entries: &[Entry], all
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(date)
-                            .font(theme::regular(14.0))
+                            .font(theme::regular(13.0))
                             .color(palette.secondary),
                     )
                     .selectable(false),
@@ -189,7 +625,7 @@ pub fn show_entries(ui: &mut egui::Ui, palette: &Palette, entries: &[Entry], all
             ui.data_mut(|data| data.insert_temp(id, !open));
         }
         if open {
-            ui.add_space(14.0);
+            ui.add_space(12.0);
             blocks(ui, palette, &entry.blocks, ROOMY);
         }
     }
@@ -307,8 +743,8 @@ mod tests {
             last
         };
         // Header row at the top, intro text a little below, empty space far down.
-        assert_eq!(cursor_at(20.0, 40.0), egui::CursorIcon::PointingHand);
-        assert_eq!(cursor_at(70.0, 30.0), egui::CursorIcon::Default);
+        assert_eq!(cursor_at(14.0, 40.0), egui::CursorIcon::PointingHand);
+        assert_eq!(cursor_at(65.0, 30.0), egui::CursorIcon::Default);
         assert_eq!(cursor_at(110.0, 40.0), egui::CursorIcon::Default);
         assert_eq!(cursor_at(500.0, 300.0), egui::CursorIcon::Default);
     }
@@ -347,22 +783,24 @@ mod tests {
         };
         frame(vec![]);
         let mut opened = None;
-        'probe: for y in (40..140).step_by(4) {
-            let pos = egui::pos2(330.0, y as f32);
-            for pressed in [true, false] {
-                let out = frame(vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ]);
-                for command in out.commands {
-                    if let egui::OutputCommand::OpenUrl(open) = command {
-                        opened = Some(open.url);
-                        break 'probe;
+        'probe: for x in [180.0_f32, 230.0, 330.0] {
+            for y in (36..120).step_by(4) {
+                let pos = egui::pos2(x, y as f32);
+                for pressed in [true, false] {
+                    let out = frame(vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                    for command in out.commands {
+                        if let egui::OutputCommand::OpenUrl(open) = command {
+                            opened = Some(open.url);
+                            break 'probe;
+                        }
                     }
                 }
             }

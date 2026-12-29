@@ -590,9 +590,7 @@ impl TidalClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<String> {
-        let mut call = Call::new(method, self.openapi(path));
-        call.headers
-            .push(("Idempotency-Key".into(), crate::play_report::uuid_v4()));
+        let mut call = Call::openapi(method, self.openapi(path));
         if let Some(body) = body {
             call = call.json_api(body);
         }
@@ -600,13 +598,13 @@ impl TidalClient {
     }
 
     fn studio_home_call(&self, subject: &str, include: &str) -> Call {
-        Call::new(Method::GET, self.openapi("dynamicPages"))
+        Call::openapi(Method::GET, self.openapi("dynamicPages"))
             .query("filter[pageType]", "STUDIO_HOME")
             .query("filter[subject]", subject)
+            .query("clientVersion", super::CLIENT_VERSION)
             .query("deviceType", "DESKTOP")
             .query("systemType", "DESKTOP")
-            .query("clientVersion", super::CLIENT_VERSION)
-            .query("locale", "en-us")
+            .query("locale", "en-US")
             .query("include", include)
     }
 
@@ -698,7 +696,7 @@ impl TidalClient {
     }
 
     pub async fn studio_profile(&self, artist_id: u64) -> Result<StudioHome> {
-        let call = Call::new(Method::GET, self.openapi(&format!("artists/{artist_id}")))
+        let call = Call::openapi(Method::GET, self.openapi(&format!("artists/{artist_id}")))
             .query("include", "profileArt,biography,bannerArt,logoArt");
         let root: Value = self.get(call).await?;
         let doc = Document::new(&root);
@@ -795,7 +793,8 @@ impl TidalClient {
     }
 
     pub async fn artist_insights(&self, artist_id: u64) -> Result<Vec<InsightsReport>> {
-        let call = Call::new(Method::GET, self.openapi("artistStreamsStatistics"))
+        let call = Call::openapi(Method::GET, self.openapi("artistStreamsStatistics"))
+            .no_country()
             .query("filter[artist.id]", artist_id)
             .query("include", "topTracks.albums.coverArt,topTracks.artists");
         Ok(parse_insights_doc(&self.get::<Value>(call).await?))
@@ -806,12 +805,15 @@ impl TidalClient {
         filter: UploadFilter,
         parent_folder_id: Option<&str>,
     ) -> Result<FolderListing> {
-        let mut call =
-            Call::new(Method::GET, self.openapi("folderItems")).query("include", FOLDER_INCLUDE);
+        const MAX_FOLDER_ITEM_PAGES: usize = 25;
+        let mut base_call = Call::openapi(Method::GET, self.openapi("folderItems"))
+            .no_country()
+            .query("include", FOLDER_INCLUDE);
         let folder = if let Some(pid) = parent_folder_id {
             let pid = validate_path_segment("folder id", pid)?;
-            call = call.query("filter[parent.id]", pid);
-            let fcall = Call::new(Method::GET, self.openapi(&format!("folders/{pid}")))
+            base_call = base_call.query("filter[parent.id]", pid);
+            let fcall = Call::openapi(Method::GET, self.openapi(&format!("folders/{pid}")))
+                .no_country()
                 .query(
                     "include",
                     "location,owners.artist,preview.subject.albums:coverArt",
@@ -822,22 +824,61 @@ impl TidalClient {
                 doc.data().first().and_then(|e| parse_folder(&doc, e, None))
             })
         } else {
-            call = call.query("filter[parent.owners.id]", "me");
+            base_call = base_call.query("filter[parent.owners.id]", "me");
             if filter != UploadFilter::Published {
-                call = call.query("filter[parent.isRoot]", "true");
+                base_call = base_call.query("filter[parent.isRoot]", "true");
             }
-            call = match filter {
-                UploadFilter::All => call,
-                UploadFilter::Yours => call.query("filter[subject.owners.id]", "me"),
-                UploadFilter::SharedWithYou => call.query("filter[subject.owners.id][ne]", "me"),
-                UploadFilter::Published => call
+            base_call = match filter {
+                UploadFilter::All => base_call,
+                UploadFilter::Yours => base_call.query("filter[subject.owners.id]", "me"),
+                UploadFilter::SharedWithYou => {
+                    base_call.query("filter[subject.owners.id][ne]", "me")
+                }
+                UploadFilter::Published => base_call
                     .query("filter[subject.albums:published]", "true")
                     .query("filter[subject.owners.id]", "me"),
             };
             None
         };
-        let mut listing = parse_folder_items_doc(&self.get::<Value>(call).await?);
-        listing.folder = folder;
+        let mut listing = FolderListing {
+            folder,
+            folders: Vec::new(),
+            album_ids: Vec::new(),
+        };
+        let mut seen_folders = std::collections::HashSet::new();
+        let mut seen_albums = std::collections::HashSet::new();
+        let mut cursor: Option<String> = None;
+        for page_index in 0..MAX_FOLDER_ITEM_PAGES {
+            let mut call = base_call.clone();
+            if let Some(cursor) = &cursor {
+                call = call.query("page[cursor]", cursor);
+            }
+            let raw = match self.get::<Value>(call).await {
+                Ok(raw) => raw,
+                Err(error) if page_index == 0 => return Err(error),
+                Err(error) => {
+                    log::debug!("TIDAL folderItems page {} failed: {error}", page_index + 1);
+                    break;
+                }
+            };
+            let page = parse_folder_items_doc(&raw);
+            let page_empty = page.folders.is_empty() && page.album_ids.is_empty();
+            for item in page.folders {
+                if seen_folders.insert(item.id.clone()) {
+                    listing.folders.push(item);
+                }
+            }
+            for album_id in page.album_ids {
+                if seen_albums.insert(album_id.clone()) {
+                    listing.album_ids.push(album_id);
+                }
+            }
+            let next = super::jsonapi::next_cursor(&raw);
+            if next.is_none() || next.as_deref() == cursor.as_deref() || page_empty {
+                break;
+            }
+            cursor = next;
+        }
         Ok(listing)
     }
 
@@ -1105,5 +1146,131 @@ mod tests {
         assert_eq!(home.upload_album_count, 8);
         assert_eq!(home.streams_28d, 42);
         assert_eq!(home.streams_28d_series.len(), 1);
+    }
+
+    async fn mock_studio_server(
+        replies: Vec<String>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            for body in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.api+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (base, seen)
+    }
+
+    fn mock_studio_client(base: &str) -> TidalClient {
+        use crate::auth::tidal::TidalTokens;
+        use crate::auth::tidal::tests::{FakeRefresher, grant};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = TidalClient::with_bases(
+            http,
+            Arc::new(crate::api::NetActivity::default()),
+            base,
+            base,
+            base,
+        );
+        let far = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let refresher = Arc::new(FakeRefresher {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        client.set_tokens(Some(TidalTokens::new(grant("tok", far), refresher, None)));
+        client
+    }
+
+    #[tokio::test]
+    async fn studio_endpoints_send_dec_2026_params_and_paginate_folder_items() {
+        let page1 = r#"{"data":[{"id":"fi1","type":"folderItems","relationships":{"subject":{"data":{"id":"f1","type":"folders"}}}},{"id":"fi2","type":"folderItems","relationships":{"subject":{"data":{"id":"a1","type":"albums"}}}}],"included":[{"id":"f1","type":"folders","attributes":{"name":"First","numberOfChildren":1}}],"links":{"meta":{"nextCursor":"cur-2"}}}"#.to_string();
+        let page2 = r#"{"data":[{"id":"fi3","type":"folderItems","relationships":{"subject":{"data":{"id":"f1","type":"folders"}}}},{"id":"fi4","type":"folderItems","relationships":{"subject":{"data":{"id":"a2","type":"albums"}}}}],"included":[{"id":"f1","type":"folders","attributes":{"name":"First","numberOfChildren":1}}],"links":{"self":"/folderItems"}}"#.to_string();
+        let (base, seen) = mock_studio_server(vec![
+            r#"{"data":[],"included":[]}"#.into(),
+            r#"{"data":[],"included":[]}"#.into(),
+            r#"{"data":[]}"#.into(),
+            r#"{"data":[]}"#.into(),
+            r#"{"data":[]}"#.into(),
+            page1,
+            page2,
+        ])
+        .await;
+        let client = mock_studio_client(&base);
+
+        let _ = client.studio_home(42, None).await.unwrap();
+        let _ = client.artist_insights(77).await.unwrap();
+        let listing = client
+            .upload_folder_items(UploadFilter::All, None)
+            .await
+            .unwrap();
+        assert_eq!(listing.folders.len(), 1);
+        assert_eq!(listing.folders[0].id, "f1");
+        assert_eq!(listing.album_ids, vec!["a1", "a2"]);
+
+        let reqs = seen.lock().unwrap();
+        let dynamic = reqs[0].to_ascii_lowercase();
+        assert!(
+            reqs[0].starts_with("GET /dynamicPages?")
+                && reqs[0].contains("clientVersion=2026.12.15")
+                && reqs[0].contains("locale=en-US"),
+            "{}",
+            reqs[0]
+        );
+        assert!(
+            dynamic.contains("accept: application/vnd.api+json"),
+            "{dynamic}"
+        );
+        assert!(!dynamic.contains("x-tidal-client-version"), "{dynamic}");
+
+        let insights = reqs
+            .iter()
+            .find(|r| r.starts_with("GET /artistStreamsStatistics?"))
+            .unwrap();
+        assert!(
+            !insights.contains("countryCode="),
+            "artistStreamsStatistics must not send countryCode: {insights}"
+        );
+
+        let folder_reqs: Vec<&String> = reqs
+            .iter()
+            .filter(|r| r.starts_with("GET /folderItems?"))
+            .collect();
+        assert_eq!(folder_reqs.len(), 2, "{folder_reqs:?}");
+        assert!(
+            !folder_reqs[0].contains("countryCode="),
+            "{}",
+            folder_reqs[0]
+        );
+        assert!(
+            !folder_reqs[1].contains("countryCode="),
+            "{}",
+            folder_reqs[1]
+        );
+        assert!(
+            folder_reqs[1].contains("page%5Bcursor%5D=cur-2"),
+            "{}",
+            folder_reqs[1]
+        );
     }
 }

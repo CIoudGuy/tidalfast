@@ -59,7 +59,9 @@ impl TidalClient {
 
     /// One page of the saved items.
     pub async fn save_later(&self, cursor: Option<&str>) -> Result<SaveLaterPage> {
-        let mut call = Call::new(Method::GET, self.save_later_url()).query("include", "items");
+        let mut call = Call::openapi(Method::GET, self.save_later_url())
+            .no_country()
+            .query("include", "items");
         if let Some(cursor) = cursor {
             call = call.query("page[cursor]", cursor);
         }
@@ -83,7 +85,7 @@ impl TidalClient {
     /// Saves or removes one item.
     pub async fn set_save_later(&self, kind: SaveKind, id: &str, saved: bool) -> Result<()> {
         let method = if saved { Method::POST } else { Method::DELETE };
-        self.send(Call::new(method, self.save_later_url()).json_api(&write_body(kind, id)))
+        self.send(Call::openapi(method, self.save_later_url()).json_api(&write_body(kind, id)))
             .await?;
         Ok(())
     }
@@ -194,10 +196,10 @@ impl TidalClient {
     /// session token as the rest of v2 is accepted).
     pub async fn purchases(&self) -> Result<Purchases> {
         let document: Value = self
-            .get(Call::new(
-                Method::GET,
-                self.v2("marketplace/v1/user-purchases"),
-            ))
+            .get(
+                Call::v2(Method::GET, self.v2("marketplace/v1/user-purchases"))
+                    .header("x-tidal-authenticated-userid", self.user_id()?),
+            )
             .await?;
         Ok(parse_purchases(&document))
     }
@@ -223,5 +225,114 @@ mod purchases_tests {
         assert_eq!(purchases.albums[0].name, "Bought");
         assert_eq!(purchases.tracks.len(), 1);
         assert_eq!(purchases.unreadable, 1);
+    }
+
+    #[tokio::test]
+    async fn save_later_and_purchases_send_expected_headers_and_query() {
+        use crate::auth::tidal::TidalTokens;
+        use crate::auth::tidal::tests::{FakeRefresher, grant};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let replies = [
+                r#"{"data":[]}"#,
+                r#"{"data":[]}"#,
+                r#"{"albums":[],"tracks":[]}"#,
+            ];
+            for body in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = TidalClient::with_bases(
+            http,
+            Arc::new(crate::api::NetActivity::default()),
+            &base,
+            &base,
+            &base,
+        );
+        let far = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let refresher = Arc::new(FakeRefresher {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        client.set_tokens(Some(TidalTokens::new(grant("tok", far), refresher, None)));
+
+        let _ = client.save_later(None).await.unwrap();
+        client
+            .set_save_later(SaveKind::Track, "77", true)
+            .await
+            .unwrap();
+        let _ = client.purchases().await.unwrap();
+
+        let reqs = seen.lock().unwrap();
+        let get_sl = reqs[0].to_ascii_lowercase();
+        assert!(
+            reqs[0].starts_with(
+                "GET /userCollectionSaveForLaters/me/relationships/items?include=items "
+            ),
+            "{}",
+            reqs[0]
+        );
+        assert!(!reqs[0].contains("countryCode="), "{}", reqs[0]);
+        assert!(
+            get_sl.contains("accept: application/vnd.api+json"),
+            "{get_sl}"
+        );
+        assert!(!get_sl.contains("x-tidal-client-version"), "{get_sl}");
+
+        let post_sl = reqs[1].to_ascii_lowercase();
+        assert!(
+            reqs[1].starts_with("POST /userCollectionSaveForLaters/me/relationships/items "),
+            "{}",
+            reqs[1]
+        );
+        assert!(!reqs[1].contains("countryCode="), "{}", reqs[1]);
+        assert!(post_sl.contains("idempotency-key: "), "{post_sl}");
+        assert!(
+            post_sl.contains("accept: application/vnd.api+json"),
+            "{post_sl}"
+        );
+
+        let purchases_req = reqs[2].to_ascii_lowercase();
+        assert!(
+            reqs[2].starts_with("GET /marketplace/v1/user-purchases?countryCode=US "),
+            "{}",
+            reqs[2]
+        );
+        assert!(
+            purchases_req.contains("x-tidal-authenticated-userid: 42"),
+            "{purchases_req}"
+        );
+        assert!(
+            purchases_req.contains("x-tidal-client-version: 2026.12.15"),
+            "{purchases_req}"
+        );
+        assert!(
+            purchases_req.contains("accept: application/json"),
+            "{purchases_req}"
+        );
     }
 }

@@ -115,6 +115,15 @@ impl UpdateChannel {
         }
     }
 
+    /// Display label for channel badges in update and changelog dialogs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Beta => "Beta",
+            Self::Dev => "Dev",
+        }
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
@@ -358,6 +367,10 @@ pub struct Settings {
     /// Ignored while bit-perfect is on.
     pub crossfade_ms: u32,
     pub theme: ThemeChoice,
+    /// Selected native theme id (`builtin:*`, `user:*`, or `luna:*`). `None`
+    /// uses stock TIDAL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_theme: Option<String>,
     /// The interface language; older files without it follow the system.
     pub language: LanguageChoice,
     pub home: HomeSettings,
@@ -522,6 +535,9 @@ pub struct Settings {
     /// The version that ran last, to tell the person when an update landed.
     /// Empty until a run has recorded it.
     pub last_run_version: String,
+    /// Optional release version the user chose to skip from automatic popups.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub skipped_update_version: String,
     /// Context URIs and the local Liked Songs key, in pin order.
     pub pinned_contexts: Vec<String>,
     /// Older settings keep Liked Songs first until it is moved or unpinned.
@@ -658,6 +674,7 @@ impl Default for Settings {
             bit_perfect: false,
             crossfade_ms: 0,
             theme: ThemeChoice::Dark,
+            native_theme: None,
             language: LanguageChoice::System,
             home: HomeSettings::default(),
             accent_from_art: true,
@@ -715,6 +732,7 @@ impl Default for Settings {
             download_updates_automatically: false,
             update_channel: UpdateChannel::Stable,
             last_run_version: String::new(),
+            skipped_update_version: String::new(),
             pinned_contexts: Vec::new(),
             liked_songs_pinned: true,
             sidebar_order: Vec::new(),

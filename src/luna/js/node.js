@@ -851,6 +851,62 @@
 			})();
 			return r;
 		}
+		static fromWeb(readableStream, opts = {}) {
+			if (!readableStream || typeof readableStream.getReader !== "function") {
+				throw new TypeError("Readable.fromWeb expects a ReadableStream");
+			}
+			const objectMode = !!opts?.objectMode;
+			const reader = readableStream.getReader();
+			let reading = false;
+			const r = new Readable({
+				...opts,
+				objectMode,
+				read() {
+					if (reading) return;
+					reading = true;
+					(async () => {
+						try {
+							while (!r.destroyed) {
+								const { done, value } = await reader.read();
+								if (done) {
+									r.push(null);
+									return;
+								}
+								const chunk = objectMode ? value : Buffer.isBuffer(value) ? value : value instanceof Uint8Array ? new Buffer(value.buffer, value.byteOffset, value.byteLength) : Buffer.from(value);
+								if (!r.push(chunk)) break;
+							}
+						} catch (e) {
+							r.destroy(e);
+						} finally {
+							reading = false;
+						}
+					})();
+				},
+				destroy(err, cb) {
+					Promise.resolve(reader.cancel?.(err)).then(() => cb(err), () => cb(err));
+				},
+			});
+			// Start pumping once a consumer attaches or reads.
+			const origOn = r.on.bind(r);
+			r.on = function (n, f) {
+				const out = origOn(n, f);
+				if (n === "data" || n === "readable") r._read();
+				return out;
+			};
+			const origRead = r.read.bind(r);
+			r.read = function () {
+				const chunk = origRead();
+				if (chunk === null && !r._ended && !r.destroyed) r._read();
+				return chunk;
+			};
+			const origResume = r.resume.bind(r);
+			r.resume = function () {
+				const out = origResume();
+				r._read();
+				return out;
+			};
+			return r;
+		}
 		_read() {}
 		push(chunk) {
 			if (chunk === null) {
@@ -869,8 +925,9 @@
 		__lunaPump() {
 			if (this._flowing === false) return;
 			if (this._flowing === null && this.listenerCount("data") === 0) {
+				// In paused mode, do not emit premature "end"/"close" before a
+				// consumer attaches (keeps HTTP/SSE IncomingMessage open).
 				if (this._buf.length && this.listenerCount("readable")) this.emit("readable");
-				if (this._ended && !this._buf.length && !this.readableEnded) this._end();
 				return;
 			}
 			while (this._buf.length && this._flowing !== false) this.emit("data", this._enc ? this._buf.shift().toString(this._enc) : this._buf.shift());
@@ -1308,6 +1365,7 @@
 	g.__luna_net = (handle, kind, data) => L.node.netEvent(handle, kind, data);
 	L.node.closeAll = (plugin) => {
 		for (const s of [...sockets.values()]) if (ownerOf(s) === plugin) s.destroy();
+		L.node.closeWindows?.(plugin);
 	};
 	// A native Node addon (`.node`) is machine code built against Electron's
 	// Node.js ABI; Tidalfast runs plugins in QuickJS, which has no such ABI to
@@ -1373,7 +1431,64 @@
 			ctime: new Date(s.mtimeMs),
 			birthtime: new Date(s.mtimeMs),
 		});
+		const fds = new Map();
+		let nextFd = 10;
+		const badFd = (fd, syscall) => Object.assign(new Error(`EBADF: bad file descriptor, ${syscall} ${fd}`), { code: "EBADF", syscall, errno: -9 });
 		const sync = {
+			openSync: (p, flags = "r") => {
+				const pathStr = String(p instanceof URL ? url.fileURLToPath(p) : p);
+				const f = String(flags ?? "r");
+				if (f.includes("w") || f.includes("a")) {
+					if (f.includes("w") || !sync.existsSync(pathStr)) bytesOp("write", pathStr, { append: f.includes("a") }, new ArrayBuffer(0));
+				} else {
+					const st = sync.statSync(pathStr);
+					if (st.isDirectory()) throw fsErr(new Error(`EISDIR: illegal operation on a directory, open '${pathStr}'`), "open", pathStr);
+				}
+				const fd = nextFd++;
+				fds.set(fd, { path: pathStr, pos: 0, flags: f });
+				return fd;
+			},
+			fstatSync: (fd, o) => {
+				const entry = fds.get(fd);
+				if (!entry) throw badFd(fd, "fstat");
+				return sync.statSync(entry.path, o);
+			},
+			readSync: (fd, buffer, offsetOrOpts, length, position) => {
+				const entry = fds.get(fd);
+				if (!entry) throw badFd(fd, "read");
+				let offset = 0;
+				let len = buffer.byteLength;
+				let pos = null;
+				if (offsetOrOpts && typeof offsetOrOpts === "object") {
+					offset = Number(offsetOrOpts.offset ?? 0) || 0;
+					len = Number(offsetOrOpts.length ?? buffer.byteLength - offset) || 0;
+					pos = offsetOrOpts.position ?? null;
+				} else {
+					offset = Number(offsetOrOpts ?? 0) || 0;
+					len = Number(length ?? buffer.byteLength - offset) || 0;
+					pos = position ?? null;
+				}
+				const dst = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+				const maxLen = Math.max(0, Math.min(len, dst.byteLength - offset));
+				if (maxLen === 0) return 0;
+				const usePos = pos === null || pos === undefined || Number(pos) < 0 ? entry.pos : Number(pos);
+				const MAX_SLICE = 4 * 1024 * 1024;
+				let total = 0;
+				while (total < maxLen) {
+					const want = Math.min(MAX_SLICE, maxLen - total);
+					const raw = bytesOp("read", entry.path, { offset: usePos + total, length: want });
+					const chunk = new Uint8Array(raw);
+					if (chunk.byteLength === 0) break;
+					dst.set(chunk, offset + total);
+					total += chunk.byteLength;
+					if (chunk.byteLength < want) break;
+				}
+				if (pos === null || pos === undefined || Number(pos) < 0) entry.pos = usePos + total;
+				return total;
+			},
+			closeSync: (fd) => {
+				if (!fds.delete(fd)) throw badFd(fd, "close");
+			},
 			existsSync: (p) => {
 				try {
 					return !!op("exists", p);
@@ -1932,10 +2047,29 @@
 			}
 			_flush(cb) {
 				try {
-					cb(null, zlibRun(this._zmode, Buffer.concat(this._zchunks), this._zopts));
+					if (this._zchunks.length === 0) return void cb();
+					cb(null, zlibRun(this._zmode, Buffer.concat(this._zchunks.splice(0)), this._zopts));
 				} catch (err) {
 					cb(err);
 				}
+			}
+			flush(kind, cb) {
+				if (typeof kind === "function") [cb, kind] = [kind, zlibMod.constants.Z_FULL_FLUSH];
+				queueMicrotask(() => {
+					try {
+						if (this._zchunks.length > 0) {
+							const out = zlibRun(this._zmode, Buffer.concat(this._zchunks.splice(0)), this._zopts);
+							if (out.length > 0) {
+								this.push(out);
+								this.__lunaPump();
+							}
+						}
+						cb?.();
+					} catch (err) {
+						if (typeof cb === "function") cb(err);
+						else this.emit("error", err);
+					}
+				});
 			}
 			params(level, strategy, cb) {
 				this._zopts = { ...this._zopts, level };
@@ -2113,7 +2247,37 @@
 			return this._fail("bind", a.find((x) => typeof x === "function") && undefined);
 		}
 		send(...a) {
-			return this._fail("send", a.find((x) => typeof x === "function"));
+			let cb = typeof a[a.length - 1] === "function" ? a.pop() : undefined;
+			let msg = a[0];
+			let offset = 0;
+			let length;
+			let port;
+			let address;
+			if (typeof a[1] === "number" && typeof a[2] === "number" && typeof a[3] === "number") {
+				offset = a[1];
+				length = a[2];
+				port = a[3];
+				address = a[4];
+			} else {
+				port = a[1];
+				address = a[2];
+			}
+			if (Array.isArray(msg)) msg = Buffer.concat(msg.map((c) => (typeof c === "string" ? Buffer.from(c) : Buffer.from(c))));
+			else if (typeof msg === "string") msg = Buffer.from(msg);
+			else if (msg instanceof Uint8Array) msg = new Buffer(msg.buffer, msg.byteOffset, msg.byteLength);
+			else msg = Buffer.from(msg ?? []);
+			const slice = length !== undefined ? msg.subarray(offset, offset + length) : offset ? msg.subarray(offset) : msg;
+			const host = address ? String(address) : this.type === "udp6" ? "::1" : "127.0.0.1";
+			const plugin = L.pluginFromStack?.() ?? L.running ?? null;
+			try {
+				const sent = callOp("net.dgram_send", { plugin, host, port: Number(port), data: L.b64enc(slice) });
+				setTimeout(() => cb?.(null, sent));
+			} catch (raw) {
+				const m = /^([A-Z][A-Z0-9_]+): ([\s\S]*)$/.exec(String(raw?.message ?? raw));
+				const err = Object.assign(new Error(m ? m[2] : String(raw?.message ?? raw)), { code: m?.[1] ?? "EACCES" });
+				setTimeout(() => (typeof cb === "function" ? cb(err) : this.emit("error", err)));
+			}
+			return this;
 		}
 		connect(...a) {
 			return this._fail("connect", a.find((x) => typeof x === "function"));
@@ -2793,7 +2957,8 @@
 			this._ctl = new AbortController();
 			g.fetch(this._url.href, { method: this.method, headers, body: this.method === "GET" || this.method === "HEAD" ? undefined : body, signal: this._ctl.signal })
 				.then(async (res) => {
-					const buf = Buffer.from(await res.arrayBuffer());
+					const ab = await res.arrayBuffer();
+					const buf = new Buffer(ab, 0, ab.byteLength);
 					this._clearTimeout();
 					if (this.aborted) return;
 					const m = new IncomingMessage();
@@ -2806,7 +2971,10 @@
 					}
 					this.res = m;
 					this.emit("response", m);
-					if (buf.length) m.push(buf);
+					const CHUNK = 4 * 1024 * 1024;
+					for (let off = 0; off < buf.length; off += CHUNK) {
+						m.push(buf.subarray(off, Math.min(buf.length, off + CHUNK)));
+					}
 					m.complete = true;
 					m.push(null);
 					this.emit("close");
@@ -2868,7 +3036,7 @@
 			super();
 			if (typeof opts === "function") onConnection = opts;
 			if (onConnection) this.on("connection", onConnection);
-			setOwner(this, L.pluginFromStack());
+			setOwner(this, L.currentPlugin());
 			this.handle = undefined;
 			this.listening = false;
 			this._address = null;
@@ -3180,7 +3348,18 @@
 					}
 					const res = new ServerResponse(req, sock);
 					busy = true;
+					const onSockClose = () => {
+						busy = false;
+						if (!res.writableEnded) {
+							req.aborted = true;
+							req.emit("aborted");
+						}
+						if (!req.destroyed) req.emit("close");
+						if (!res.destroyed) res.emit("close");
+					};
+					sock.once("close", onSockClose);
 					res.once("finish", () => {
+						sock.removeListener("close", onSockClose);
 						busy = false;
 						if (!res.shouldKeepAlive) sock.end();
 						else pump();
@@ -3255,7 +3434,13 @@
 			destroy() {}
 		},
 		globalAgent: {},
-		STATUS_CODES: { 200: "OK", 201: "Created", 204: "No Content", 301: "Moved Permanently", 302: "Found", 304: "Not Modified", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 429: "Too Many Requests", 500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable" },
+		STATUS_CODES: {
+			100: "Continue", 101: "Switching Protocols", 102: "Processing", 103: "Early Hints",
+			200: "OK", 201: "Created", 202: "Accepted", 203: "Non-Authoritative Information", 204: "No Content", 205: "Reset Content", 206: "Partial Content", 207: "Multi-Status", 208: "Already Reported", 226: "IM Used",
+			300: "Multiple Choices", 301: "Moved Permanently", 302: "Found", 303: "See Other", 304: "Not Modified", 305: "Use Proxy", 307: "Temporary Redirect", 308: "Permanent Redirect",
+			400: "Bad Request", 401: "Unauthorized", 402: "Payment Required", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 406: "Not Acceptable", 407: "Proxy Authentication Required", 408: "Request Timeout", 409: "Conflict", 410: "Gone", 411: "Length Required", 412: "Precondition Failed", 413: "Payload Too Large", 414: "URI Too Long", 415: "Unsupported Media Type", 416: "Range Not Satisfiable", 417: "Expectation Failed", 418: "I'm a Teapot", 421: "Misdirected Request", 422: "Unprocessable Entity", 423: "Locked", 424: "Failed Dependency", 425: "Too Early", 426: "Upgrade Required", 428: "Precondition Required", 429: "Too Many Requests", 431: "Request Header Fields Too Large", 451: "Unavailable For Legal Reasons",
+			500: "Internal Server Error", 501: "Not Implemented", 502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout", 505: "HTTP Version Not Supported", 506: "Variant Also Negotiates", 507: "Insufficient Storage", 508: "Loop Detected", 509: "Bandwidth Limit Exceeded", 510: "Not Extended", 511: "Network Authentication Required",
+		},
 		METHODS: ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"],
 		IncomingMessage,
 		ServerResponse,
@@ -3723,6 +3908,11 @@
 	};
 	let nextWin = 1;
 	const windows = new Map();
+	L.node.closeWindows = (plugin) => {
+		for (const w of [...windows.values()]) {
+			if (!w._main && !w._destroyed && w._plugin === plugin) w.destroy();
+		}
+	};
 	class BrowserWindow extends EventEmitter {
 		constructor(opts = {}) {
 			super();
@@ -3746,7 +3936,7 @@
 			// A plugin's window is a native window of its own showing its
 			// page (src/luna/page.rs), as Electron opens it.
 			if (!this._main) {
-				this._plugin = L.pluginFromStack();
+				this._plugin = L.currentPlugin();
 				this._spec = specOf(opts);
 				try {
 					callOp("window.create", { plugin: this._plugin ?? null, id: this.id, spec: this._spec });
@@ -4136,6 +4326,57 @@
 	tidalWindow.webContents.executeJavaScript = async (code) => (0, eval)(String(code));
 	tidalWindow.webContents._url = "https://desktop.tidal.com/";
 	tidalWindow.destroy = () => {};
+	let tidalWinHidden = false;
+	let tidalWinMinimized = false;
+	const origMin = tidalWindow.minimize.bind(tidalWindow);
+	const origRestore = tidalWindow.restore.bind(tidalWindow);
+	const origHide = tidalWindow.hide.bind(tidalWindow);
+	const origShow = tidalWindow.show.bind(tidalWindow);
+	tidalWindow.minimize = () => {
+		origMin();
+		if (!tidalWinMinimized) {
+			tidalWinMinimized = true;
+			tidalWindow.emit("minimize");
+		}
+	};
+	tidalWindow.restore = () => {
+		origRestore();
+		if (tidalWinMinimized) {
+			tidalWinMinimized = false;
+			tidalWindow.emit("restore");
+		}
+	};
+	tidalWindow.hide = () => {
+		origHide();
+		if (!tidalWinHidden) {
+			tidalWinHidden = true;
+			tidalWindow.emit("hide");
+		}
+	};
+	tidalWindow.show = () => {
+		origShow();
+		if (tidalWinHidden) {
+			tidalWinHidden = false;
+			tidalWindow.emit("show");
+		}
+	};
+	L.node.windowStateEvent = (arg) => {
+		if (!arg || typeof arg !== "object") return;
+		if (arg.minimized !== undefined) {
+			const min = !!arg.minimized;
+			if (min !== tidalWinMinimized) {
+				tidalWinMinimized = min;
+				tidalWindow.emit(min ? "minimize" : "restore");
+			}
+		}
+		if (arg.hidden !== undefined) {
+			const hid = !!arg.hidden;
+			if (hid !== tidalWinHidden) {
+				tidalWinHidden = hid;
+				tidalWindow.emit(hid ? "hide" : "show");
+			}
+		}
+	};
 	L.node.tidalWindow = tidalWindow;
 	const app = Object.assign(new EventEmitter(), {
 		getPath: (name) => {
@@ -5355,6 +5596,13 @@
 		);
 		const module = { exports: {}, id: fileName, filename: fileName, loaded: false, children: [], paths: [] };
 		const lunaNative = { modules: nativeExports, tidalWindow: L.node.tidalWindow, sendToRender: (ch, ...a) => L.lunaIpc(ch, JSON.stringify(a)), ...nativeExports["@luna/lib.native"] };
+		for (const k of ["core", "lib", "ui", "native", "dev"]) {
+			if (!(k in lunaNative)) Object.defineProperty(lunaNative, k, { get: () => g.luna?.[k], enumerable: true, configurable: true });
+		}
+		const prevGlobalLuna = g.luna;
+		if (g.luna && typeof g.luna === "object" && typeof g.luna.sendToRender !== "function") {
+			Object.defineProperty(g.luna, "sendToRender", { value: lunaNative.sendToRender, configurable: true, writable: true });
+		}
 		const ret = wrapper.call(module.exports, module.exports, makeRequire(plugin, nativeExports), module, fileName, plugin, lunaNative, process, Buffer, g, esmDefault, esmNamed, `file:///luna/${fileName}`);
 		const done = () => {
 			module.loaded = true;

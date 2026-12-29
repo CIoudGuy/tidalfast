@@ -2329,6 +2329,22 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             }
             "shortcuts" => app.dialog = Some(Dialog::Shortcuts),
             "whats-new" => app.dialog = Some(Dialog::WhatsNew { since: None }),
+            "theme-studio" => {
+                let target = app
+                    .settings
+                    .native_theme
+                    .as_deref()
+                    .and_then(|key| app.native_themes.find(key))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        crate::native_theme::presets::by_id(
+                            crate::native_theme::presets::DEFAULT_ID,
+                        )
+                        .cloned()
+                        .unwrap_or_default()
+                    });
+                app.theme_studio.open(target);
+            }
             "embed" => {
                 app.dialog = Some(Dialog::Embed {
                     uri: "tidal:video:441699021".into(),
@@ -20170,7 +20186,7 @@ mod tests {
                 (None, DownloadState::Idle),
                 (Some("Update to 9.9.9"), DownloadState::Idle),
                 (
-                    Some("Downloading update…"),
+                    Some("Downloading 50%"),
                     DownloadState::Downloading {
                         received: 1,
                         total: 2,

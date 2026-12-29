@@ -86,6 +86,7 @@ fn describe(t: &SettingsNode) -> Vec<String> {
                 out.push(format!("keys:{}={value}", title(meta)))
             }
             SettingsNode::Crashed { error } => out.push(format!("crashed:{error}")),
+            SettingsNode::Divider => out.push("divider".into()),
             SettingsNode::Number {
                 meta,
                 value,
@@ -544,6 +545,7 @@ export const Settings = () => {
             "switch:Normalise=false",
             "slider:Volume=30",
             "text:Name=ada",
+            "divider",
             "select:=a[Mode A,Mode B]",
             "button:Reset",
             "text:still shown",

@@ -1499,10 +1499,17 @@ pub(super) fn filter_field(
     // { border: 1px solid var(--wave-color-opacity-contrast-fill-ultra-thin) }`,
     // white at 10 % on its dark root, the theme's own token where it sets
     // one (Tidal Light's black at 9 %).
+    let filter_corner = crate::native_theme::active().map_or(egui::CornerRadius::same(12), |nt| {
+        if nt.corners.button <= 2.0 {
+            egui::CornerRadius::same(nt.corners.button.max(0.0).round() as u8)
+        } else {
+            egui::CornerRadius::same(nt.corners.button.clamp(0.0, 14.0).round() as u8)
+        }
+    });
     if !super::plugin_dom::filter_box(ui, rect) {
         ui.painter().rect_stroke(
             rect,
-            egui::CornerRadius::same(12),
+            filter_corner,
             egui::Stroke::new(1.0, filter_outline(&palette, focused)),
             egui::StrokeKind::Inside,
         );
@@ -2186,11 +2193,16 @@ pub(super) fn header_pill_width(
     } else {
         fill.gamma_multiply(0.4)
     };
-    let corner = themed
-        .and_then(|t| t.radius)
-        .map_or(egui::CornerRadius::same(24), |r| {
-            egui::CornerRadius::same(r.clamp(0.0, 24.0).round() as u8)
-        });
+    let native = crate::native_theme::active();
+    let default_corner = match native.as_deref() {
+        Some(nt) if nt.corners.button <= 2.0 => {
+            egui::CornerRadius::same(nt.corners.button.max(0.0).round() as u8)
+        }
+        _ => egui::CornerRadius::same(24),
+    };
+    let corner = themed.and_then(|t| t.radius).map_or(default_corner, |r| {
+        egui::CornerRadius::same(r.clamp(0.0, 24.0).round() as u8)
+    });
     // The theme's whole box when it is more than a fill and a border (a
     // shadow, a gradient, an inset glow), round the pill's own fill.
     let key = if primary {
@@ -2227,6 +2239,13 @@ pub(super) fn header_pill_width(
             egui::Stroke::new(width, color),
             egui::StrokeKind::Inside,
         );
+    } else if look.is_none()
+        && !primary
+        && let Some(nt) = native.as_deref()
+        && let Some(stroke) = crate::native_theme::paint::region_stroke(nt)
+    {
+        ui.painter()
+            .rect_stroke(rect, corner, stroke, egui::StrokeKind::Inside);
     }
     let galley = ui.painter().layout_no_wrap(
         super::plugin_dom::pill_label(primary, label).into_owned(),
@@ -2302,11 +2321,16 @@ pub(super) fn header_round_pill(
         fill.gamma_multiply(0.4)
     };
     let round_rect = Rect::from_center_size(rect.center(), Vec2::splat(ROUND_PILL * scale));
-    let corner = themed
-        .and_then(|t| t.radius)
-        .map_or(egui::CornerRadius::same(24), |r| {
-            egui::CornerRadius::same(r.clamp(0.0, 24.0).round() as u8)
-        });
+    let native = crate::native_theme::active();
+    let default_corner = match native.as_deref() {
+        Some(nt) if nt.corners.button <= 2.0 => {
+            egui::CornerRadius::same(nt.corners.button.max(0.0).round() as u8)
+        }
+        _ => egui::CornerRadius::same(24),
+    };
+    let corner = themed.and_then(|t| t.radius).map_or(default_corner, |r| {
+        egui::CornerRadius::same(r.clamp(0.0, 24.0).round() as u8)
+    });
     let look = themed
         .and_then(|_| super::plugin_dom::anchor_look(pill_key))
         .filter(|l| super::plugin_dom::paints_beyond_fill(l));
@@ -2361,6 +2385,34 @@ pub(crate) fn native_pill(
     primary: bool,
     hovered: f32,
 ) -> (egui::Color32, egui::Color32) {
+    if crate::native_theme::is_active() {
+        if primary {
+            let fill = crate::motion::blend(
+                palette.primary_fill(false),
+                palette.primary_fill(true),
+                hovered,
+            );
+            let bg = crate::native_theme::resolve::composite_over(fill, palette.window);
+            let ink = crate::native_theme::ensure_contrast(palette.on_primary(), bg, 4.5);
+            return (fill, ink);
+        }
+        let fill = if palette.dark {
+            crate::motion::blend(
+                egui::Color32::from_white_alpha(24),
+                egui::Color32::from_white_alpha(44),
+                hovered,
+            )
+        } else {
+            crate::motion::blend(
+                egui::Color32::from_black_alpha(22),
+                egui::Color32::from_black_alpha(40),
+                hovered,
+            )
+        };
+        let bg = crate::native_theme::resolve::composite_over(fill, palette.window);
+        let ink = crate::native_theme::ensure_contrast(palette.text, bg, 4.5);
+        return (fill, ink);
+    }
     if !palette.dark && !palette.themed && !primary {
         return (
             crate::motion::blend(
@@ -9637,5 +9689,30 @@ mod tests {
         );
 
         app.backend.shutdown();
+    }
+
+    #[test]
+    fn native_pill_maintains_wcag_contrast_on_light_native_theme() {
+        let theme = crate::native_theme::NativeThemeStore::all_builtins()
+            .iter()
+            .find(|t| t.id == "builtin:frosted-glass")
+            .expect("frosted-glass preset");
+        let resolved = crate::native_theme::resolve(theme, false, 1).expect("light variant");
+        let palette = resolved.palette;
+        assert!(!palette.dark, "expected a light native palette");
+        crate::native_theme::set(Some(std::sync::Arc::new(resolved)));
+
+        for primary in [true, false] {
+            for hovered in [0.0_f32, 1.0_f32] {
+                let (fill, ink) = native_pill(&palette, primary, hovered);
+                let bg = crate::native_theme::resolve::composite_over(fill, palette.window);
+                let cr = crate::native_theme::contrast_ratio(ink, bg);
+                assert!(
+                    cr >= 4.5,
+                    "native_pill(primary={primary}, hovered={hovered}) contrast {cr:.2} < 4.5 (ink={ink:?}, bg={bg:?})"
+                );
+            }
+        }
+        crate::native_theme::clear();
     }
 }

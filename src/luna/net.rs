@@ -134,6 +134,55 @@ fn reserved_port_hint(e: &std::io::Error) -> &'static str {
 /// Plugin servers only ever listen on the loopback interface.
 pub const LISTEN_HOST: &str = "127.0.0.1";
 
+/// Maximum single UDP datagram payload size.
+pub const MAX_DGRAM_BYTES: usize = 65_507;
+
+/// Resolves a loopback-only target address for `dgram.send()` without DNS.
+/// Rejects multicast, broadcast, unspecified, and any non-loopback host.
+fn loopback_socket_addr(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    if port == 0 {
+        return Err("EINVAL: UDP port must be 1..=65535".into());
+    }
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("localhost") {
+        return Ok(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let ip: std::net::IpAddr = unbracketed.parse().map_err(|_| {
+        format!(
+            "EACCES: UDP send is restricted to loopback addresses (127.0.0.1 / ::1), not '{host}'"
+        )
+    })?;
+    if !ip.is_loopback() {
+        return Err(format!(
+            "EACCES: UDP send is restricted to loopback addresses (127.0.0.1 / ::1), not '{host}'"
+        ));
+    }
+    Ok(std::net::SocketAddr::new(ip, port))
+}
+
+/// Sends a single UDP datagram strictly to a loopback target (`127.0.0.1`,
+/// `::1`, or `localhost`), refusing external, multicast, and broadcast peers.
+pub fn dgram_send_loopback(host: &str, port: u16, data: &[u8]) -> Result<usize, String> {
+    if data.len() > MAX_DGRAM_BYTES {
+        return Err(format!(
+            "EMSGSIZE: UDP datagram exceeds {MAX_DGRAM_BYTES} bytes"
+        ));
+    }
+    let target = loopback_socket_addr(host, port)?;
+    let bind_addr: std::net::SocketAddr = match target {
+        std::net::SocketAddr::V4(_) => std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        std::net::SocketAddr::V6(_) => std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0)),
+    };
+    let sock = std::net::UdpSocket::bind(bind_addr).map_err(|e| format!("EIO: udp bind: {e}"))?;
+    let _ = sock.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    sock.send_to(data, target)
+        .map_err(|e| format!("EIO: udp send: {e}"))
+}
+
 /// Sockets and servers one plugin may have open at once (each holds a
 /// thread). Discord RPC needs one; a local server a handful.
 pub const MAX_SOCKETS_PER_PLUGIN: usize = 64;
@@ -612,5 +661,40 @@ mod tests {
         assert_eq!(hint.contains("excludedportrange"), cfg!(windows));
         let other = std::io::Error::from(std::io::ErrorKind::AddrInUse);
         assert_eq!(reserved_port_hint(&other), "");
+    }
+
+    #[test]
+    fn dgram_send_permits_only_loopback_targets() {
+        for bad in [
+            "8.8.8.8",
+            "192.168.1.1",
+            "224.0.0.251",
+            "255.255.255.255",
+            "0.0.0.0",
+            "::",
+            "ff02::1",
+            "example.com",
+        ] {
+            let err = dgram_send_loopback(bad, 9999, b"hi").unwrap_err();
+            assert!(err.starts_with("EACCES"), "{bad}: {err}");
+        }
+        assert!(
+            dgram_send_loopback("127.0.0.1", 0, b"hi")
+                .unwrap_err()
+                .starts_with("EINVAL")
+        );
+        assert!(loopback_socket_addr("localhost", 1234).is_ok());
+        assert!(loopback_socket_addr("::1", 1234).is_ok());
+        assert!(loopback_socket_addr("[::1]", 1234).is_ok());
+
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let sent = dgram_send_loopback("127.0.0.1", port, b"lyrics-ping").unwrap();
+        assert_eq!(sent, 11);
+        let mut buf = [0u8; 32];
+        let (n, _) = rx.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"lyrics-ping");
     }
 }

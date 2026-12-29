@@ -954,6 +954,7 @@ fn run_one(store: &str, store_name: Option<String>, sp: &StorePlugin, pipe: &str
                 SettingsNode::Link { .. } => "link",
                 SettingsNode::KeyCapture { .. } => "keys",
                 SettingsNode::Crashed { .. } => "crashed",
+                SettingsNode::Divider => "divider",
                 SettingsNode::Label { text, .. } => {
                     if text.starts_with("(unsupported") {
                         "unsupported"

@@ -25,8 +25,9 @@
 	// with MUI's defaults, so a plugin that bundles MUI and hands the theme to
 	// its own `ThemeProvider` finds every field it reads (palette, typography,
 	// spacing, breakpoints, transitions, shadows, z-index, mixins).
-	const buildLunaTheme = () => {
+	const buildLunaTheme = (light = false, custom = null) => {
 		const grey = { 50: "#fafafa", 100: "#f5f5f5", 200: "#eeeeee", 300: "#e0e0e0", 400: "#bdbdbd", 500: "#9e9e9e", 600: "#757575", 700: "#616161", 800: "#424242", 900: "#212121", A100: "#f5f5f5", A200: "#eeeeee", A400: "#bdbdbd", A700: "#616161" };
+		const safeHex = (v, fb) => (typeof v === "string" && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(v.trim()) ? v.trim() : fb);
 		const rgb = (h) => (h.length === 4 ? [1, 2, 3].map((i) => parseInt(h[i] + h[i], 16)) : [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)));
 		const hex = (c) => `#${c.map((v) => Math.round(v).toString(16).padStart(2, "0")).join("")}`;
 		const darken = (h, k) => hex(rgb(h).map((v) => v * (1 - k)));
@@ -42,7 +43,11 @@
 			const [x, y] = [luminance(a), luminance(b)].sort((p, q) => q - p);
 			return (x + 0.05) / (y + 0.05);
 		};
-		const text = { primary: grey.A200, secondary: "#a7a7a9", disabled: "rgba(0, 0, 0, 0.38)" };
+		const textPrimary = safeHex(custom?.text, light ? "#212121" : grey.A200);
+		const textSecondary = safeHex(custom?.secondary, light ? "#616161" : "#a7a7a9");
+		const text = light
+			? { primary: custom?.text ? textPrimary : "rgba(0, 0, 0, 0.87)", secondary: custom?.secondary ? textSecondary : "rgba(0, 0, 0, 0.6)", disabled: "rgba(0, 0, 0, 0.38)" }
+			: { primary: textPrimary, secondary: textSecondary, disabled: "rgba(255, 255, 255, 0.5)" };
 		const getContrastText = (bg) => (contrast(bg, "#ffffff") >= 3 ? "#fff" : "rgba(0, 0, 0, 0.87)");
 		const augmentColor = ({ color: c, mainShade = 500, lightShade = 300, darkShade = 700 }) => {
 			const b = { ...c };
@@ -53,11 +58,15 @@
 			return b;
 		};
 		const color = (c) => augmentColor({ color: typeof c === "string" ? { main: c } : c });
+		const accentMain = safeHex(custom?.accent, light ? "#00786e" : "#31d8ff");
+		const bgPaper = safeHex(custom?.panel, light ? "#ffffff" : "#121212");
+		const bgDefault = safeHex(custom?.window, light ? "#fafafa" : "#121212");
+		const paperBg = safeHex(custom?.panel, light ? "#ffffff" : grey[900]);
 		const palette = {
-			mode: "light",
+			mode: light ? "light" : "dark",
 			common: { black: "#000", white: "#fff" },
-			primary: color(grey.A200),
-			secondary: color("#31d8ff"),
+			primary: color(safeHex(custom?.text, light ? grey[900] : grey.A200)),
+			secondary: color(accentMain),
 			error: color({ main: "#d32f2f", light: "#ef5350", dark: "#c62828" }),
 			warning: color({ main: "#ed6c02", light: "#ff9800", dark: "#e65100" }),
 			info: color({ main: "#0288d1", light: "#03a9f4", dark: "#01579b" }),
@@ -66,9 +75,11 @@
 			contrastThreshold: 3,
 			tonalOffset: 0.2,
 			text,
-			divider: "rgba(0, 0, 0, 0.12)",
-			background: { paper: "#fff", default: "#fff" },
-			action: { active: "rgba(0, 0, 0, 0.54)", hover: "rgba(0, 0, 0, 0.04)", hoverOpacity: 0.04, selected: "rgba(0, 0, 0, 0.08)", selectedOpacity: 0.08, disabled: "rgba(0, 0, 0, 0.26)", disabledBackground: "rgba(0, 0, 0, 0.12)", disabledOpacity: 0.38, focus: "rgba(0, 0, 0, 0.12)", focusOpacity: 0.12, activatedOpacity: 0.12 },
+			divider: light ? "rgba(0, 0, 0, 0.12)" : "rgba(255, 255, 255, 0.12)",
+			background: { paper: bgPaper, default: bgDefault },
+			action: light
+				? { active: "rgba(0, 0, 0, 0.54)", hover: "rgba(0, 0, 0, 0.04)", hoverOpacity: 0.04, selected: "rgba(0, 0, 0, 0.08)", selectedOpacity: 0.08, disabled: "rgba(0, 0, 0, 0.26)", disabledBackground: "rgba(0, 0, 0, 0.12)", disabledOpacity: 0.38, focus: "rgba(0, 0, 0, 0.12)", focusOpacity: 0.12, activatedOpacity: 0.12 }
+				: { active: "#fff", hover: "rgba(255, 255, 255, 0.08)", hoverOpacity: 0.08, selected: "rgba(255, 255, 255, 0.16)", selectedOpacity: 0.16, disabled: "rgba(255, 255, 255, 0.3)", disabledBackground: "rgba(255, 255, 255, 0.12)", disabledOpacity: 0.38, focus: "rgba(255, 255, 255, 0.12)", focusOpacity: 0.12, activatedOpacity: 0.24 },
 			getContrastText,
 			augmentColor,
 		};
@@ -252,9 +263,9 @@ export default theme;`;
 					track: { opacity: 1, borderRadius: 12 },
 				},
 			},
-			MuiSelect: { styleOverrides: { select: { backgroundColor: "rgba(0, 0, 0, 0.20)" } } },
-			MuiMenu: { styleOverrides: { paper: { backgroundColor: grey[900] } } },
-			MuiPaper: { styleOverrides: { root: { backgroundColor: grey[900] } } },
+			MuiSelect: { styleOverrides: { select: { backgroundColor: light ? "rgba(0, 0, 0, 0.06)" : "rgba(0, 0, 0, 0.20)" } } },
+			MuiMenu: { styleOverrides: { paper: { backgroundColor: paperBg } } },
+			MuiPaper: { styleOverrides: { root: { backgroundColor: paperBg } } },
 		};
 		return theme;
 	};
@@ -349,10 +360,59 @@ export default theme;`;
 		// resolves { confirmed, reason } (Esc and the cancel button are "cancel").
 		confirm: async (options) => {
 			const o = options ?? {};
-			const text = (n) => (n == null || typeof n === "boolean" ? "" : Array.isArray(n) ? n.map(text).join("") : typeof n === "object" ? text(n.props?.children) : String(n));
-			const buttons = [text(o.confirmationText ?? "Ok")];
-			if (!o.hideCancelButton) buttons.unshift(text(o.cancellationText ?? "Cancel"));
-			const { response } = await L.askUser({ title: text(o.title), message: text(o.description), buttons, defaultId: buttons.length - 1, cancelId: 0 });
+			const flattenTree = (node, lines = []) => {
+				if (!node) return lines;
+				if (Array.isArray(node)) {
+					for (const n of node) flattenTree(n, lines);
+					return lines;
+				}
+				if (node.kind === "text" && node.text) {
+					lines.push(node.desc ? `${node.text}\n${node.desc}` : node.text);
+				} else if (node.kind === "link" && (node.text || node.href)) {
+					lines.push(node.text && node.href && node.text !== node.href ? `${node.text} (${node.href})` : (node.text || node.href));
+				} else if (node.kind === "group") {
+					if (node.title) lines.push(node.title);
+					if (node.desc) lines.push(node.desc);
+					if (Array.isArray(node.children)) flattenTree(node.children, lines);
+				} else if (node.title || node.label || node.value !== undefined) {
+					const head = node.title || node.label || "";
+					const val = node.kind === "switch" ? (node.checked ? "On" : "Off") : node.value !== undefined && node.value !== "" ? String(node.value) : "";
+					if (head && val) lines.push(`${head}: ${val}`);
+					else if (head) lines.push(head);
+					else if (val) lines.push(val);
+					if (node.desc) lines.push(node.desc);
+				}
+				return lines;
+			};
+			const renderContent = (content) => {
+				if (content == null || typeof content === "boolean") return "";
+				if (typeof content === "string" || typeof content === "number") return String(content);
+				if (React.isValidElement(content) || typeof content === "function") {
+					try {
+						const Comp = typeof content === "function" ? content : () => content;
+						const root = new L.SettingsRoot("confirm", Comp);
+						const tree = root.render();
+						root.unmount();
+						const rendered = flattenTree(tree).join("\n").trim();
+						if (rendered) return rendered;
+					} catch {}
+				}
+				return L.textOf ? L.textOf(content).text : "";
+			};
+			const text = (n) => {
+				if (n == null || typeof n === "boolean") return "";
+				if (typeof n === "string" || typeof n === "number") return String(n);
+				if (L.textOf) return L.textOf(n).text;
+				return Array.isArray(n) ? n.map(text).join("") : typeof n === "object" ? text(n.props?.children) : String(n);
+			};
+			const descParts = [];
+			const desc = text(o.description);
+			if (desc) descParts.push(desc);
+			const body = renderContent(o.content);
+			if (body) descParts.push(body);
+			const buttons = [text(o.confirmationText ?? "Ok") || "Ok"];
+			if (!o.hideCancelButton) buttons.unshift(text(o.cancellationText ?? "Cancel") || "Cancel");
+			const { response } = await L.askUser({ title: text(o.title), message: descParts.join("\n\n"), buttons, defaultId: buttons.length - 1, cancelId: 0 });
 			const confirmed = response === buttons.length - 1;
 			return { confirmed, reason: confirmed ? "confirm" : "cancel" };
 		},
@@ -434,9 +494,47 @@ export default theme;`;
 			}
 		},
 	};
+	const buildWaveTokens = (light = false, custom = null) => {
+		const win = custom?.window || (light ? "#ffffff" : "#000000");
+		const panel = custom?.panel || (light ? "#f5f5f7" : "#0a0a0c");
+		const surface = custom?.surface || (light ? "#ebebef" : "#18181b");
+		const text = custom?.text || (light ? "#000000" : "#ffffff");
+		const secondary = custom?.secondary || (light ? "#66666d" : "#8c8c8c");
+		const accent = custom?.accent || (light ? "#00786e" : "#e4e4e7");
+		return {
+			"--wave-color-solid-base-fill": win,
+			"--wave-color-solid-base-base": win,
+			"--wave-color-solid-base-darkest": win,
+			"--wave-color-solid-base-bright": panel,
+			"--wave-color-solid-base-brighter": surface,
+			"--wave-color-solid-accent-fill": accent,
+			"--wave-color-solid-accent-base": accent,
+			"--wave-color-text-main": text,
+			"--wave-color-text-secondary": secondary,
+			"--market-core-fill-black-color": win,
+			"--market-core-text-10-color": text,
+			"--market-core-text-20-color": secondary,
+		};
+	};
+	L.notify = (msg, level = "info") => {
+		const text = String(msg ?? "").trim();
+		if (!text) return;
+		const lvl = level === "error" ? "error" : level === "warn" || level === "warning" ? "warn" : "info";
+		L.callOp?.("notify", { plugin: L.currentPlugin?.() ?? null, level: lvl, msg: text });
+	};
+	let pendingPalette = null;
+	globalThis.__luna_theme = (json) => {
+		const pal = json ? JSON.parse(json) : null;
+		if (typeof L.syncThemePalette === "function") L.syncThemePalette(pal);
+		else pendingPalette = pal;
+	};
 	// Initialized once core.js defines Signal & L.interceptors.
 	L.initUi = () => {
 		const Signal = L.Signal;
+		let polarityLight = false;
+		let activeCustomPalette = null;
+		let lastPaletteSig = "";
+		let activeBaseTheme = baseLunaTheme;
 		const themeOverrides = [];
 		const resolveTheme = () =>
 			themeOverrides.reduce((theme, { override }) => {
@@ -447,8 +545,42 @@ export default theme;`;
 					console.error("[@luna/ui] Failed to apply theme override", err);
 					return theme;
 				}
-			}, baseLunaTheme);
-		const currentTheme = new Signal(baseLunaTheme);
+			}, activeBaseTheme);
+		const currentTheme = new Signal(activeBaseTheme);
+		const applyThemeBase = (nextLight, custom) => {
+			polarityLight = nextLight;
+			activeCustomPalette = custom;
+			activeBaseTheme = buildLunaTheme(nextLight, custom);
+			ui.lunaMuiTheme = activeBaseTheme;
+			L.waveTokens = buildWaveTokens(nextLight, custom);
+			currentTheme._ = resolveTheme();
+		};
+		L.waveTokens = buildWaveTokens(false, null);
+		Object.defineProperty(ui, "waveTokens", {
+			get: () => L.waveTokens,
+			enumerable: false,
+			configurable: true,
+		});
+		L.syncMuiThemePolarity = (light) => {
+			const nextLight = !!light;
+			if (nextLight === polarityLight) return;
+			const nextCustom = activeCustomPalette && Boolean(activeCustomPalette.dark) === !nextLight ? activeCustomPalette : null;
+			lastPaletteSig = "";
+			applyThemeBase(nextLight, nextCustom);
+		};
+		L.syncThemePalette = (pal) => {
+			const custom = pal && typeof pal === "object" ? pal : null;
+			const nextLight = custom ? !custom.dark : polarityLight;
+			const sig = custom ? JSON.stringify(custom) : `stock:${nextLight}`;
+			if (sig === lastPaletteSig) return;
+			lastPaletteSig = sig;
+			applyThemeBase(nextLight, custom);
+		};
+		if (pendingPalette !== null) {
+			const queued = pendingPalette;
+			pendingPalette = null;
+			L.syncThemePalette(queued);
+		}
 		const MuiTheme = {
 			override(unloads, override) {
 				const entry = { override };
@@ -472,6 +604,7 @@ export default theme;`;
 			const theme = React.useSyncExternalStore(MuiTheme.onChange, () => currentTheme._);
 			return React.createElement(L.mui.ThemeProvider, { theme }, children);
 		};
+		const BUILTIN_TABS = new Set(["Plugins", "Plugin Store", "Themes", "Settings", "Supporters"]);
 		const tabMap = new Map([
 			["Plugins", { id: "Plugins", label: "Plugins", order: 100, content: null, keepAlive: true }],
 			["Plugin Store", { id: "Plugin Store", label: "Plugin Store", order: 200, content: null }],
@@ -480,16 +613,92 @@ export default theme;`;
 			["Supporters", { id: "Supporters", label: "Supporters", order: 500, content: null }],
 		]);
 		const tabOverrides = [];
+		const customTabRoots = new Map();
+		const pushCustomTabs = () => {
+			try {
+				const tabs = [];
+				for (const tab of SettingsTabs.list()) {
+					if (BUILTIN_TABS.has(tab.id)) continue;
+					const entry = customTabRoots.get(tab.id);
+					tabs.push({
+						id: String(tab.id),
+						label: String(tab.label ?? tab.id),
+						plugin: String(tab._plugin ?? entry?.plugin ?? ""),
+						tree: Array.isArray(entry?.tree) ? entry.tree : [],
+					});
+				}
+				L.callOp?.("settings.custom_tabs", { tabs });
+			} catch {}
+		};
+		const syncCustomTabRoots = () => {
+			const activeIds = new Set();
+			for (const tab of SettingsTabs.list()) {
+				if (BUILTIN_TABS.has(tab.id)) continue;
+				activeIds.add(tab.id);
+				const prev = customTabRoots.get(tab.id);
+				if (!prev || prev.content !== tab.content) {
+					prev?.root?.unmount();
+					const content = tab.content;
+					const Comp = typeof content === "function" ? content : React.isValidElement(content) ? () => content : null;
+					const entry = { plugin: tab._plugin ?? "", content, root: null, tree: [] };
+					customTabRoots.set(tab.id, entry);
+					if (Comp) {
+						const root = new L.SettingsRoot(`tab:${tab.id}`, Comp);
+						entry.root = root;
+						root.onTree = (t) => {
+							entry.tree = Array.isArray(t?.children) ? t.children : [];
+							pushCustomTabs();
+						};
+						try {
+							root.render();
+						} catch (err) {
+							L.reportError?.(err);
+						}
+					}
+				}
+			}
+			for (const [id, entry] of customTabRoots) {
+				if (!activeIds.has(id)) {
+					entry.root?.unmount();
+					customTabRoots.delete(id);
+				}
+			}
+			pushCustomTabs();
+		};
+		L.customTabInput = (nameOrTabId, settingId, value) => {
+			let entry = customTabRoots.get(nameOrTabId);
+			if (!entry && typeof nameOrTabId === "string" && nameOrTabId.startsWith("tab:")) {
+				entry = customTabRoots.get(nameOrTabId.slice(4));
+			}
+			if (!entry) {
+				for (const candidate of customTabRoots.values()) {
+					if (candidate.root?.handlers?.has(settingId)) {
+						entry = candidate;
+						break;
+					}
+				}
+			}
+			if (!entry?.root) return false;
+			const r = entry.root.input(settingId, value);
+			if (r instanceof Promise) r.catch(L.reportError).finally(() => entry.root.invalidate());
+			entry.root.invalidate();
+			return true;
+		};
 		const settingsTabsVersion = new Signal(0);
-		const tabsChanged = () => (settingsTabsVersion._ = settingsTabsVersion._ + 1);
+		const tabsChanged = () => {
+			settingsTabsVersion._ = settingsTabsVersion._ + 1;
+			syncCustomTabRoots();
+		};
 		const currentSettingsTab = new Signal("Plugins");
 		const SettingsTabs = {
 			register(unloads, tab) {
 				if (tabMap.has(tab.id)) throw new Error(`Settings tab "${tab.id}" is already registered`);
-				tabMap.set(tab.id, tab);
+				const owner = L.pluginFromStack?.() ?? L.running ?? "";
+				const stored = { ...tab, _plugin: owner };
+				tabMap.set(tab.id, stored);
 				tabsChanged();
 				unloads?.add(() => {
-					if (tabMap.get(tab.id) !== tab) return;
+					if (tabMap.get(tab.id) !== stored) return;
 					tabMap.delete(tab.id);
 					tabsChanged();
 				});
@@ -544,14 +753,20 @@ export default theme;`;
 	// reach for `luna.core.modules["@mui/material"]`. Unknown names draw
 	// their children, so a missing component never empties the panel.
 	const known = {
-		Stack: "block", Box: "block", Paper: "block", Card: "block", CardContent: "block", Container: "block", Grid: "block", Grid2: "block",
-		FormControl: "block", FormGroup: "block", List: "block", ListItem: "block", ListItemText: "block", Alert: "block", AlertTitle: "block", Accordion: "block",
-		AccordionDetails: "block", AccordionSummary: "block", Collapse: "pass", Fade: "pass", Tooltip: "pass", ThemeProvider: "pass", CssBaseline: "none",
-		Typography: "typo", InputLabel: "typo", FormLabel: "typo", FormHelperText: "typo", Chip: "typo", ListItemButton: "button",
-		Button: "button", IconButton: "button", Fab: "button", ToggleButton: "button", LoadingButton: "button",
+		Stack: "block", Box: "block", Paper: "block", Card: "block", CardContent: "block", CardHeader: "block", CardActions: "block", Container: "block", Grid: "block", Grid2: "block",
+		FormControl: "block", FormGroup: "block", List: "block", ListItem: "block", ListItemText: "block", ListItemIcon: "pass", ListItemAvatar: "pass", ListItemSecondaryAction: "block",
+		Dialog: "dialog", Modal: "dialog", Drawer: "dialog", Popover: "dialog", Popper: "dialog", Menu: "dialog",
+		DialogTitle: "typo", DialogContent: "block", DialogContentText: "typo", DialogActions: "block",
+		Tabs: "tabs", Tab: "tab", Accordion: "accordion", AccordionSummary: "accordion_summary", AccordionDetails: "accordion_details",
+		RadioGroup: "radiogroup", Radio: "radio",
+		ToggleButtonGroup: "toggle_group", ToggleButton: "toggle_button", Autocomplete: "autocomplete", Snackbar: "snackbar",
+		Alert: "alert", AlertTitle: "typo", Chip: "chip",
+		Collapse: "pass", Fade: "pass", Grow: "pass", Slide: "pass", Zoom: "pass", Tooltip: "pass", ThemeProvider: "pass", StyledEngineProvider: "pass", CssBaseline: "none",
+		Typography: "typo", InputLabel: "typo", FormLabel: "typo", FormHelperText: "typo", ListSubheader: "subheader",
+		Button: "button", IconButton: "button", Fab: "button", LoadingButton: "button", ListItemButton: "button",
 		Switch: "switch", Checkbox: "switch", FormControlLabel: "formlabel", Slider: "slider",
 		TextField: "text", OutlinedInput: "text", Input: "text", InputBase: "text", FilledInput: "text", Select: "select", NativeSelect: "select", MenuItem: "item",
-		Divider: "none", ListSubheader: "none", Link: "link", CircularProgress: "none", LinearProgress: "none", Skeleton: "none", Avatar: "none", Icon: "none",
+		Divider: "divider", Link: "link", CircularProgress: "progress", LinearProgress: "progress", Skeleton: "none", Avatar: "none", Icon: "none", SvgIcon: "none",
 	};
 	const mui = {};
 	for (const [name, kind] of Object.entries(known)) mui[name] = mark(name, kind);

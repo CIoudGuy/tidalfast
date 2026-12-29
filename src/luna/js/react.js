@@ -266,9 +266,13 @@
 
 	// ---------------------------------------------------------------- renderer
 	// Luna UI components carry `__luna` (their node kind). See ui.js.
+	const TEXT_BLOCK = new Set(["p", "div", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "blockquote", "pre", "header", "footer"]);
 	const textOf = (node) => {
 		const parts = [];
 		const links = [];
+		const pushNl = () => {
+			if (parts.length && !parts[parts.length - 1].endsWith("\n")) parts.push("\n");
+		};
 		const walk = (n) => {
 			if (n === null || n === undefined || typeof n === "boolean") return;
 			if (typeof n === "string" || typeof n === "number") return void parts.push(String(n));
@@ -276,8 +280,29 @@
 			if (!isValidElement(n)) return;
 			const t = n.type;
 			if (t === "br") return void parts.push("\n");
+			if (t === "li") {
+				pushNl();
+				parts.push("• ");
+				walk(n.props?.children);
+				pushNl();
+				return;
+			}
+			const isBlock = typeof t === "string" && TEXT_BLOCK.has(t);
+			if (isBlock) pushNl();
 			const href = n.props?.href;
 			if (href) links.push({ text: textOnly(n.props.children), href: String(href) });
+			if (t?.__luna === "title" || t?.type?.__luna === "title") {
+				if (n.props?.title !== undefined) walk(n.props.title);
+				if (n.props?.desc !== undefined) {
+					pushNl();
+					walk(n.props.desc);
+				}
+				if (n.props?.children !== undefined) {
+					pushNl();
+					walk(n.props.children);
+				}
+				return;
+			}
 			if (typeof t === "function" && !t.__luna && !(t.prototype && t.prototype.isReactComponent)) {
 				try {
 					return void walk(t(n.props ?? {}));
@@ -293,10 +318,15 @@
 				}
 			}
 			walk(n.props?.children ?? (t?.__luna === "link" ? n.props?.href : undefined));
+			if (isBlock) pushNl();
 		};
 		walk(node);
-		return { text: parts.join("").replace(/[ \t]+/g, " ").trim(), links };
+		return {
+			text: parts.join("").replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim(),
+			links,
+		};
 	};
+	L.textOf = textOf;
 	const textOnly = (n) => textOf(n).text;
 	const opt = (v) => (v === undefined || v === null ? undefined : v);
 	const num = (v) => (v === undefined || v === null || v === "" || isNaN(Number(v)) ? undefined : Number(v));
@@ -397,6 +427,39 @@
 	const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 	const isText = (n) => n?.kind === "text" && !n.id;
+	const hasInteractive = (nodes) => {
+		for (const n of nodes) {
+			if (!n || typeof n !== "object") continue;
+			if (n.id || n.kind === "link") return true;
+			if (Array.isArray(n.children) && hasInteractive(n.children)) return true;
+		}
+		return false;
+	};
+	const extractBgColor = (props) => {
+		const st = props?.style && typeof props.style === "object" ? props.style : null;
+		const sx = props?.sx && typeof props.sx === "object" ? props.sx : null;
+		const raw = st?.backgroundColor ?? st?.background ?? sx?.backgroundColor ?? sx?.background ?? sx?.bgcolor;
+		if (typeof raw !== "string") return undefined;
+		const trimmed = raw.trim();
+		if (!trimmed || /^(?:transparent|none|inherit|initial|unset)$/i.test(trimmed)) return undefined;
+		return trimmed;
+	};
+	const bindRef = (ref, value) => {
+		if (typeof ref === "function") {
+			try {
+				ref(value);
+			} catch {}
+		} else if (ref && typeof ref === "object") {
+			ref.current = value;
+		}
+	};
+	const lunaKindOf = (el) => {
+		if (!isValidElement(el)) return undefined;
+		const t = el.type;
+		if (t?.__luna) return t.__luna;
+		if (t?.$$typeof === MEMO && t.type?.__luna) return t.type.__luna;
+		return undefined;
+	};
 	class Root {
 		constructor(name, Comp) {
 			this.name = name;
@@ -405,7 +468,9 @@
 			this.instances = new Map();
 			this.handlers = new Map();
 			this.local = new Map();
+			this.snackbarSeen = new Map();
 			this.pendingEffects = [];
+			this.radioGroup = null;
 			this.scheduled = false;
 			this.rendering = false;
 			this.dirty = false;
@@ -485,6 +550,8 @@
 					const c = { kind: "text", text };
 					if (n.title) c.title = true;
 					if (n.desc) c.desc = n.desc;
+					if (n.severity) c.severity = n.severity;
+					if (n.loading) c.loading = true;
 					out.push(c);
 					continue;
 				}
@@ -547,6 +614,7 @@
 			try {
 				return fn();
 			} catch (err) {
+				if (this.inBoundary) throw err;
 				try {
 					L.reportError(err);
 				} catch {}
@@ -640,7 +708,7 @@
 			if (type === FRAGMENT || type === STRICT || type === SUSPENSE || type === PROFILER) return this.renderChildren(props.children, path);
 			// <Activity mode="hidden"> draws nothing of its children.
 			if (type === ACTIVITY) return props.mode === "hidden" ? [] : this.renderChildren(props.children, path);
-			if (typeof type === "string") return this.renderHost(type, props ?? {}, path);
+			if (typeof type === "string") return this.renderHost(type, props ?? {}, path, node.ref);
 			if (type && type.__luna) return this.guard(type, props, path, () => this.renderLuna(type.__luna, props ?? {}, path, type.displayName));
 			if (type && type.$$typeof === PROVIDER) {
 				const ctx = type._context;
@@ -686,7 +754,25 @@
 						inst.props = props;
 						if (typeof type.getDerivedStateFromProps === "function") inst.state = { ...inst.state, ...(type.getDerivedStateFromProps(props, inst.state) ?? {}) };
 						if (prevProps !== props && inst.componentDidUpdate) this.pendingEffects.push(() => inst.componentDidUpdate(prevProps, inst.state));
-						return this.renderNode(inst.render(), `${path}.0`);
+						const isBoundary = typeof type.getDerivedStateFromError === "function" || typeof inst.componentDidCatch === "function";
+						if (!isBoundary) return this.renderNode(inst.render(), `${path}.0`);
+						const prevBoundary = this.inBoundary;
+						this.inBoundary = true;
+						try {
+							return this.renderNode(inst.render(), `${path}.0`);
+						} catch (err) {
+							if (typeof type.getDerivedStateFromError === "function") {
+								const patch = type.getDerivedStateFromError(err);
+								if (patch && typeof patch === "object") inst.state = { ...(inst.state ?? {}), ...patch };
+							}
+							if (typeof inst.componentDidCatch === "function") {
+								this.pendingEffects.push(() => inst.componentDidCatch(err, { componentStack: "" }));
+							}
+							this.inBoundary = prevBoundary;
+							return this.renderNode(inst.render(), `${path}.0`);
+						} finally {
+							this.inBoundary = prevBoundary;
+						}
 					});
 				}
 				return this.guard(type, props, path, () => this.renderNode(this.callComponent(type, props, path), `${path}.0`));
@@ -702,8 +788,8 @@
 		// backdrop (a button that closes) or a card over it (colorama-lyrics'
 		// colour picker). It is marked, so the host draws it over the window
 		// and not in the list.
-		renderHost(tag, props, path) {
-			const out = this.renderHostFlow(tag, props, path);
+		renderHost(tag, props, path, ref) {
+			const out = this.renderHostFlow(tag, props, path, ref);
 			if (out.length === 0 || props.style?.position !== "fixed") return out;
 			if (tag === "button" && out.length === 1 && out[0].kind === "button") {
 				out[0].scrim = true;
@@ -711,7 +797,59 @@
 			}
 			return [{ kind: "group", overlay: true, children: out }];
 		}
-		renderHostFlow(tag, props, path) {
+		makeFilePicker(props, path) {
+			const accept = typeof props.accept === "string" && props.accept.trim() ? props.accept.trim() : undefined;
+			const multiple = !!props.multiple || undefined;
+			return () => {
+				if (typeof L.fileDialog !== "function") return;
+				const exts = [];
+				const push = (...xs) => {
+					for (const x of xs) if (!exts.includes(x)) exts.push(x);
+				};
+				if (accept) {
+					for (const raw of accept.split(",")) {
+						const tok = raw.trim().toLowerCase();
+						if (!tok) continue;
+						if (tok === "image/*") push("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "avif", "ico");
+						else if (tok === "audio/*") push("mp3", "flac", "wav", "ogg", "m4a", "aac", "opus");
+						else if (tok === "video/*") push("mp4", "webm", "mkv", "mov");
+						else if (tok.startsWith(".")) push(tok.slice(1));
+						else if (tok === "image/jpeg") push("jpg", "jpeg");
+						else if (tok === "image/png") push("png");
+						else if (tok === "image/webp") push("webp");
+						else if (tok === "image/gif") push("gif");
+						else if (tok === "image/svg+xml") push("svg");
+						else if (tok === "image/avif") push("avif");
+						else if (tok === "application/json") push("json");
+						else if (tok === "text/css") push("css");
+						else if (tok === "text/plain") push("txt");
+						else if (tok.includes("/")) {
+							const sub = tok.split("/")[1]?.replace(/^\w+\+/, "");
+							if (sub && sub !== "*") push(sub);
+						}
+					}
+				}
+				const filters = exts.length ? [{ name: "Accepted files", extensions: exts }] : [];
+				const properties = multiple ? ["openFile", "multiSelections"] : ["openFile"];
+				L.fileDialog("open", { filters, properties, __readFiles: true })
+					.then((res) => {
+						if (!res || res.canceled || !Array.isArray(res.files) || res.files.length === 0) return;
+						const picked = res.files.map((f) => new g.File([L.b64dec(f.data)], f.name, { type: f.type, lastModified: f.lastModified }));
+						const names = picked.map((f) => f.name).join(", ");
+						this.local.set(path, names);
+						const ev = mkEvent({ value: `C:\\fakepath\\${picked[0].name}`, files: picked, name: props.name, id: props.id, type: "file" });
+						props.onChange?.(ev);
+						props.onInput?.(ev);
+						if (!this.dead) this.invalidate();
+					})
+					.catch((err) => L.reportError?.(err));
+			};
+		}
+		renderHostFlow(tag, props, path, ref) {
+			if (tag === "input" && String(props.type ?? "").toLowerCase() === "file" && ref) {
+				const openPicker = this.makeFilePicker(props, path);
+				bindRef(ref, { type: "file", value: String(this.local.get(path) ?? ""), files: [], click: openPicker, focus() {}, blur() {} });
+			}
 			if (SKIP.has(tag) || props.hidden === true || props.style?.display === "none" || props["aria-hidden"] === true || props["aria-hidden"] === "true") return [];
 			const disabled = props.disabled ? true : undefined;
 			const aria = props["aria-label"] ?? props.title;
@@ -794,6 +932,9 @@
 			}
 			if (role === "button" && typeof props.onClick === "function") return this.buttonNode(props, path);
 			let kids = this.renderChildren(props.children, path);
+			if ((tag === "div" || tag === "span") && typeof props.onClick === "function" && !hasInteractive(kids) && (kids.some(isText) || aria || extractBgColor(props))) {
+				return this.buttonNode(props, path);
+			}
 			if (HEADING.test(tag)) {
 				const text = kids.filter(isText).map((k) => k.text).join(" ");
 				return text ? [{ kind: "text", text, title: true, _b: true }, ...kids.filter((k) => !isText(k))] : kids;
@@ -820,9 +961,16 @@
 			const title = props["aria-label"] ?? props.title;
 			// A swatch (colorama-lyrics' colour grid): no words, only a
 			// background, which names it.
-			const st = props.style && typeof props.style === "object" ? props.style : null;
-			const bg = st ? st.backgroundColor ?? st.background : undefined;
-			return [{ kind: "button", id, disabled: props.disabled || props.loading ? true : undefined, label: text || (typeof title === "string" ? title : undefined) || label0 || (typeof bg === "string" && bg.trim() ? bg.trim() : "Run") }];
+			const bg = extractBgColor(props);
+			const node = {
+				kind: "button",
+				id,
+				disabled: props.disabled || props.loading ? true : undefined,
+				loading: props.loading ? true : undefined,
+				bg_color: !text && bg ? bg : undefined,
+				label: text || (typeof title === "string" ? title : undefined) || label0 || bg || "Run",
+			};
+			return [node];
 		}
 		// A field that records keys: it reacts to keydown and has no text
 		// input of its own (quickExclusiveMode's keybind).
@@ -902,50 +1050,7 @@
 				const accept = typeof props.accept === "string" && props.accept.trim() ? props.accept.trim() : undefined;
 				const multiple = !!props.multiple || undefined;
 				const value = String(this.local.get(path) ?? "");
-				const id = this.handler(path, () => {
-					if (typeof L.fileDialog !== "function") return;
-					const exts = [];
-					const push = (...xs) => {
-						for (const x of xs) if (!exts.includes(x)) exts.push(x);
-					};
-					if (accept) {
-						for (const raw of accept.split(",")) {
-							const tok = raw.trim().toLowerCase();
-							if (!tok) continue;
-							if (tok === "image/*") push("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "avif", "ico");
-							else if (tok === "audio/*") push("mp3", "flac", "wav", "ogg", "m4a", "aac", "opus");
-							else if (tok === "video/*") push("mp4", "webm", "mkv", "mov");
-							else if (tok.startsWith(".")) push(tok.slice(1));
-							else if (tok === "image/jpeg") push("jpg", "jpeg");
-							else if (tok === "image/png") push("png");
-							else if (tok === "image/webp") push("webp");
-							else if (tok === "image/gif") push("gif");
-							else if (tok === "image/svg+xml") push("svg");
-							else if (tok === "image/avif") push("avif");
-							else if (tok === "application/json") push("json");
-							else if (tok === "text/css") push("css");
-							else if (tok === "text/plain") push("txt");
-							else if (tok.includes("/")) {
-								const sub = tok.split("/")[1]?.replace(/^\w+\+/, "");
-								if (sub && sub !== "*") push(sub);
-							}
-						}
-					}
-					const filters = exts.length ? [{ name: "Accepted files", extensions: exts }] : [];
-					const properties = multiple ? ["openFile", "multiSelections"] : ["openFile"];
-					L.fileDialog("open", { filters, properties, __readFiles: true })
-						.then((res) => {
-							if (!res || res.canceled || !Array.isArray(res.files) || res.files.length === 0) return;
-							const picked = res.files.map((f) => new g.File([L.b64dec(f.data)], f.name, { type: f.type, lastModified: f.lastModified }));
-							const names = picked.map((f) => f.name).join(", ");
-							this.local.set(path, names);
-							const ev = mkEvent({ value: `C:\\fakepath\\${picked[0].name}`, files: picked, name: props.name, id: props.id, type: "file" });
-							props.onChange?.(ev);
-							props.onInput?.(ev);
-							if (!this.dead) this.invalidate();
-						})
-						.catch((err) => L.reportError?.(err));
-				});
+				const id = this.handler(path, this.makeFilePicker(props, path));
 				const node = { kind: "file", id, title, disabled, value, accept, multiple };
 				if (props.id) this.byId.set(props.id, node);
 				return [node];
@@ -1004,7 +1109,15 @@
 		renderLuna(kind, p, path, name) {
 			const title = p.title === undefined ? (typeof p.label === "string" ? p.label : undefined) : textOnly(p.title);
 			const d = p.desc === undefined && p.helperText === undefined ? undefined : textOf(p.desc ?? p.helperText);
-			const base = { title: title || undefined, desc: d?.text || undefined, links: d?.links?.length ? d.links : undefined, disabled: !!p.disabled || !!p.loading || undefined, mui: name || undefined, variant: typeof p.variant === "string" ? p.variant : undefined };
+			const base = {
+				title: title || undefined,
+				desc: d?.text || undefined,
+				links: d?.links?.length ? d.links : undefined,
+				disabled: !!p.disabled || !!p.loading || undefined,
+				loading: p.loading ? true : undefined,
+				mui: name || undefined,
+				variant: typeof p.variant === "string" ? p.variant : undefined,
+			};
 			switch (kind) {
 				case "group":
 				case "setting": {
@@ -1018,8 +1131,256 @@
 					return this.block(this.renderChildren(p.children, path));
 				case "none":
 					return [];
+				case "divider":
+					return [{ kind: "divider" }];
+				case "dialog":
+					return p.open ? this.block(this.renderChildren(p.children, path)) : [];
+				case "subheader": {
+					const text = textOnly(p.children);
+					return text ? [{ kind: "text", text, title: true, _b: true }] : [];
+				}
+				case "alert": {
+					const severity = typeof p.severity === "string" ? p.severity : "info";
+					const kids = this.renderChildren(p.children, path);
+					if (!kids.some((k) => !isText(k))) {
+						const text = kids.map((k) => k.text).join("\n").trim();
+						return text ? [{ kind: "text", text, severity, _b: true }] : [];
+					}
+					return [{ kind: "group", ...base, severity, children: kids }];
+				}
+				case "chip": {
+					const label = textOnly(p.label ?? p.children);
+					if (!label && typeof p.onClick !== "function" && typeof p.onDelete !== "function") return [];
+					const out = [];
+					if (typeof p.onClick === "function") {
+						const id = this.handler(path, () => p.onClick(mkEvent({ value: label })));
+						out.push({ kind: "button", id, ...base, label: label || "Select" });
+					} else if (typeof p.onDelete === "function") {
+						const id = this.handler(path, () => p.onDelete(mkEvent({ value: label })));
+						return [{ kind: "button", id, ...base, label: label ? `${label} ×` : "Remove" }];
+					} else if (label) {
+						out.push({ kind: "text", text: label });
+					}
+					if (typeof p.onDelete === "function") {
+						const delId = this.handler(`${path}.del`, () => p.onDelete(mkEvent({ value: label })));
+						out.push({ kind: "button", id: delId, disabled: base.disabled, label: `Remove ${label || "item"}` });
+					}
+					return out;
+				}
+				case "progress": {
+					const v = num(p.value);
+					const text = v !== undefined ? `${Math.round(v)}%` : (typeof p["aria-label"] === "string" ? p["aria-label"] : "Loading...");
+					return [{ kind: "text", text, loading: true, _b: true }];
+				}
+				case "tabs": {
+					const items = flatItems(p.children).filter((c) => lunaKindOf(c) === "tab");
+					if (items.length === 0) return this.renderChildren(p.children, path);
+					const options = items.map((it, i) => {
+						const tp = it.props ?? {};
+						const val = tp.value !== undefined ? tp.value : i;
+						return { value: val, label: textOnly(tp.label ?? tp.children) || String(val), disabled: !!tp.disabled || undefined };
+					});
+					const value = this.ctl(path, p.value, options[0]?.value ?? 0);
+					const id = this.handler(path, (v) => {
+						const found = options.findIndex((o) => sameJson(o.value, v));
+						if (found >= 0 && options[found].disabled) return;
+						const val = found >= 0 ? options[found].value : v;
+						this.local.set(path, val);
+						return p.onChange?.(mkEvent({ value: val }), val);
+					});
+					return [{ kind: "select", id, ...base, value, options }];
+				}
+				case "tab": {
+					const label = textOnly(p.label ?? p.children) || String(p.value ?? "Tab");
+					if (typeof p.onClick === "function") {
+						const id = this.handler(path, () => p.onClick(mkEvent({ value: p.value })));
+						return [{ kind: "button", id, ...base, label }];
+					}
+					return [{ kind: "text", text: label }];
+				}
+				case "accordion": {
+					const expanded = !!this.ctl(path, p.expanded, !!p.defaultExpanded);
+					const kids = flatItems(p.children);
+					let summary = "";
+					const body = [];
+					for (const child of kids) {
+						if (lunaKindOf(child) === "accordion_summary") {
+							const s = textOnly(child.props?.children);
+							if (s) summary = summary ? `${summary} ${s}` : s;
+						} else {
+							body.push(child);
+						}
+					}
+					const id = this.handler(path, () => {
+						const next = !expanded;
+						this.local.set(path, next);
+						return p.onChange?.(mkEvent({ expanded: next }), next);
+					});
+					const header = { kind: "button", id, disabled: base.disabled, label: `${expanded ? "▾" : "▸"} ${summary || title || "Section"}` };
+					if (!expanded) return [header];
+					return [{ kind: "group", children: [header, ...this.renderChildren(body, `${path}.body`)] }];
+				}
+				case "accordion_summary":
+				case "accordion_details":
+					return this.block(this.renderChildren(p.children, path));
+				case "radiogroup": {
+					const value = this.ctl(path, p.value, p.defaultValue);
+					const prev = this.radioGroup;
+					this.radioGroup = {
+						name: p.name ?? path,
+						value,
+						onChange: (ev, v) => {
+							this.local.set(path, v);
+							p.onChange?.(ev, v);
+						},
+					};
+					try {
+						return this.block(this.renderChildren(p.children, path));
+					} finally {
+						this.radioGroup = prev;
+					}
+				}
+				case "radio": {
+					const rg = this.radioGroup;
+					const val = p.value ?? "on";
+					const checked = p.checked !== undefined ? !!p.checked : rg ? sameJson(rg.value, val) : !!this.ctl(path, undefined, !!p.defaultChecked);
+					const id = this.handler(path, () => {
+						this.local.set(path, true);
+						const ev = mkEvent({ checked: true, value: val, name: p.name ?? rg?.name, id: p.id, type: "radio" });
+						p.onChange?.(ev, true);
+						rg?.onChange?.(ev, val);
+					});
+					return [{ kind: "switch", id, ...base, checked, radio: { name: p.name ?? rg?.name ?? "", value: val } }];
+				}
+				case "toggle_group": {
+					const items = flatItems(p.children).filter((c) => lunaKindOf(c) === "toggle_button");
+					if (items.length === 0) return this.renderChildren(p.children, path);
+					const exclusive = !!p.exclusive;
+					const options = items.map((it, i) => {
+						const tp = it.props ?? {};
+						const val = tp.value !== undefined ? tp.value : i;
+						return { value: val, label: textOnly(tp.children ?? tp.label) || String(val), disabled: !!(p.disabled || tp.disabled) || undefined };
+					});
+					const value = this.ctl(path, p.value, exclusive ? (options[0]?.value ?? null) : []);
+					const id = this.handler(path, (v) => {
+						if (!exclusive) {
+							const arr = Array.isArray(v) ? v : [v];
+							const next = [];
+							for (const item of arr) {
+								const found = options.findIndex((o) => sameJson(o.value, item));
+								if (found >= 0 && options[found].disabled) continue;
+								next.push(found >= 0 ? options[found].value : item);
+							}
+							this.local.set(path, next);
+							return p.onChange?.(mkEvent({ value: next }), next);
+						}
+						const found = options.findIndex((o) => sameJson(o.value, v));
+						if (found >= 0 && options[found].disabled) return;
+						const val = found >= 0 ? options[found].value : v;
+						this.local.set(path, val);
+						return p.onChange?.(mkEvent({ value: val }), val);
+					});
+					return [{ kind: "select", id, ...base, value, options, multiple: !exclusive || undefined }];
+				}
+				case "toggle_button": {
+					const label = textOnly(p.children ?? p.label) || String(p.value ?? "Toggle");
+					const id = this.handler(path, () => {
+						const ev = mkEvent({ value: p.value, name: p.name, id: p.id });
+						p.onClick?.(ev, p.value);
+						p.onChange?.(ev, p.value);
+					});
+					return [{ kind: "button", id, ...base, label }];
+				}
+				case "autocomplete": {
+					const rawOpts = Array.isArray(p.options) ? p.options : [];
+					const labelOf = (opt) => {
+						if (typeof p.getOptionLabel === "function") {
+							try {
+								const s = p.getOptionLabel(opt);
+								if (s !== undefined && s !== null) return String(s);
+							} catch {}
+						}
+						if (typeof opt === "string" || typeof opt === "number") return String(opt);
+						if (opt && typeof opt === "object") return String(opt.label ?? opt.title ?? opt.name ?? opt.value ?? "");
+						return "";
+					};
+					const disabledOf = (opt) => {
+						if (typeof p.getOptionDisabled === "function") {
+							try {
+								return !!p.getOptionDisabled(opt);
+							} catch {}
+						}
+						return !!(opt && typeof opt === "object" && opt.disabled);
+					};
+					const eqOpt = (a, b) => {
+						if (typeof p.isOptionEqualToValue === "function") {
+							try {
+								return !!p.isOptionEqualToValue(a, b);
+							} catch {}
+						}
+						return sameJson(a, b);
+					};
+					let inputTitle = base.title;
+					let inputDesc = base.desc;
+					if (typeof p.renderInput === "function") {
+						try {
+							const rendered = p.renderInput({ id: p.id, disabled: !!p.disabled, fullWidth: true, size: p.size, InputLabelProps: {}, InputProps: {}, inputProps: {} });
+							if (isValidElement(rendered)) {
+								const rp = rendered.props ?? {};
+								if (!inputTitle && rp.label !== undefined) inputTitle = textOnly(rp.label) || undefined;
+								if (!inputDesc && rp.helperText !== undefined) inputDesc = textOnly(rp.helperText) || undefined;
+							}
+						} catch {}
+					}
+					const options = rawOpts.map((opt) => ({ value: opt, label: labelOf(opt) || String(opt), disabled: disabledOf(opt) || undefined }));
+					const multiple = !!p.multiple;
+					const value = this.ctl(path, p.value, p.defaultValue ?? (multiple ? [] : null));
+					const id = this.handler(path, (v) => {
+						if (multiple && Array.isArray(v)) {
+							const next = [];
+							for (const item of v) {
+								const found = options.findIndex((o) => eqOpt(o.value, item));
+								if (found >= 0 && options[found].disabled) continue;
+								next.push(found >= 0 ? options[found].value : item);
+							}
+							this.local.set(path, next);
+							return p.onChange?.(mkEvent({ value: next }), next, "selectOption");
+						}
+						const found = options.findIndex((o) => eqOpt(o.value, v));
+						if (found >= 0 && options[found].disabled) return;
+						const next = found >= 0 ? options[found].value : v;
+						this.local.set(path, next);
+						const lbl = found >= 0 ? options[found].label : labelOf(next);
+						p.onInputChange?.(mkEvent({ value: lbl }), lbl, "reset");
+						return p.onChange?.(mkEvent({ value: next }), next, "selectOption");
+					});
+					return [{ kind: "select", id, ...base, title: inputTitle, desc: inputDesc, value, options, multiple: multiple || undefined }];
+				}
+				case "snackbar": {
+					if (!p.open) {
+						this.snackbarSeen.delete(path);
+						return [];
+					}
+					let severity = typeof p.severity === "string" ? p.severity : "info";
+					for (const c of flatItems(p.children)) {
+						if (lunaKindOf(c) === "alert" && typeof c.props?.severity === "string") {
+							severity = c.props.severity;
+							break;
+						}
+					}
+					const msg = textOnly(p.message) || textOnly(p.children);
+					const sig = `${severity}:${msg}`;
+					if (msg && this.snackbarSeen.get(path) !== sig) {
+						this.snackbarSeen.set(path, sig);
+						this.pendingEffects.push(() => L.notify?.(msg, severity));
+					}
+					return [];
+				}
 				case "switch": {
-					const checked = !!this.ctl(path, p.checked, p.defaultChecked ?? (typeof p.value === "boolean" ? p.value : false));
+					const hasHandler = typeof p.onChange === "function" || typeof p.onClick === "function";
+					const controlled = p.checked !== undefined ? p.checked : typeof p.value === "boolean" && hasHandler ? p.value : undefined;
+					const initial = typeof p.value === "boolean" && !hasHandler ? p.value : (p.defaultChecked ?? false);
+					const checked = !!this.ctl(path, controlled, initial);
 					const id = this.handler(path, (v) => {
 						const c = !!v;
 						this.local.set(path, c);
@@ -1031,7 +1392,11 @@
 				}
 				case "formlabel": {
 					const label = textOnly(p.label);
-					const kids = p.control ? this.renderNode(p.control, `${path}.ctl`) : this.renderChildren(p.children, path);
+					let control = p.control;
+					if (p.value !== undefined && isValidElement(control) && control.props?.value === undefined) {
+						control = cloneElement(control, { value: p.value });
+					}
+					const kids = control ? this.renderNode(control, `${path}.ctl`) : this.renderChildren(p.children, path);
 					const c = kids.find((k) => k.id && !k.title);
 					if (c && label) c.title = label;
 					else if (label) kids.push({ kind: "text", text: label });
@@ -1101,15 +1466,17 @@
 						});
 						return [{ kind: "color", id, ...base, value }];
 					}
+					const readOnly = !!(p.readOnly || p.InputProps?.readOnly || p.inputProps?.readOnly || p.slotProps?.input?.readOnly || p.slotProps?.htmlInput?.readOnly);
 					const value = String(this.ctl(path, p.value, p.defaultValue ?? "") ?? "");
 					const id = this.handler(path, (v) => {
+						if (readOnly) return;
 						const s = String(v ?? "");
 						this.local.set(path, s);
 						const ev = mkEvent({ value: s, name: p.name, id: p.id, type });
 						p.onChange?.(ev);
 						p.onBlur?.(ev);
 					});
-					return [{ kind: "text", id, ...base, value, secure: kind === "secure" || type === "password" || undefined, multiline: p.multiline || p.rows > 1 || p.minRows > 1 || undefined, placeholder: opt(p.placeholder) }];
+					return [{ kind: "text", id, ...base, disabled: base.disabled || readOnly || undefined, value, secure: kind === "secure" || type === "password" || undefined, multiline: p.multiline || p.rows > 1 || p.minRows > 1 || undefined, placeholder: opt(p.placeholder) }];
 				}
 				case "select": {
 					const { options, items } = optionsOf(p.children);
@@ -1138,8 +1505,10 @@
 				case "button": {
 					if (!p.onClick && p.href) return [{ kind: "link", text: textOnly(p.children) || title || String(p.href), href: String(p.href) }];
 					const id = this.handler(path, () => p.onClick?.(mkEvent({ value: p.value, name: p.name, id: p.id })));
-					const label = textOnly(p.children) || title || (typeof p.tooltip === "string" ? p.tooltip : undefined) || p["aria-label"] || p.defaultLabel || "Run";
-					return [{ kind: "button", id, ...base, label }];
+					const text = textOnly(p.children);
+					const bg = extractBgColor(p);
+					const label = text || title || (typeof p.tooltip === "string" ? p.tooltip : undefined) || p["aria-label"] || p.defaultLabel || bg || "Run";
+					return [{ kind: "button", id, ...base, bg_color: !text && bg ? bg : undefined, label }];
 				}
 				case "link":
 					return [{ kind: "link", text: textOnly(p.children) || String(p.href ?? ""), href: String(p.href ?? "") }];
@@ -1285,6 +1654,23 @@
 			});
 			while (parent.childNodes.length > nodes.length) parent.removeChild(parent.lastChild);
 		}
+		guardDom(type, props, path, svg, fn) {
+			try {
+				return fn();
+			} catch (err) {
+				if (this.inBoundary) throw err;
+				try {
+					L.reportError(err);
+				} catch {}
+				let kids = [];
+				try {
+					if (props?.children !== undefined) kids = this.build(props.children, `${path}.err`, svg);
+				} catch {}
+				if (kids.length) return kids;
+				const name = type?.displayName ?? type?.name ?? "component";
+				return this.build(createElement("span", { "data-luna-error": name }, `(${name} error)`), `${path}.fallback`, svg);
+			}
+		}
 		build(node, path, svg) {
 			if (node === null || node === undefined || typeof node === "boolean") return [];
 			if (typeof node === "string" || typeof node === "number") {
@@ -1304,7 +1690,7 @@
 			}
 			if (typeof node?.then === "function") return [];
 			if (node && typeof node === "object" && node.$$typeof === PORTAL) {
-				const target = node.container;
+				const target = node.container ?? node.containerInfo;
 				if (isNode(target)) {
 					const built = this.build(node.children, `${path}.p${node.key ?? ""}`, target.namespaceURI === SVG_NS);
 					if (this.nextPortals) {
@@ -1320,6 +1706,7 @@
 			if (type === FRAGMENT || type === STRICT || type === SUSPENSE || type === PROFILER) return this.build(props.children, path, svg);
 			if (type === ACTIVITY) return props.mode === "hidden" ? [] : this.build(props.children, path, svg);
 			if (typeof type === "string") return [this.host(node, path, svg)];
+			if (type && type.__luna) return this.guardDom(type, props, path, svg, () => this.buildLuna(type.__luna, props ?? {}, path, svg, type.displayName));
 			if (type && type.$$typeof === PROVIDER) {
 				const ctx = type._context;
 				const prev = ctx._currentValue;
@@ -1332,26 +1719,387 @@
 			}
 			if (type && type.$$typeof === CONTEXT && type._consumer) return this.build(props.children?.(type._consumer._currentValue), `${path}.c`, svg);
 			if (type && type.$$typeof === MEMO) return this.build(unmemo(node, props), path, svg);
-			if (type && type.$$typeof === FORWARD) return this.build(this.callComponent(type.render, props, path, node.ref), `${path}.0`, svg);
+			if (type && type.$$typeof === FORWARD) return this.guardDom(type, props, path, svg, () => this.build(this.callComponent(type.render, props, path, node.ref), `${path}.0`, svg));
+			if (type && type.$$typeof === LAZY) {
+				if (type._resolved) return this.build(mkElement(type._resolved, node.key, node.ref, props), path, svg);
+				if (!type._loading) {
+					type._loading = true;
+					Promise.resolve()
+						.then(() => type.load?.() ?? type._payload?._result)
+						.then(
+							(m) => {
+								type._resolved = m?.default ?? m ?? (() => null);
+								this.invalidate();
+							},
+							() => (type._resolved = () => null),
+						);
+				}
+				return [];
+			}
 			if (typeof type === "function") {
 				if (type.prototype && type.prototype.isReactComponent) {
-					this.seen.add(path);
-					let inst = this.instances.get(path);
-					if (!inst) {
-						inst = new type(props);
-						inst.__root = this;
-						this.instances.set(path, inst);
-						inst.componentDidMount && this.pendingEffects.push(() => inst.componentDidMount());
-					}
-					const prevProps = inst.props;
-					inst.props = props;
-					if (typeof type.getDerivedStateFromProps === "function") inst.state = { ...inst.state, ...(type.getDerivedStateFromProps(props, inst.state) ?? {}) };
-					if (prevProps !== props && inst.componentDidUpdate) this.pendingEffects.push(() => inst.componentDidUpdate(prevProps, inst.state));
-					return this.build(inst.render(), `${path}.0`, svg);
+					return this.guardDom(type, props, path, svg, () => {
+						this.seen.add(path);
+						let inst = this.instances.get(path);
+						if (!inst) {
+							inst = new type(props);
+							inst.__root = this;
+							this.instances.set(path, inst);
+							inst.componentDidMount && this.pendingEffects.push(() => inst.componentDidMount());
+						}
+						const prevProps = inst.props;
+						inst.props = props;
+						if (typeof type.getDerivedStateFromProps === "function") inst.state = { ...inst.state, ...(type.getDerivedStateFromProps(props, inst.state) ?? {}) };
+						if (prevProps !== props && inst.componentDidUpdate) this.pendingEffects.push(() => inst.componentDidUpdate(prevProps, inst.state));
+						const isBoundary = typeof type.getDerivedStateFromError === "function" || typeof inst.componentDidCatch === "function";
+						if (!isBoundary) return this.build(inst.render(), `${path}.0`, svg);
+						const prevBoundary = this.inBoundary;
+						this.inBoundary = true;
+						try {
+							return this.build(inst.render(), `${path}.0`, svg);
+						} catch (err) {
+							if (typeof type.getDerivedStateFromError === "function") {
+								const patch = type.getDerivedStateFromError(err);
+								if (patch && typeof patch === "object") inst.state = { ...(inst.state ?? {}), ...patch };
+							}
+							if (typeof inst.componentDidCatch === "function") {
+								this.pendingEffects.push(() => inst.componentDidCatch(err, { componentStack: "" }));
+							}
+							this.inBoundary = prevBoundary;
+							return this.build(inst.render(), `${path}.0`, svg);
+						} finally {
+							this.inBoundary = prevBoundary;
+						}
+					});
 				}
-				return this.build(this.callComponent(type, props, path), `${path}.0`, svg);
+				return this.guardDom(type, props, path, svg, () => this.build(this.callComponent(type, props, path), `${path}.0`, svg));
 			}
+			if (type && typeof type.render === "function") return this.guardDom(type, props, path, svg, () => this.build(this.callComponent(type.render, props, path, node.ref), `${path}.0`, svg));
+			if (type && type.type) return this.build(unmemo(node, props), path, svg);
 			return [];
+		}
+		// Lower @luna/ui and @mui/material marker components to semantic HTML
+		// inside DomRoot so Page.register() and createRoot().render() never
+		// recurse through mark()'s self-referential wrapper.
+		buildLuna(kind, p, path, svg, name) {
+			const sx = p.sx && typeof p.sx === "object" && !Array.isArray(p.sx) ? p.sx : null;
+			const style = sx ? { ...sx, ...(p.style && typeof p.style === "object" ? p.style : {}) } : p.style;
+			const common = {};
+			if (p.id !== undefined) common.id = p.id;
+			if (p.className !== undefined) common.className = p.className;
+			if (style !== undefined) common.style = style;
+			if (p.title !== undefined && typeof p.title === "string") common.title = p.title;
+			if (p["aria-label"] !== undefined) common["aria-label"] = p["aria-label"];
+			if (p.role !== undefined) common.role = p.role;
+			for (const k of Object.keys(p)) {
+				if (k.startsWith("data-") || /^on[A-Z]/.test(k)) common[k] = p[k];
+			}
+			const wrap = (tag, extra, children) => this.build(createElement(tag, { ...common, ...extra }, children), `${path}.l`, svg);
+			switch (kind) {
+				case "none":
+					return [];
+				case "pass":
+					return this.build(p.children, `${path}.l`, svg);
+				case "divider":
+					return wrap("hr", {});
+				case "dialog":
+					return p.open ? wrap("div", { role: "dialog", "aria-modal": "true" }, p.children) : [];
+				case "button":
+				case "tab": {
+					if (!p.onClick && p.href) return wrap("a", { href: p.href }, p.children ?? p.label ?? p.title ?? p.href);
+					return wrap("button", { type: p.type ?? "button", disabled: !!(p.disabled || p.loading) }, p.children ?? p.label ?? p.title ?? p.defaultLabel ?? "");
+				}
+				case "link":
+					return wrap("a", { href: p.href }, p.children ?? p.href ?? "");
+				case "switch": {
+					const checked = p.checked !== undefined ? !!p.checked : typeof p.value === "boolean" ? p.value : !!p.defaultChecked;
+					const input = createElement("input", {
+						type: "checkbox",
+						checked,
+						disabled: !!(p.disabled || p.loading),
+						onChange: (e) => {
+							p.onChange?.(e, !!e?.target?.checked);
+							p.onClick?.(e);
+						},
+					});
+					return p.title ? wrap("label", {}, [input, p.title]) : this.build(input, `${path}.l`, svg);
+				}
+				case "tabs": {
+					const items = flatItems(p.children).filter((c) => lunaKindOf(c) === "tab");
+					if (items.length === 0) return wrap("div", { role: "tablist" }, p.children);
+					const cur = this.ctl(path, p.value, items[0]?.props?.value ?? 0);
+					const tabs = items.map((it, i) => {
+						const tp = it.props ?? {};
+						const val = tp.value !== undefined ? tp.value : i;
+						const selected = sameJson(cur, val);
+						return createElement(
+							"button",
+							{
+								key: it.key ?? i,
+								type: "button",
+								role: "tab",
+								"aria-selected": selected ? "true" : "false",
+								disabled: !!tp.disabled,
+								onClick: (e) => {
+									if (tp.disabled) return;
+									this.local.set(path, val);
+									tp.onClick?.(e);
+									p.onChange?.(e, val);
+								},
+							},
+							tp.label ?? tp.children ?? String(val),
+						);
+					});
+					return wrap("div", { role: "tablist", "data-mui": "Tabs" }, tabs);
+				}
+				case "accordion": {
+					const expanded = !!this.ctl(path, p.expanded, !!p.defaultExpanded);
+					const kids = flatItems(p.children);
+					const summaries = [];
+					const body = [];
+					for (const child of kids) {
+						if (lunaKindOf(child) === "accordion_summary") summaries.push(child);
+						else body.push(child);
+					}
+					const header = createElement(
+						"button",
+						{
+							type: "button",
+							"aria-expanded": expanded ? "true" : "false",
+							disabled: !!p.disabled,
+							onClick: (e) => {
+								const next = !expanded;
+								this.local.set(path, next);
+								p.onChange?.(e, next);
+							},
+						},
+						summaries.length ? summaries : "Section",
+					);
+					return wrap("div", { "data-mui": "Accordion", "data-expanded": expanded ? "true" : "false" }, expanded ? [header, ...body] : [header]);
+				}
+				case "accordion_summary":
+					return wrap("span", { "data-mui": "AccordionSummary" }, p.children);
+				case "accordion_details":
+					return wrap("div", { "data-mui": "AccordionDetails" }, p.children);
+				case "radiogroup": {
+					const value = this.ctl(path, p.value, p.defaultValue);
+					const prev = this.radioGroup;
+					this.radioGroup = {
+						name: p.name ?? path,
+						value,
+						onChange: (ev, v) => {
+							this.local.set(path, v);
+							p.onChange?.(ev, v);
+						},
+					};
+					try {
+						return wrap("div", { role: "radiogroup", "data-mui": "RadioGroup" }, p.children);
+					} finally {
+						this.radioGroup = prev;
+					}
+				}
+				case "radio": {
+					const rg = this.radioGroup;
+					const val = p.value ?? "on";
+					const checked = p.checked !== undefined ? !!p.checked : rg ? sameJson(rg.value, val) : !!p.defaultChecked;
+					const input = createElement("input", {
+						type: "radio",
+						name: p.name ?? rg?.name,
+						value: val,
+						checked,
+						disabled: !!p.disabled,
+						onChange: (e) => {
+							p.onChange?.(e, true);
+							rg?.onChange?.(e, val);
+						},
+					});
+					return this.build(input, `${path}.l`, svg);
+				}
+				case "toggle_group": {
+					const items = flatItems(p.children).filter((c) => lunaKindOf(c) === "toggle_button");
+					if (items.length === 0) return wrap("div", { role: "group", "data-mui": "ToggleButtonGroup" }, p.children);
+					const exclusive = !!p.exclusive;
+					const cur = this.ctl(path, p.value, exclusive ? null : []);
+					const btns = items.map((it, i) => {
+						const tp = it.props ?? {};
+						const val = tp.value !== undefined ? tp.value : i;
+						const active = exclusive ? sameJson(cur, val) : Array.isArray(cur) && cur.some((x) => sameJson(x, val));
+						return createElement(
+							"button",
+							{
+								key: it.key ?? i,
+								type: "button",
+								"aria-pressed": active ? "true" : "false",
+								disabled: !!(p.disabled || tp.disabled),
+								onClick: (e) => {
+									if (p.disabled || tp.disabled) return;
+									let next;
+									if (exclusive) {
+										next = active ? null : val;
+									} else {
+										const list = Array.isArray(cur) ? [...cur] : [];
+										const idx = list.findIndex((x) => sameJson(x, val));
+										if (idx >= 0) list.splice(idx, 1);
+										else list.push(val);
+										next = list;
+									}
+									this.local.set(path, next);
+									tp.onClick?.(e, val);
+									p.onChange?.(e, next);
+								},
+							},
+							tp.children ?? tp.label ?? String(val),
+						);
+					});
+					return wrap("div", { role: "group", "data-mui": "ToggleButtonGroup" }, btns);
+				}
+				case "toggle_button":
+					return wrap(
+						"button",
+						{
+							type: "button",
+							"aria-pressed": p.selected ? "true" : "false",
+							disabled: !!p.disabled,
+							onClick: (e) => {
+								p.onClick?.(e, p.value);
+								p.onChange?.(e, p.value);
+							},
+						},
+						p.children ?? p.label ?? String(p.value ?? ""),
+					);
+				case "autocomplete": {
+					const rawOpts = Array.isArray(p.options) ? p.options : [];
+					const labelOf = (opt) => {
+						if (typeof p.getOptionLabel === "function") {
+							try {
+								const s = p.getOptionLabel(opt);
+								if (s !== undefined && s !== null) return String(s);
+							} catch {}
+						}
+						if (typeof opt === "string" || typeof opt === "number") return String(opt);
+						return String(opt?.label ?? opt?.title ?? opt?.name ?? opt?.value ?? "");
+					};
+					const cur = this.ctl(path, p.value, p.defaultValue ?? null);
+					const curIdx = rawOpts.findIndex((o) => (typeof p.isOptionEqualToValue === "function" ? p.isOptionEqualToValue(o, cur) : sameJson(o, cur)));
+					const opts = rawOpts.map((opt, i) => createElement("option", { key: i, value: String(i) }, labelOf(opt)));
+					return wrap(
+						"select",
+						{
+							"data-mui": "Autocomplete",
+							value: curIdx >= 0 ? String(curIdx) : "",
+							disabled: !!p.disabled,
+							onChange: (e) => {
+								const idx = Number(e?.target?.value);
+								const picked = Number.isInteger(idx) && idx >= 0 && idx < rawOpts.length ? rawOpts[idx] : null;
+								this.local.set(path, picked);
+								p.onChange?.(e, picked, "selectOption");
+							},
+						},
+						opts,
+					);
+				}
+				case "snackbar": {
+					if (!p.open) {
+						this.snackbarSeen.delete(path);
+						return [];
+					}
+					let severity = typeof p.severity === "string" ? p.severity : "info";
+					for (const c of flatItems(p.children)) {
+						if (lunaKindOf(c) === "alert" && typeof c.props?.severity === "string") {
+							severity = c.props.severity;
+							break;
+						}
+					}
+					const msg = textOnly(p.message) || textOnly(p.children);
+					const sig = `${severity}:${msg}`;
+					if (msg && this.snackbarSeen.get(path) !== sig) {
+						this.snackbarSeen.set(path, sig);
+						this.pendingEffects.push(() => L.notify?.(msg, severity));
+					}
+					return p.children ? wrap("div", { role: "status", "data-mui": "Snackbar" }, p.children) : [];
+				}
+				case "text":
+				case "secure": {
+					const readOnly = !!(p.readOnly || p.InputProps?.readOnly || p.inputProps?.readOnly || p.slotProps?.input?.readOnly);
+					const tag = p.multiline ? "textarea" : "input";
+					const extra = {
+						type: tag === "input" ? (kind === "secure" ? "password" : (p.type ?? "text")) : undefined,
+						value: p.value,
+						defaultValue: p.defaultValue,
+						placeholder: p.placeholder,
+						disabled: !!p.disabled,
+						readOnly,
+						onChange: p.onChange,
+					};
+					return wrap(tag, extra);
+				}
+				case "number":
+					return wrap("input", {
+						type: "number",
+						value: p.value,
+						defaultValue: p.defaultValue,
+						min: p.min,
+						max: p.max,
+						step: p.step,
+						disabled: !!p.disabled,
+						onChange: (e) => {
+							p.onChange?.(e);
+							const n = Number(e?.target?.value);
+							if (!isNaN(n)) p.onNumber?.(n);
+						},
+					});
+				case "slider":
+					return wrap("input", {
+						type: "range",
+						value: Array.isArray(p.value) ? p.value[0] : p.value,
+						min: p.min ?? 0,
+						max: p.max ?? 100,
+						step: p.step ?? 1,
+						disabled: !!p.disabled,
+						onChange: (e) => p.onChange?.(e, Number(e?.target?.value), 0),
+					});
+				case "select":
+					return wrap("select", { value: p.value, defaultValue: p.defaultValue, multiple: !!p.multiple, disabled: !!p.disabled, onChange: p.onChange }, p.children);
+				case "item":
+					return wrap("option", { value: p.value, disabled: !!p.disabled }, p.children);
+				case "title":
+					return wrap("div", {}, [
+						p.title !== undefined ? createElement("h3", null, p.title) : null,
+						p.desc !== undefined ? createElement("p", null, p.desc) : null,
+						p.children ?? null,
+					]);
+				case "typo":
+				case "subheader": {
+					const v = String(p.variant ?? "");
+					const tag = /^h[1-6]$/.test(v) ? v : typeof p.component === "string" ? p.component : kind === "subheader" ? "h4" : "span";
+					return wrap(tag, {}, p.children);
+				}
+				case "alert":
+					return wrap("div", { role: "alert", "data-severity": p.severity ?? "info" }, p.children);
+				case "chip": {
+					const kids = [p.label ?? p.children ?? ""];
+					if (typeof p.onDelete === "function") kids.push(createElement("button", { type: "button", onClick: p.onDelete }, "×"));
+					return wrap(typeof p.onClick === "function" ? "button" : "span", { type: typeof p.onClick === "function" ? "button" : undefined }, kids);
+				}
+				case "progress":
+					return wrap("progress", { value: num(p.value), max: 100 });
+				case "formlabel": {
+					let control = p.control;
+					if (p.value !== undefined && isValidElement(control) && control.props?.value === undefined) {
+						control = cloneElement(control, { value: p.value });
+					}
+					return wrap("label", {}, [control ?? null, p.label ?? p.children ?? null]);
+				}
+				case "author": {
+					const a = p.author;
+					const nm = typeof a === "string" ? a : a?.name;
+					return nm ? wrap("span", {}, `${p.prefix ?? "by "}${nm}`) : [];
+				}
+				default: {
+					const tag = typeof p.component === "string" ? p.component : "div";
+					return wrap(tag, name ? { "data-mui": name } : {}, p.children);
+				}
+			}
 		}
 		host(node, path, svgParent) {
 			const { type, props } = node;

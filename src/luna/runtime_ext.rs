@@ -213,11 +213,19 @@ impl Inner {
             .collect()
     }
 
+    fn sync_theme_cache(&self) {
+        super::super::themes::sync_cached_themes(&self.themes, |css| {
+            let (name, _desc, author) = theme_manifest(css);
+            (name, author.name)
+        });
+    }
+
     fn save_themes(&mut self) {
         let v = Value::Object(self.themes.clone());
         if let Err(e) = self.storage.set(LUNA_STORAGE, "themes", v) {
             self.log(None, LogLevel::Error, format!("Could not save themes: {e}"));
         }
+        self.sync_theme_cache();
         self.dirty = true;
     }
 }
@@ -228,10 +236,12 @@ impl Engine {
         if self.inner.borrow().dev_log != DevLog::default() {
             self.apply_dev_log();
         }
+        self.inner.borrow().sync_theme_cache();
         self.apply_saved_themes();
     }
 
     fn apply_saved_themes(&self) {
+        let native_mode = super::super::themes::native_theme_mode();
         let list: Vec<(String, Option<String>, bool)> = {
             let mut i = self.inner.borrow_mut();
             let mut backfilled = false;
@@ -264,7 +274,9 @@ impl Engine {
         for (url, css, needs_companion) in list {
             match css {
                 Some(css) => {
-                    self.apply_theme(&url, Some(css));
+                    if !native_mode {
+                        self.apply_theme(&url, Some(css));
+                    }
                     if needs_companion {
                         self.fetch_theme(&url);
                     }
@@ -365,7 +377,37 @@ impl Engine {
     // ----------------------------------------------------------------- themes
 
     fn apply_theme(&self, url: &str, css: Option<String>) {
+        if css.is_some() && super::super::themes::native_theme_mode() {
+            return;
+        }
         self.host_call("theme", json!({ "url": url, "css": css }));
+    }
+
+    fn clear_all_themes_in_js(&self) {
+        self.host_call("theme", json!({ "clear_all": true }));
+    }
+
+    fn queue_native_import(&self, url: &str, css: String, user_initiated: bool) {
+        let (name, author) = {
+            let i = self.inner.borrow();
+            i.themes
+                .get(url)
+                .and_then(|t| t["css"].as_str())
+                .map(|raw| {
+                    let (n, _d, a) = theme_manifest(raw);
+                    (n, a.name)
+                })
+                .unwrap_or((None, None))
+        };
+        super::super::themes::queue_pending_native_import(super::super::themes::CachedThemeCss {
+            url: url.to_string(),
+            identity: super::super::themes::identity(url),
+            css,
+            name,
+            author,
+            enabled: true,
+            user_initiated,
+        });
     }
 
     pub(super) fn fetch_theme(&self, url: &str) {
@@ -458,7 +500,7 @@ impl Engine {
         let existing =
             super::super::themes::find_installed(&self.inner.borrow().themes, url).cloned();
         if let Some(existing) = existing {
-            self.set_theme_enabled(&existing, true);
+            self.set_theme_enabled_inner(&existing, true, true);
             return;
         }
         let url = &super::super::themes::canonical_url(url);
@@ -475,6 +517,7 @@ impl Engine {
         }
         // The new theme replaces the one applied.
         self.others_off(url);
+        super::super::themes::mark_user_initiated_theme(url);
         self.fetch_theme(url);
     }
 
@@ -484,6 +527,7 @@ impl Engine {
         result: Result<String, String>,
         found_base: Option<(String, String)>,
     ) {
+        let user_initiated = super::super::themes::take_user_initiated_theme(&url);
         let apply = {
             let mut i = self.inner.borrow_mut();
             // A colourway applies over its base, and is one theme to the
@@ -538,8 +582,12 @@ impl Engine {
                         i.themes.remove(&url);
                         i.save_themes();
                         drop(i);
+                        // Clear any previously injected `<style data-luna-theme>`
+                        // under `url` before dropping the duplicate record so it
+                        // can never remain orphaned in `document.head`.
+                        self.apply_theme(&url, None);
                         if on {
-                            self.set_theme_enabled(&twin, true);
+                            self.set_theme_enabled_inner(&twin, true, user_initiated);
                         }
                         return;
                     }
@@ -558,14 +606,30 @@ impl Engine {
             }
         };
         if let Some(css) = apply {
-            self.apply_theme(&url, Some(css));
+            if super::super::themes::native_theme_mode() {
+                self.queue_native_import(&url, css, user_initiated);
+            } else {
+                self.apply_theme(&url, Some(css));
+            }
         }
     }
 
     pub(super) fn set_theme_enabled(&self, url: &str, on: bool) {
-        let (css, needs_companion) = {
+        self.set_theme_enabled_inner(url, on, on);
+    }
+
+    fn set_theme_enabled_inner(&self, url: &str, on: bool, user_initiated: bool) {
+        let (resolved_url, css, needs_companion) = {
             let mut i = self.inner.borrow_mut();
-            let Some(t) = i.themes.get_mut(url) else {
+            let resolved_url = super::super::themes::find_installed(&i.themes, url).cloned();
+            let Some(resolved_url) = resolved_url else {
+                drop(i);
+                if !on {
+                    self.apply_theme(url, None);
+                }
+                return;
+            };
+            let Some(t) = i.themes.get_mut(&resolved_url) else {
                 return;
             };
             t["enabled"] = json!(on);
@@ -576,7 +640,7 @@ impl Engine {
                 .then(|| {
                     t["baseCss"]
                         .is_null()
-                        .then(|| crate::plugins::store_index::catalog_base(url))
+                        .then(|| crate::plugins::store_index::catalog_base(&resolved_url))
                 })
                 .flatten()
                 .flatten();
@@ -586,20 +650,34 @@ impl Engine {
             }
             let css = super::super::themes::applied_css(t);
             i.save_themes();
-            (css, needs_companion)
+            (resolved_url, css, needs_companion)
         };
         if on {
-            self.others_off(url);
+            self.others_off(&resolved_url);
         }
         match (on, css) {
             (true, Some(css)) => {
-                self.apply_theme(url, Some(css));
+                if super::super::themes::native_theme_mode() {
+                    if !needs_companion {
+                        self.queue_native_import(&resolved_url, css, user_initiated);
+                    }
+                } else {
+                    self.apply_theme(&resolved_url, Some(css));
+                }
                 if needs_companion {
-                    self.fetch_theme(url);
+                    if user_initiated {
+                        super::super::themes::mark_user_initiated_theme(&resolved_url);
+                    }
+                    self.fetch_theme(&resolved_url);
                 }
             }
-            (true, None) => self.fetch_theme(url),
-            (false, _) => self.apply_theme(url, None),
+            (true, None) => {
+                if user_initiated {
+                    super::super::themes::mark_user_initiated_theme(&resolved_url);
+                }
+                self.fetch_theme(&resolved_url);
+            }
+            (false, _) => self.apply_theme(&resolved_url, None),
         }
     }
 
@@ -629,18 +707,24 @@ impl Engine {
     }
 
     pub(super) fn uninstall_theme(&self, url: &str) {
-        {
+        let removed_url = {
             let mut i = self.inner.borrow_mut();
-            if i.themes.remove(url).is_none() {
+            let key = super::super::themes::find_installed(&i.themes, url)
+                .cloned()
+                .unwrap_or_else(|| url.to_string());
+            if i.themes.remove(&key).is_none() {
                 return;
             }
-            i.theme_state.remove(url);
+            i.theme_state.remove(&key);
             i.save_themes();
-        }
-        self.apply_theme(url, None);
+            key
+        };
+        self.apply_theme(&removed_url, None);
     }
 
-    /// Luna's emergency shortcut: every enabled theme off.
+    /// Luna's emergency shortcut: every enabled theme off and unconditionally
+    /// sweep every `<style data-luna-theme>` tag in JS so orphaned tags can
+    /// never survive.
     pub(super) fn disable_themes(&self) {
         let on: Vec<String> = self
             .inner
@@ -650,17 +734,17 @@ impl Engine {
             .filter(|(_, t)| t["enabled"].as_bool() == Some(true))
             .map(|(u, _)| u.clone())
             .collect();
-        if on.is_empty() {
-            return;
-        }
         for url in &on {
             self.set_theme_enabled(url, false);
         }
-        self.inner.borrow_mut().log(
-            None,
-            LogLevel::Info,
-            format!("[Themes] Emergency disable: disabled {} theme(s)", on.len()),
-        );
+        self.clear_all_themes_in_js();
+        if !on.is_empty() {
+            self.inner.borrow_mut().log(
+                None,
+                LogLevel::Info,
+                format!("[Themes] Emergency disable: disabled {} theme(s)", on.len()),
+            );
+        }
     }
 
     // -------------------------------------------------------------- @luna/dev
@@ -794,9 +878,11 @@ impl Engine {
         for url in themes {
             self.apply_theme(&url, None);
         }
+        self.clear_all_themes_in_js();
         let mut i = self.inner.borrow_mut();
         i.themes.clear();
         i.theme_state.clear();
+        i.sync_theme_cache();
         for store in [PLUGIN_STORAGE, LUNA_STORAGE] {
             for k in i.storage.keys(store) {
                 let _ = i.storage.delete(store, &k);

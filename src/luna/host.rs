@@ -436,6 +436,20 @@ pub enum HostCommand {
         /// it starts over and plays, and does not go on to the next song.
         own: bool,
     },
+    /// Close the open native context menu (`contextMenu/CLOSE`).
+    CloseContextMenu,
+    /// Toggle the play queue sidebar (`view/TOGGLE_PLAY_QUEUE_VISIBILITY`).
+    ToggleQueue,
+    /// Toggle windowed Now Playing fullscreen (`view/TOGGLE_NOW_PLAYING_FULLSCREEN`).
+    ToggleNowPlayingFullscreen,
+    /// Update Autoplay setting (`settings/TOGGLE_AUTOPLAY`).
+    SetAutoplay(bool),
+    /// Update Loudness Normalization setting (`settings/TOGGLE_NORMALIZATION`).
+    SetNormalization(bool),
+    /// Update Explicit Content setting (`settings/SET_EXPLICIT_CONTENT_TOGGLE`).
+    SetExplicit(bool),
+    /// Update Force Volume setting (`player/SET_FORCE_VOLUME`).
+    SetForceVolume(bool),
 }
 
 /// An address that may carry the user's key for their own server

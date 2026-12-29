@@ -311,7 +311,14 @@ pub(super) fn paint_cover_with_thumbnail(
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let corner = CornerRadius::same(radius.clamp(0.0, 255.0).round() as u8);
+    let round = radius >= rect.width() / 2.0 - 0.5;
+    let effective_radius =
+        if !round && crate::native_theme::active().is_some_and(|nt| nt.corners.card <= 0.5) {
+            0.0
+        } else {
+            radius
+        };
+    let corner = CornerRadius::same(effective_radius.clamp(0.0, 255.0).round() as u8);
     // A blur is in points in the theme and in the copy's pixels in its
     // name: the same copy serves every cover blurred alike at this scale.
     let scaled = sources
@@ -496,7 +503,14 @@ pub fn playing_cover(
     // `filter` (colours, blur) on the copy drawn.
     let radius = style.and_then(|s| s.radius).unwrap_or(radius);
     if let Some(style) = style {
-        let corner = CornerRadius::same(radius.clamp(0.0, 255.0).round() as u8);
+        let round = radius >= rect.width() / 2.0 - 0.5;
+        let effective_radius =
+            if !round && crate::native_theme::active().is_some_and(|nt| nt.corners.card <= 0.5) {
+                0.0
+            } else {
+                radius
+            };
+        let corner = CornerRadius::same(effective_radius.clamp(0.0, 255.0).round() as u8);
         for shadow in &style.shadows {
             ui.painter()
                 .add(super::plugin_dom::outer_shadow_shape(rect, corner, *shadow));
@@ -888,6 +902,33 @@ pub(crate) fn menu_row_tinted(
     close: bool,
     tint: Option<Color32>,
 ) -> (egui::Response, bool) {
+    menu_row_tinted_with_pad(
+        ui,
+        palette,
+        icon,
+        label,
+        enabled,
+        highlighted,
+        close,
+        tint,
+        0.0,
+    )
+}
+
+/// [`menu_row_tinted`] with optional extra leading indent (e.g. for a custom
+/// plugin SVG icon drawn at the row's left edge).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn menu_row_tinted_with_pad(
+    ui: &mut Ui,
+    palette: &Palette,
+    icon: Option<Icon>,
+    label: &str,
+    enabled: bool,
+    highlighted: bool,
+    close: bool,
+    tint: Option<Color32>,
+    leading_pad: f32,
+) -> (egui::Response, bool) {
     // The words a plugin wrote over the row's DOM label (a translation);
     // the DOM keeps the native label.
     let native = label;
@@ -902,7 +943,8 @@ pub(crate) fn menu_row_tinted(
         )
         .size()
         .x
-        + 24.0;
+        + 24.0
+        + leading_pad;
     let width = menu_row_width(ui, need);
     let (rect, response) = ui.allocate_exact_size(
         vec2(width, MENU_ITEM_HEIGHT),
@@ -916,7 +958,7 @@ pub(crate) fn menu_row_tinted(
         // A theme's rules for the row (`._actionItem_ { background;
         // border-radius }`, its `:hover`, `_actionTextInner_ { color }`).
         let themed = super::plugin_dom::next_menu_row_style();
-        let mut corner = CornerRadius::same(9);
+        let mut corner = native_button_radius(9);
         if let Some(radius) = themed.and_then(|s| s.radius) {
             corner = CornerRadius::same(radius.clamp(0.0, 255.0).round() as u8);
         }
@@ -938,7 +980,7 @@ pub(crate) fn menu_row_tinted(
         };
         // TIDAL's menus are text only.
         let _ = icon;
-        let x = rect.left() + 12.0;
+        let x = rect.left() + 12.0 + leading_pad;
         // A playlist can be named a paragraph; the label ends at the menu's
         // edge instead of running past it.
         let galley = crate::bidi::layout(
@@ -1216,16 +1258,89 @@ pub fn menu_separator(ui: &mut Ui, palette: &Palette) {
 
 /// The popup menu of `button`: where a plugin or theme places the open
 /// menu's box ([`super::plugin_dom::menu_box_place`]), else under the
-/// button as egui lays it.
+/// button as egui lays it. Anchors are clamped to the viewport with flip
+/// alternatives so async plugin entries never clip off the screen.
 pub fn menu_popup(button: &egui::Response) -> egui::Popup<'_> {
     let popup = egui::Popup::menu(button);
     match super::plugin_dom::menu_box_place(button.rect) {
-        Some(at) => popup
-            .anchor(at)
-            .align(egui::RectAlign::BOTTOM_START)
-            .align_alternatives(&[]),
+        Some(at) => {
+            let bounds = button.ctx.content_rect().shrink(4.0);
+            let pos = if bounds.is_positive() {
+                pos2(
+                    at.min.x.clamp(bounds.left(), bounds.right()),
+                    at.min.y.clamp(bounds.top(), bounds.bottom()),
+                )
+            } else {
+                at.min
+            };
+            popup
+                .anchor(Rect::from_min_size(pos, Vec2::ZERO))
+                .align(egui::RectAlign::BOTTOM_START)
+                .align_alternatives(&[
+                    egui::RectAlign::TOP_START,
+                    egui::RectAlign::BOTTOM_END,
+                    egui::RectAlign::TOP_END,
+                ])
+        }
         None => popup,
     }
+}
+
+/// Paints a native-themed card, modal, or popover background into a
+/// pre-reserved painter slot (`ShapeIdx`) so GPU frosted-glass backdrop,
+/// fill, shadow, and stroke render behind children whose final height was
+/// not known upfront.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_native_region_into(
+    ui: &Ui,
+    slot: egui::layers::ShapeIdx,
+    rect: Rect,
+    corners: CornerRadius,
+    kind: crate::native_theme::RegionKind,
+    nt: &crate::native_theme::ResolvedTheme,
+    fallback_fill: Color32,
+    fallback_stroke: Stroke,
+    shadow: egui::epaint::Shadow,
+) {
+    let reg = nt.region(kind);
+    let mut shapes = Vec::with_capacity(4);
+    let gpu_glass = reg.backdrop.is_some() && super::backdrop::available();
+    if shadow != egui::epaint::Shadow::NONE && (!reg.has_fill || reg.fill.a() >= 200 || !gpu_glass)
+    {
+        shapes.push(egui::Shape::from(shadow.as_shape(rect, corners)));
+    }
+    let painted_region = if reg.has_fill {
+        if let (true, Some(bd)) = (gpu_glass, reg.backdrop.as_ref())
+            && let Some(cb) = super::backdrop::shape(rect, corners, bd, ui.painter().opacity())
+        {
+            shapes.push(cb);
+        }
+        let fill = if reg.has_glass && !gpu_glass {
+            let [r, g, b, a] = reg.fill.to_srgba_unmultiplied();
+            Color32::from_rgba_unmultiplied(r, g, b, a.max(235))
+        } else {
+            reg.fill
+        };
+        if fill.a() > 0 {
+            shapes.push(egui::Shape::rect_filled(rect, corners, fill));
+        }
+        true
+    } else {
+        if fallback_fill.a() > 0 {
+            shapes.push(egui::Shape::rect_filled(rect, corners, fallback_fill));
+        }
+        false
+    };
+    let stroke = crate::native_theme::paint::region_stroke(nt).unwrap_or(fallback_stroke);
+    if stroke.width > 0.0 && stroke.color.a() > 0 && (painted_region || fallback_fill.a() > 0) {
+        shapes.push(egui::Shape::rect_stroke(
+            rect,
+            corners,
+            stroke,
+            egui::StrokeKind::Inside,
+        ));
+    }
+    ui.painter().set(slot, egui::Shape::Vec(shapes));
 }
 
 /// Show the popup menu of `button` only when the button was clicked or the
@@ -1271,6 +1386,30 @@ pub const MENU_INSET: i8 = 4;
 /// TIDAL's context menu: #2d2d2d, radius 12, 4 inside, a 0 4 20 black
 /// 30 % shadow, no border (the light theme keeps its own surface).
 pub fn menu_frame(palette: &Palette) -> egui::Frame {
+    if let Some(nt) = crate::native_theme::active() {
+        let radius = CornerRadius::same(nt.corners.popup.clamp(0.0, 255.0).round() as u8);
+        let stroke =
+            crate::native_theme::paint::region_stroke(&nt).unwrap_or_else(|| palette.menu_border());
+        let menu_reg = nt.region(crate::native_theme::RegionKind::Menu);
+        let fill = if menu_reg.has_fill {
+            crate::native_theme::resolve::composite_over(menu_reg.fill, nt.palette.window)
+        } else if nt.palette.dark && nt.palette.overlay != Palette::dark().overlay {
+            nt.palette.overlay
+        } else {
+            palette.menu_bg()
+        };
+        return egui::Frame::new()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(radius)
+            .inner_margin(egui::Margin::same(MENU_INSET))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 4],
+                blur: 20,
+                spread: 0,
+                color: Color32::from_black_alpha(77),
+            });
+    }
     let context_key = crate::luna::dom_anchors::keys::CONTEXT_MENU;
     let context_look = super::plugin_dom::anchor_look(context_key);
     let context_clear = context_look
@@ -2390,12 +2529,12 @@ fn classic_row_cells(
     } else {
         Color32::TRANSPARENT
     };
+    let row_radius = native_button_radius(6);
     if let Some(l) = list.as_deref() {
         let row_key = crate::luna::dom_anchors::keys::row(l, row.index);
-        super::plugin_dom::paint_part(ui, &row_key, rect, CornerRadius::same(6), row_fill);
+        super::plugin_dom::paint_part(ui, &row_key, rect, row_radius, row_fill);
     } else if row_fill.a() > 0 {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), row_fill);
+        ui.painter().rect_filled(rect, row_radius, row_fill);
     }
     // The row highlight also shows keyboard focus. Do not add an outline
     // when a mouse click gives the row focus for arrow-key navigation.
@@ -5433,7 +5572,11 @@ pub fn card(
             };
         }
         let image_rect = Rect::from_min_size(rect.min, vec2(width, cover_height.unwrap_or(width)));
-        let radius = if round { width / 2.0 } else { 2.0 };
+        let radius = if round {
+            width / 2.0
+        } else {
+            native_cover_radius(2.0)
+        };
         // What is painted over the cover follows it where a theme scales it;
         // the words below stay where the layout put them.
         let (drawn, drawn_radius) = paint_card_cover(
@@ -5597,6 +5740,17 @@ pub fn card(
             if shown.is_some_and(|s| !s.is_empty()) {
                 ui.painter().galley(pos, subtitle_galley, subtitle_ink);
             }
+            if let Some(i) = card_idx.filter(|_| super::plugin_dom::on()) {
+                let sub_key = crate::luna::dom_anchors::keys::card_subtitle(i);
+                let slot_pos = pos2(subtitle_rect.right() + 4.0, subtitle_rect.center().y);
+                super::plugin_slots::at(
+                    ui,
+                    &sub_key,
+                    crate::luna::dom::Position::Append,
+                    slot_pos,
+                    egui::Align2::LEFT_CENTER,
+                );
+            }
         }
         // The card's words as the app has them, where they were laid out.
         super::plugin_dom::card_words(
@@ -5694,12 +5848,51 @@ fn card_overlay_fill(card_key: Option<&str>) -> Option<Color32> {
     Some(fill)
 }
 
+/// Cover corner radius when a `NativeTheme` overrides card corners: sharp
+/// themes (`0px`) keep square covers, while default/rounded themes scale
+/// proportionally; stock TIDAL keeps `fallback` bit-identical.
+fn native_cover_radius(fallback: f32) -> f32 {
+    let Some(nt) = crate::native_theme::active() else {
+        return fallback;
+    };
+    if nt.corners.card <= 0.5 {
+        0.0
+    } else {
+        (nt.corners.card * 0.4).clamp(fallback, 10.0)
+    }
+}
+
 /// A theme's box behind a card (Meteor Night's glass, the cotton candy
 /// family's gradient cards), painted under it; its padding insets the
 /// cover and the words inside the same cell. Returns the card's content
 /// rect and width (the cell's own without a theme, and with Luna off).
 fn themed_card(ui: &Ui, rect: Rect, width: f32, artist: bool) -> (Rect, f32, Option<String>) {
-    let Some(key) = super::plugin_dom::grid_card(rect, artist) else {
+    let key = super::plugin_dom::grid_card(rect, artist);
+    if let Some(nt) = crate::native_theme::active() {
+        let reg = nt.region(crate::native_theme::RegionKind::Cards);
+        if reg.has_glass() || reg.has_fill || nt.border.is_some() {
+            let radius = CornerRadius::same(nt.corners.card.clamp(0.0, 255.0).round() as u8);
+            let painted = crate::native_theme::paint::paint_region_bg(
+                ui,
+                rect,
+                radius,
+                crate::native_theme::RegionKind::Cards,
+                &nt,
+            );
+            if !painted && let Some(stroke) = crate::native_theme::paint::region_stroke(&nt) {
+                ui.painter()
+                    .rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+            }
+            let inset = 8.0;
+            let inner = Rect::from_min_max(
+                rect.min + vec2(inset, inset),
+                pos2((rect.right() - inset).max(rect.left() + 1.0), rect.bottom()),
+            );
+            return (inner, inner.width().max(1.0), key);
+        }
+        return (rect, width, key);
+    }
+    let Some(key) = key else {
         return (rect, width, None);
     };
     let style = super::plugin_dom::grid_card_style(&key);
@@ -6137,12 +6330,25 @@ pub fn collection_card(
                 more: None,
             };
         }
-        let style = card_key
-            .as_deref()
-            .and_then(super::plugin_dom::grid_card_style);
-        let [pad_top, pad_right, pad_bottom, pad_left] = style.map_or([0.0; 4], |s| s.padding);
+        let native = crate::native_theme::active();
+        let native_card_box = native.as_deref().is_some_and(|nt| {
+            let reg = nt.region(crate::native_theme::RegionKind::Cards);
+            reg.has_glass() || reg.has_fill || nt.border.is_some()
+        });
+        let style = if native.is_some() {
+            None
+        } else {
+            card_key
+                .as_deref()
+                .and_then(super::plugin_dom::grid_card_style)
+        };
+        let [pad_top, pad_right, pad_bottom, pad_left] = if native_card_box {
+            [8.0; 4]
+        } else {
+            style.map_or([0.0; 4], |s| s.padding)
+        };
         let cell = rect;
-        let width = if style.is_some() {
+        let width = if native_card_box || style.is_some() {
             (cell.width() - pad_left - pad_right).max(1.0)
         } else {
             width
@@ -6179,7 +6385,22 @@ pub fn collection_card(
         if let Some(key) = &card_key {
             super::plugin_dom::grid_card_box(key, card_box);
         }
-        if let Some(key) = &card_key
+        if let Some(nt) = native.as_deref() {
+            if native_card_box {
+                let radius = CornerRadius::same(nt.corners.card.clamp(0.0, 255.0).round() as u8);
+                let painted = crate::native_theme::paint::paint_region_bg(
+                    ui,
+                    card_box,
+                    radius,
+                    crate::native_theme::RegionKind::Cards,
+                    nt,
+                );
+                if !painted && let Some(stroke) = crate::native_theme::paint::region_stroke(nt) {
+                    ui.painter()
+                        .rect_stroke(card_box, radius, stroke, egui::StrokeKind::Inside);
+                }
+            }
+        } else if let Some(key) = &card_key
             && (style.is_some()
                 || super::plugin_dom::anchor_look(key).is_some_and(|l| l.paints_box()))
         {
@@ -6193,7 +6414,11 @@ pub fn collection_card(
             pos2(card_box.right() - pad_right, card_box.bottom() - pad_bottom),
         );
         let image_rect = Rect::from_min_size(rect.min, Vec2::splat(width));
-        let radius = if circular { width / 2.0 } else { 3.0 };
+        let radius = if circular {
+            width / 2.0
+        } else {
+            native_cover_radius(3.0)
+        };
         let (drawn, _) = paint_card_cover(
             ui,
             &palette,
@@ -7714,15 +7939,13 @@ pub(super) fn horizontal_scroll_arrows(
             button.center(),
             vec2(28.0, (row.height() - 6.0).clamp(24.0, 32.0)),
         );
+        let pill_radius = native_button_radius(8);
         if response.hovered() {
             ui.painter()
-                .rect_filled(pill, CornerRadius::same(8), palette.surface_hover);
+                .rect_filled(pill, pill_radius, palette.surface_hover);
         } else if super::plugin_dom::page_see_through() {
-            ui.painter().rect_filled(
-                pill,
-                CornerRadius::same(8),
-                palette.window.gamma_multiply(0.55),
-            );
+            ui.painter()
+                .rect_filled(pill, pill_radius, palette.window.gamma_multiply(0.55));
         }
         theme::paint_icon(
             ui,
@@ -7957,10 +8180,11 @@ pub fn tidal_pill_as(
         crate::motion::tidal::PILL,
     );
     let (fill, text) = pill_colors(ui.visuals().dark_mode, hover, chosen);
+    let pill_radius = native_button_radius(20);
     let look = match key.filter(|key| super::plugin_dom::anchor_look(key).is_some()) {
-        Some(key) => super::plugin_dom::paint_part(ui, key, rect, CornerRadius::same(20), fill),
+        Some(key) => super::plugin_dom::paint_part(ui, key, rect, pill_radius, fill),
         None => {
-            ui.painter().rect_filled(rect, CornerRadius::same(20), fill);
+            ui.painter().rect_filled(rect, pill_radius, fill);
             None
         }
     };
@@ -7972,6 +8196,18 @@ pub fn tidal_pill_as(
     );
     theme::focus_ring(ui, &response);
     response
+}
+
+/// Button/pill corner radius respecting an active `NativeTheme`
+/// (`CornerStyle::Sharp` -> `CornerRadius::ZERO`).
+fn native_button_radius(fallback: u8) -> CornerRadius {
+    crate::native_theme::active().map_or(CornerRadius::same(fallback), |nt| {
+        if nt.corners.button <= 0.5 {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(nt.corners.button.clamp(0.0, f32::from(fallback)).round() as u8)
+        }
+    })
 }
 
 /// A pill's fill and label colour. Dark: a white tint with white text, white
@@ -8222,38 +8458,62 @@ pub(crate) fn search_field_in(
     ui.data_mut(|data| data.insert_temp(search_pill_id(id), rect));
     let has_focus = ui.memory(|memory| memory.has_focus(id));
     // A theme's rules for the pill (fill, corners, the typed text's colour).
-    let themed = search_field_style(palette, look);
-    let corner = themed
-        .and_then(|s| s.radius)
-        .map_or(height / 2.0, |r| r.clamp(0.0, height / 2.0));
+    let native = crate::native_theme::active();
+    let themed = if native.is_some() {
+        None
+    } else {
+        search_field_style(palette, look)
+    };
+    let corner = if let Some(nt) = native.as_deref() {
+        if nt.corners.button <= 0.5 {
+            0.0
+        } else if nt.corners.button < 10.0 {
+            nt.corners.button.clamp(0.0, height / 2.0)
+        } else {
+            height / 2.0
+        }
+    } else {
+        themed
+            .and_then(|s| s.radius)
+            .map_or(height / 2.0, |r| r.clamp(0.0, height / 2.0))
+    };
     // A fill the theme clears stays clear, as TIDAL's field does.
     let fill = themed
         .and_then(|s| s.fill)
         .unwrap_or_else(|| palette.chip());
-    match look {
-        SearchLook::Header => super::plugin_dom::paint_search_pill(ui, rect, corner, fill),
-        SearchLook::Pill => {
-            ui.painter().rect_filled(rect, corner, fill);
+    if let Some(nt) = native.as_deref() {
+        let corners = CornerRadius::same(corner.round() as u8);
+        ui.painter().rect_filled(rect, corners, fill);
+        if let Some(stroke) = crate::native_theme::paint::region_stroke(nt) {
+            ui.painter()
+                .rect_stroke(rect, corners, stroke, egui::StrokeKind::Inside);
         }
-        SearchLook::Own(field, input) => {
-            let corners = egui::CornerRadius::same(corner.round() as u8);
-            match super::plugin_dom::anchor_look(field) {
-                // The theme's whole box, over the native fill where it
-                // gives none.
-                Some(own) => super::plugin_dom::paint_look_with_fill(
-                    ui,
-                    field,
-                    &own,
-                    rect,
-                    corners,
-                    own.fill.unwrap_or(fill),
-                ),
-                None => {
-                    ui.painter().rect_filled(rect, corners, fill);
-                }
+    } else {
+        match look {
+            SearchLook::Header => super::plugin_dom::paint_search_pill(ui, rect, corner, fill),
+            SearchLook::Pill => {
+                ui.painter().rect_filled(rect, corner, fill);
             }
-            if super::plugin_dom::anchor_look(input).is_some_and(|l| l.paints_box()) {
-                super::plugin_dom::paint_anchor_box(ui, input, rect, corners);
+            SearchLook::Own(field, input) => {
+                let corners = egui::CornerRadius::same(corner.round() as u8);
+                match super::plugin_dom::anchor_look(field) {
+                    // The theme's whole box, over the native fill where it
+                    // gives none.
+                    Some(own) => super::plugin_dom::paint_look_with_fill(
+                        ui,
+                        field,
+                        &own,
+                        rect,
+                        corners,
+                        own.fill.unwrap_or(fill),
+                    ),
+                    None => {
+                        ui.painter().rect_filled(rect, corners, fill);
+                    }
+                }
+                if super::plugin_dom::anchor_look(input).is_some_and(|l| l.paints_box()) {
+                    super::plugin_dom::paint_anchor_box(ui, input, rect, corners);
+                }
             }
         }
     }
@@ -8713,6 +8973,14 @@ pub fn tidal_combo_style(ui: &mut Ui, palette: &Palette) {
         palette.surface_active
     };
     let fg = super::plugin_dom::readable_over(palette.text, surface, palette.panel);
+    let native = crate::native_theme::active();
+    let corner_radius = native.as_deref().map_or(CornerRadius::same(8), |nt| {
+        CornerRadius::same(nt.corners.button.clamp(0.0, 255.0).round() as u8)
+    });
+    let border_stroke = native
+        .as_deref()
+        .and_then(crate::native_theme::paint::region_stroke)
+        .unwrap_or(Stroke::NONE);
     let style = ui.style_mut();
     style.spacing.interact_size.y = 32.0;
     style.spacing.button_padding = vec2(12.0, 7.0);
@@ -8725,9 +8993,9 @@ pub fn tidal_combo_style(ui: &mut Ui, palette: &Palette) {
         (&mut widgets.open, hover),
     ] {
         look.weak_bg_fill = fill;
-        look.bg_stroke = Stroke::NONE;
+        look.bg_stroke = border_stroke;
         look.fg_stroke = Stroke::new(1.0, fg);
-        look.corner_radius = CornerRadius::same(8);
+        look.corner_radius = corner_radius;
         look.expansion = 0.0;
     }
 }
@@ -8750,6 +9018,14 @@ pub fn combo_chevron(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, 
 /// white panel in Light, transparent under custom Luna themes so their
 /// backdrop shows through.
 pub fn setting_card_fill(palette: &Palette) -> Color32 {
+    if let Some(nt) = crate::native_theme::active() {
+        let reg = nt.region(crate::native_theme::RegionKind::Cards);
+        return if reg.has_fill || reg.has_glass() {
+            reg.fill
+        } else {
+            nt.palette.panel
+        };
+    }
     if palette.tidal_dark() {
         Color32::from_rgb(14, 14, 16)
     } else if !palette.dark && !palette.themed {
@@ -8767,6 +9043,10 @@ pub const SETTING_ROW_PADDING: f32 = 16.0;
 /// The border of a settings card and the lines between its rows: TIDAL's
 /// #18181b on black.
 pub fn setting_card_line(palette: &Palette) -> Color32 {
+    if let Some(nt) = crate::native_theme::active() {
+        return crate::native_theme::paint::region_stroke(&nt)
+            .map_or(nt.palette.outline, |s| s.color);
+    }
     if palette.dark {
         Color32::from_rgb(24, 24, 27)
     } else {
@@ -8790,7 +9070,7 @@ pub fn labeled_field(
             ui.add_space(6.0);
             Frame::new()
                 .fill(palette.surface)
-                .corner_radius(CornerRadius::same(8))
+                .corner_radius(native_button_radius(8))
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     text_edit(
@@ -11284,5 +11564,28 @@ mod tests {
         assert_eq!(setting_card_fill(&dark), Color32::from_rgb(14, 14, 16));
         assert_eq!(setting_card_fill(&light), light.panel);
         assert_eq!(setting_card_fill(&themed_light), Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn native_button_radius_respects_sharp_corners_and_restores_default() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                crate::native_theme::clear();
+            }
+        }
+        let _guard = ResetGuard;
+        assert_eq!(native_button_radius(20), CornerRadius::same(20));
+        assert_eq!(native_button_radius(8), CornerRadius::same(8));
+
+        let mono = crate::native_theme::presets::by_id("builtin:monospace-terminal").unwrap();
+        let resolved = crate::native_theme::resolve(mono, true, 1).unwrap();
+        crate::native_theme::set(Some(std::sync::Arc::new(resolved)));
+        assert_eq!(native_button_radius(20), CornerRadius::ZERO);
+        assert_eq!(native_button_radius(8), CornerRadius::ZERO);
+        assert_eq!(native_button_radius(6), CornerRadius::ZERO);
+
+        crate::native_theme::clear();
+        assert_eq!(native_button_radius(20), CornerRadius::same(20));
     }
 }

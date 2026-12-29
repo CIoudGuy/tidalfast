@@ -17,6 +17,7 @@
 	const N = g.__canvas;
 	const WC = g.__webcodecs;
 	const M = (L.media = {});
+	const activeAnimations = new Set();
 	const inWorker = !!g.__lunaWorker;
 	const isHtmlImg = (v) => typeof g.HTMLImageElement === "function" && v instanceof g.HTMLImageElement;
 	const isHtmlCanvas = (v) => typeof g.HTMLCanvasElement === "function" && v instanceof g.HTMLCanvasElement;
@@ -3168,9 +3169,49 @@
 			return {};
 		}
 		decodeAudioData(buf, ok, fail) {
-			const err = domErr("Decoding audio is not supported.", "EncodingError");
-			if (fail) setTimeout(() => fail(err));
-			return Promise.reject(err);
+			const rejectWith = (msg) => {
+				const err = domErr(msg || "Unable to decode audio data.", "EncodingError");
+				if (typeof fail === "function") setTimeout(() => fail(err), 0);
+				return Promise.reject(err);
+			};
+			let bytes;
+			if (buf instanceof ArrayBuffer) {
+				bytes = new Uint8Array(buf);
+			} else if (ArrayBuffer.isView(buf)) {
+				bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+			} else {
+				return rejectWith("Failed to execute 'decodeAudioData': argument 1 is not an ArrayBuffer.");
+			}
+			if (bytes.byteLength === 0) {
+				return rejectWith("Unable to decode audio data: empty buffer.");
+			}
+			return L.callOpAsync("audio.decode", { data: L.b64enc(bytes) }).then(
+				(res) => {
+					if (!res || !Array.isArray(res.channels) || !(res.length > 0) || !(res.sampleRate > 0)) {
+						throw domErr("Unable to decode audio data.", "EncodingError");
+					}
+					const chCount = res.numberOfChannels || res.channels.length;
+					const out = new AudioBuffer({
+						numberOfChannels: chCount,
+						length: res.length,
+						sampleRate: res.sampleRate,
+					});
+					for (let c = 0; c < chCount && c < res.channels.length; c++) {
+						const raw = L.b64dec(res.channels[c]);
+						const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+						const dst = out.getChannelData(c);
+						const n = Math.min(dst.length, raw.byteLength >> 2);
+						for (let i = 0; i < n; i++) dst[i] = view.getFloat32(i * 4, true);
+					}
+					if (typeof ok === "function") setTimeout(() => ok(out), 0);
+					return out;
+				},
+				(rawErr) => {
+					const err = domErr(String(rawErr?.message ?? rawErr ?? "Unable to decode audio data."), "EncodingError");
+					if (typeof fail === "function") setTimeout(() => fail(err), 0);
+					throw err;
+				},
+			);
 		}
 	}
 	const activeAudioContexts = new Set();
@@ -3504,7 +3545,16 @@
 	// so unloading a plugin releases its mute without affecting others.
 	const mutedByPlugins = new Set();
 	const isMutedByPlugin = () => mutedByPlugins.size > 0;
+	let hostMutedForPlugin = false;
+	let userMutedBeforePlugin = false;
 	let scheduleSwap = () => {};
+	L.setPluginHostMute = (who, muted) => {
+		const id = who || "__anon";
+		const was = isMutedByPlugin();
+		if (muted) mutedByPlugins.add(id);
+		else mutedByPlugins.delete(id);
+		if (was !== isMutedByPlugin()) scheduleSwap();
+	};
 	Object.defineProperties(player, {
 		paused: { get: () => pstate.paused, configurable: true },
 		ended: { get: () => pstate.ended, configurable: true },
@@ -3565,6 +3615,13 @@
 				} catch {}
 			}
 		}
+		for (const anim of [...activeAnimations]) {
+			if (anim._owner === plugin) {
+				try {
+					anim.cancel();
+				} catch {}
+			}
+		}
 		if (mutedByPlugins.delete(plugin)) scheduleSwap();
 	};
 
@@ -3590,13 +3647,33 @@
 	let endedCount = 0; // plays of a plugin's own song to its end, as the engine counts
 	let queued = false;
 	const swapped = (el) => swap !== null && swap.el === el && swap.track === (lastTrack == null ? null : String(lastTrack));
+	const syncHostMute = () => {
+		const shouldMute = isMutedByPlugin() && swap === null;
+		if (shouldMute && !hostMutedForPlugin) {
+			hostMutedForPlugin = true;
+			userMutedBeforePlugin = !!pstate.muted;
+			try {
+				L.callOp("redux.dispatch", { type: "playbackControls/SET_MUTE", payload: true, plugin: null });
+			} catch {}
+		} else if (!shouldMute && hostMutedForPlugin) {
+			hostMutedForPlugin = false;
+			if (!userMutedBeforePlugin) {
+				try {
+					L.callOp("redux.dispatch", { type: "playbackControls/SET_MUTE", payload: false, plugin: null });
+				} catch {}
+			}
+		}
+	};
 	const check = () => {
 		queued = false;
 		const el = lastSrc?.getAttribute("src") ? lastSrc : null;
 		const track = lastTrack == null ? null : String(lastTrack);
 		const mutedNow = isMutedByPlugin();
 		const want = (mutedNow || el?._own) && el && track && /^\d+$/.test(track) && el._srcTrack === track ? { el, track, src: el.getAttribute("src"), failed: false, own: !!el._own && !mutedNow } : null;
-		if (want?.el === swap?.el && want?.track === swap?.track && want?.src === swap?.src && want?.own === swap?.own) return;
+		if (want?.el === swap?.el && want?.track === swap?.track && want?.src === swap?.src && want?.own === swap?.own) {
+			syncHostMute();
+			return;
+		}
 		const prev = swap;
 		swap = want;
 		try {
@@ -3610,6 +3687,7 @@
 				want.el.dispatchEvent(new Event("error"));
 			}
 		}
+		syncHostMute();
 	};
 	scheduleSwap = () => {
 		if (queued) return;
@@ -4281,5 +4359,247 @@
 		g.EncodedAudioChunk ??= EncodedAudioChunk;
 		g.AudioData ??= AudioData;
 		g.AudioDecoder ??= AudioDecoder;
+	}
+
+	// ---------------------------------------------------------------- WAAPI
+	// Lightweight Web Animations API (`Element.prototype.animate`, `Animation`,
+	// `KeyframeEffect`, `document.getAnimations()` / `element.getAnimations()`)
+	// so plugins like Radiant Lyrics and Optimizer can inspect, pause, finish,
+	// or cancel animations without silent no-op stubs.
+	if (!inWorker && typeof g.Element === "function" && typeof g.Document === "function") {
+		const elAnimations = new WeakMap();
+		const toCssProp = (k) => (k.startsWith("--") ? k : k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`));
+		const normalizeKeyframes = (kf) => {
+			if (!kf) return [];
+			if (Array.isArray(kf)) return kf.filter((x) => x && typeof x === "object").map((x) => ({ ...x }));
+			if (typeof kf === "object") {
+				const entries = Object.entries(kf).filter(([k]) => !["offset", "easing", "composite"].includes(k));
+				const len = Math.max(1, ...entries.map(([, v]) => (Array.isArray(v) ? v.length : 1)));
+				const out = Array.from({ length: len }, () => ({}));
+				for (const [k, v] of entries) {
+					if (Array.isArray(v)) v.forEach((val, i) => (out[i][k] = val));
+					else out[len - 1][k] = v;
+				}
+				return out;
+			}
+			return [];
+		};
+		const normalizeTiming = (opts) => {
+			const o = typeof opts === "number" ? { duration: opts } : (opts && typeof opts === "object" ? opts : {});
+			const duration = typeof o.duration === "number" && Number.isFinite(o.duration) ? Math.max(0, o.duration) : 0;
+			const delay = typeof o.delay === "number" && Number.isFinite(o.delay) ? o.delay : 0;
+			const endDelay = typeof o.endDelay === "number" && Number.isFinite(o.endDelay) ? o.endDelay : 0;
+			const iterations = o.iterations === Infinity ? Infinity : typeof o.iterations === "number" && Number.isFinite(o.iterations) ? Math.max(0, o.iterations) : 1;
+			return {
+				id: typeof o.id === "string" ? o.id : "",
+				delay,
+				endDelay,
+				fill: o.fill ?? "none",
+				iterationStart: Number(o.iterationStart) || 0,
+				iterations,
+				duration,
+				direction: o.direction ?? "normal",
+				easing: o.easing ?? "linear",
+				composite: o.composite ?? "replace",
+			};
+		};
+		const applyFrame = (target, frame) => {
+			if (!target?.style || !frame) return;
+			for (const [k, v] of Object.entries(frame)) {
+				if (k === "offset" || k === "easing" || k === "composite" || v === undefined || v === null) continue;
+				target.style.setProperty(toCssProp(k), String(v));
+			}
+		};
+		class KeyframeEffect {
+			constructor(target, keyframes, options) {
+				if (target instanceof KeyframeEffect) {
+					this.target = target.target;
+					this._keyframes = target._keyframes.map((f) => ({ ...f }));
+					this._timing = { ...target._timing };
+					this.pseudoElement = target.pseudoElement;
+					this.composite = target.composite;
+				} else {
+					this.target = target ?? null;
+					this._keyframes = normalizeKeyframes(keyframes);
+					this._timing = normalizeTiming(options);
+					this.pseudoElement = options?.pseudoElement ?? null;
+					this.composite = this._timing.composite;
+				}
+			}
+			getKeyframes() {
+				return this._keyframes.map((f) => ({ ...f }));
+			}
+			setKeyframes(kf) {
+				this._keyframes = normalizeKeyframes(kf);
+			}
+			getTiming() {
+				return { ...this._timing };
+			}
+			getComputedTiming() {
+				const t = this._timing;
+				const activeDuration = t.iterations === Infinity ? Infinity : t.duration * t.iterations;
+				return { ...t, activeDuration, endTime: t.delay + activeDuration + t.endDelay };
+			}
+			updateTiming(patch = {}) {
+				if (patch && typeof patch === "object") Object.assign(this._timing, patch);
+			}
+		}
+		const timeline = {
+			get currentTime() {
+				return g.performance.now();
+			},
+		};
+		class Animation extends g.EventTarget {
+			constructor(effect = null, tl = timeline) {
+				super();
+				this.effect = effect;
+				this.timeline = tl ?? timeline;
+				this.id = effect?._timing?.id ?? "";
+				this.playbackRate = 1;
+				this.pending = false;
+				this.replaceState = "active";
+				this.playState = "idle";
+				this.startTime = null;
+				this.currentTime = null;
+				this.onfinish = null;
+				this.oncancel = null;
+				this.onremove = null;
+				this._timer = null;
+				this._owner = L.pluginFromStack?.() ?? L.running ?? null;
+				this._resetPromises();
+			}
+			_resetPromises() {
+				this.ready = Promise.resolve(this);
+				this.finished = new Promise((res, rej) => {
+					this._resolveFinished = res;
+					this._rejectFinished = rej;
+				});
+				// Prevent unhandled rejection noise when caller ignores `.finished` on cancel().
+				this.finished.catch(() => {});
+			}
+			_register() {
+				activeAnimations.add(this);
+				const target = this.effect?.target;
+				if (target) {
+					let list = elAnimations.get(target);
+					if (!list) elAnimations.set(target, (list = new Set()));
+					list.add(this);
+				}
+			}
+			_unregister() {
+				activeAnimations.delete(this);
+				const target = this.effect?.target;
+				if (target) elAnimations.get(target)?.delete(this);
+			}
+			_clearTimer() {
+				if (this._timer !== null) {
+					clearTimeout(this._timer);
+					this._timer = null;
+				}
+			}
+			_finalFrame() {
+				const kfs = this.effect?._keyframes ?? [];
+				if (kfs.length === 0) return null;
+				const dir = this.effect?._timing?.direction ?? "normal";
+				const rev = this.playbackRate < 0 || dir === "reverse";
+				return rev ? kfs[0] : kfs[kfs.length - 1];
+			}
+			play() {
+				if (this.playState === "running") return;
+				this._clearTimer();
+				if (this.playState === "idle" || this.playState === "finished") {
+					this._resetPromises();
+					this.currentTime = 0;
+				}
+				this.playState = "running";
+				this.startTime = timeline.currentTime - (this.currentTime ?? 0);
+				this._register();
+				const kfs = this.effect?._keyframes ?? [];
+				const timing = this.effect?._timing ?? normalizeTiming(0);
+				if (kfs.length > 0 && (timing.fill === "backwards" || timing.fill === "both")) {
+					applyFrame(this.effect.target, kfs[0]);
+				}
+				if (timing.iterations !== Infinity) {
+					const totalMs = Math.max(0, (timing.delay + timing.duration * timing.iterations + timing.endDelay) / Math.max(0.001, Math.abs(this.playbackRate)));
+					const remaining = Math.max(0, totalMs - (this.currentTime ?? 0));
+					this._timer = setTimeout(() => {
+						this._timer = null;
+						if (this.playState === "running") this.finish();
+					}, Math.min(remaining, 2147483647));
+				}
+			}
+			pause() {
+				if (this.playState === "paused") return;
+				this._clearTimer();
+				if (this.startTime !== null) this.currentTime = (timeline.currentTime - this.startTime) * this.playbackRate;
+				this.playState = "paused";
+			}
+			finish() {
+				this._clearTimer();
+				const timing = this.effect?._timing ?? normalizeTiming(0);
+				if (timing.fill === "forwards" || timing.fill === "both") {
+					applyFrame(this.effect?.target, this._finalFrame());
+				}
+				this.currentTime = timing.iterations === Infinity ? 0 : timing.duration * timing.iterations;
+				this.playState = "finished";
+				if (timing.fill !== "forwards" && timing.fill !== "both") this._unregister();
+				this._resolveFinished?.(this);
+				const ev = Object.assign(new g.Event("finish"), { currentTime: this.currentTime, timelineTime: timeline.currentTime });
+				this.onfinish?.(ev);
+				this.dispatchEvent(ev);
+			}
+			cancel() {
+				if (this.playState === "idle") return;
+				this._clearTimer();
+				this.playState = "idle";
+				this.startTime = null;
+				this.currentTime = null;
+				this._unregister();
+				this._rejectFinished?.(domErr("The user aborted a request.", "AbortError"));
+				const ev = Object.assign(new g.Event("cancel"), { currentTime: null, timelineTime: timeline.currentTime });
+				this.oncancel?.(ev);
+				this.dispatchEvent(ev);
+			}
+			reverse() {
+				this.playbackRate = -this.playbackRate;
+				this.play();
+			}
+			updatePlaybackRate(rate) {
+				if (typeof rate === "number" && Number.isFinite(rate)) this.playbackRate = rate;
+			}
+			commitStyles() {
+				applyFrame(this.effect?.target, this._finalFrame());
+			}
+			persist() {
+				this.replaceState = "persisted";
+			}
+		}
+		g.KeyframeEffect ??= KeyframeEffect;
+		g.Animation ??= Animation;
+		Object.defineProperty(g.Document.prototype, "timeline", {
+			get() {
+				return timeline;
+			},
+			configurable: true,
+		});
+		g.Element.prototype.animate = function animate(keyframes, options) {
+			const effect = new KeyframeEffect(this, keyframes, options);
+			const anim = new Animation(effect, timeline);
+			anim.play();
+			return anim;
+		};
+		g.Element.prototype.getAnimations = function getAnimations(opts) {
+			const subtree = !!opts?.subtree;
+			if (!subtree) return [...(elAnimations.get(this) ?? [])].filter((a) => a.playState !== "idle");
+			const out = [];
+			for (const anim of activeAnimations) {
+				const t = anim.effect?.target;
+				if (anim.playState !== "idle" && t && (t === this || this.contains?.(t))) out.push(anim);
+			}
+			return out;
+		};
+		g.Document.prototype.getAnimations = function getAnimations() {
+			return [...activeAnimations].filter((a) => a.playState !== "idle");
+		};
 	}
 })();

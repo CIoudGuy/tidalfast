@@ -47,7 +47,10 @@
 					// the emit waits for all of them, so a slow listener does
 					// not hold back the next plugin's.
 					setup(async (value, onErr, onlyPlugin) => {
-						const fail = (err) => (onErr ? onErr(err) : L.reportError(err));
+						const fail = (err) => {
+							if (typeof listenerError === "function") listenerError("emitter", onErr ?? L.reportError)(err);
+							else (onErr ? onErr(err) : L.reportError(err));
+						};
 						const pending = [];
 						for (const l of listeners) {
 							if (onlyPlugin !== undefined && owners.get(l) !== onlyPlugin) continue;
@@ -240,7 +243,7 @@
 	};
 	function intercept(actionTypes, unloadsSet, cb, once) {
 		const types = Array.isArray(actionTypes) ? actionTypes : [actionTypes];
-		const plugin = emitterSetup > 0 ? undefined : L.pluginFromStack();
+		const plugin = emitterSetup > 0 ? undefined : L.currentPlugin();
 		const wrapped = once
 			? (payload, type, onlyPlugin) => {
 					unIntercept();
@@ -1126,6 +1129,11 @@
 				const p = (async () => {
 					const info = await hostGet("host.playback_info", { id: String(this.id), quality: q, plugin: owner });
 					if (!info) return undefined;
+					if (info.manifestMimeType === "application/vnd.tidal.bts" && typeof info.manifest === "string") {
+						try {
+							info.manifest = JSON.parse(L.utf8dec(L.b64dec(info.manifest)));
+						} catch {}
+					}
 					if (info.audioQuality) this.cache.actualAudioQuality = info.audioQuality;
 					rememberInfoFormat(this, q, info);
 					return info;
@@ -1199,7 +1207,7 @@
 			let best;
 			for await (const track of TidalApi.isrc(isrc)) {
 				const maxTrackQuality = Quality.max(...Quality.fromMetaTags(track.attributes.mediaTags));
-				if (maxTrackQuality > (best?.bestQuality ?? Quality.Lowest)) {
+				if (!best || maxTrackQuality > best.bestQuality) {
 					best = (await MediaItem.fromId(track.id)) ?? best;
 					if ((best?.bestQuality ?? Quality.Lowest) >= Quality.Max) return best;
 				}
@@ -1261,6 +1269,7 @@
 		async *isrcs() {
 			if (this.contentType !== "track") return;
 			const seen = new Set();
+			if (!this.tidalItem.isrc) await this.fetchTidalMediaItem().catch(() => {});
 			if (this.tidalItem.isrc) {
 				seen.add(this.tidalItem.isrc);
 				yield this.tidalItem.isrc;
@@ -1272,12 +1281,15 @@
 			}
 		}
 		async copyright() {
-			if (!this.tidalItem.copyright) await this.fetchTidalMediaItem();
-			return this.tidalItem.copyright ?? undefined;
+			if (this.tidalItem.copyright == null) await this.fetchTidalMediaItem().catch(() => {});
+			if (this.tidalItem.copyright) return this.tidalItem.copyright;
+			const album = await this.album().catch(() => undefined);
+			return album?.tidalAlbum?.copyright ?? undefined;
 		}
 		async bpm() {
-			if (!this.tidalItem.bpm) await this.fetchTidalMediaItem();
-			return this.tidalItem.bpm ?? undefined;
+			if (this.tidalItem.bpm == null) await this.fetchTidalMediaItem().catch(() => {});
+			const n = Number(this.tidalItem.bpm);
+			return Number.isFinite(n) && n > 0 ? n : undefined;
 		}
 		get trackNumber() {
 			return this.tidalItem.trackNumber;
@@ -1352,12 +1364,12 @@
 		async fileExtension(audioQuality) {
 			const info = await this.playbackInfo(audioQuality);
 			if (!info) throw new Error(`Track ${this.id} is not available`);
-			switch (info.manifestMimeType) {
-				case "application/dash+xml":
-					return "m4a";
-				case "application/vnd.tidal.bts":
-					return "flac";
-			}
+			const mime = String(info.stream?.mimeType ?? info.manifest?.mimeType ?? "").toLowerCase();
+			const codec = String(info.stream?.codec ?? info.manifest?.codecs ?? "").toLowerCase();
+			if (mime.includes("flac") && !mime.includes("mp4")) return "flac";
+			if (info.manifestMimeType === "application/dash+xml" || mime.includes("mp4") || codec.startsWith("mp4a") || codec.startsWith("aac")) return "m4a";
+			if (info.manifestMimeType === "application/vnd.tidal.bts") return "flac";
+			return audioQuality === "LOW" || audioQuality === "HIGH" ? "m4a" : "flac";
 		}
 		// The stream's format, as Luna's MediaItem reads it from TIDAL's
 		// manifest: { audioQuality, bitDepth, sampleRate, codec, bitrate,
@@ -1812,16 +1824,43 @@
 			if (this._element !== undefined) this._element.innerText = this._text;
 			this._sync(this._text);
 		}
-		// What the native menu draws of the element: the text, the text colour
-		// and whether the plugin hid it (`style.color`, `display: none`,
-		// `visibility: hidden`, `hidden`); the rest of its style is not
-		// drawn (the entries are the app's own rows).
+		// What the native menu draws of the element: text, colour, visibility,
+		// disabled state, optional inline SVG icon, and optional progress fill.
 		_look() {
 			const el = this._element;
+			const parent = el?.parentElement;
 			const st = el?.style;
+			const pst = parent?.style;
 			const color = typeof st?.color === "string" && st.color.trim() !== "" ? st.color.trim() : null;
-			const hidden = !!el && (st?.display === "none" || st?.visibility === "hidden" || el.hidden === true || el.parentElement?.style?.display === "none");
-			return { color, hidden };
+			const hidden = !!el && (st?.display === "none" || st?.visibility === "hidden" || el.hidden === true || pst?.display === "none");
+			const op = st?.opacity !== undefined && st.opacity !== "" ? Number(st.opacity) : NaN;
+			const disabled = !!el && (el.disabled === true || el.getAttribute?.("aria-disabled") === "true" || parent?.disabled === true || parent?.getAttribute?.("aria-disabled") === "true" || st?.pointerEvents === "none" || pst?.pointerEvents === "none" || (Number.isFinite(op) && op > 0 && op <= 0.55));
+			const svgEl = el?.querySelector?.("svg") ?? parent?.querySelector?.("svg") ?? null;
+			const rawSvg = typeof svgEl?.outerHTML === "string" && svgEl.outerHTML.includes("<svg") ? svgEl.outerHTML.slice(0, 16384) : null;
+			let progress = typeof this._progress === "number" && Number.isFinite(this._progress) ? Math.max(0, Math.min(1, this._progress)) : null;
+			if (progress === null && el) {
+				const attr = el.getAttribute?.("data-progress") ?? parent?.getAttribute?.("data-progress");
+				if (attr !== null && attr !== undefined && attr !== "") {
+					const n = Number(attr);
+					if (Number.isFinite(n)) progress = Math.max(0, Math.min(1, n > 1 ? n / 100 : n));
+				}
+			}
+			if (progress === null && el) {
+				const progEl = el.querySelector?.("progress") ?? parent?.querySelector?.("progress");
+				if (progEl) {
+					const v = Number(progEl.value), m = Number(progEl.max) || 1;
+					if (Number.isFinite(v) && m > 0) progress = Math.max(0, Math.min(1, v / m));
+				}
+			}
+			if (progress === null && el) {
+				const bg = String(st?.backgroundImage || st?.background || pst?.backgroundImage || pst?.background || "");
+				const gm = /linear-gradient\([^)]*?(\d+(?:\.\d+)?)%/i.exec(bg);
+				if (gm) {
+					const pct = Number(gm[1]);
+					if (Number.isFinite(pct) && pct >= 0 && pct <= 100) progress = pct / 100;
+				}
+			}
+			return { color, hidden, disabled, iconSvg: rawSvg, progress };
 		}
 		// What the native menu shows for this button: its text, which the plugin
 		// may also have changed on the element itself.
@@ -1829,7 +1868,7 @@
 			const s = shown.find((x) => x.id === this.id);
 			if (!s) return;
 			const look = this._look();
-			if (s.text === text && s.color === look.color && s.hidden === look.hidden) return;
+			if (s.text === text && s.color === look.color && s.hidden === look.hidden && s.disabled === look.disabled && s.iconSvg === look.iconSvg && s.progress === look.progress) return;
 			s.text = text;
 			Object.assign(s, look);
 			callOp("context_menu.items", { items: shown });
@@ -1873,13 +1912,19 @@
 		}
 		onClick(cb) {
 			this._onClick = cb;
+			if (this._element !== undefined) {
+				this._element.onclick = (ev) => {
+					ev?.preventDefault?.();
+					this._onClick?.(ev);
+				};
+			}
 		}
 	}
 	class ContextMenu {
 		static trace = libTrace.withSource(".ContextMenu").trace;
 		static buttons = new Set();
 		static addButton(u) {
-			const b = new ContextMenuButton(L.pluginFromStack());
+			const b = new ContextMenuButton(L.currentPlugin());
 			ContextMenu.buttons.add(b);
 			menuButtons.set(b.id, b);
 			u?.add(() => {
@@ -1889,15 +1934,10 @@
 			return b;
 		}
 		static async getCurrent() {
-			// The native menu is a real node of the document once it is
-			// drawn (a frame or two after it opens); a detached stand-in
-			// serves plugins until then.
-			const real = () => document.querySelector('[data-test="contextmenu"]');
-			let el = real();
-			for (let i = 0; !el && ContextMenu._current && i < 8; i++) {
-				await new Promise((resolve) => L.internalTimeout(resolve, 40));
-				el = real();
-			}
+			// Return the real native menu immediately when mounted, otherwise
+			// return the active detached menu (whose children are adopted via
+			// MutationObserver as soon as `[data-test="contextmenu"]` mounts).
+			const el = document.querySelector('[data-test="contextmenu"]');
 			if (el) {
 				adoptMenuChildren(ContextMenu._current, el);
 				ContextMenu._current = el;
@@ -1919,6 +1959,11 @@
 			intercept("contextMenu/OPEN_MULTI_MEDIA_ITEM", unloads, async (items) => {
 				const contextMenu = await ContextMenu.getCurrent();
 				if (contextMenu) onMediaItem({ mediaCollection: MediaItems.fromIds(items.ids), contextMenu }, ContextMenu.trace.err.withContext("onMediaItem"));
+			});
+			intercept("contextMenu/OPEN_PLAYLIST_ITEM_MULTI_SELECT", unloads, async (items) => {
+				const contextMenu = await ContextMenu.getCurrent();
+				const rawIds = items?.ids ?? items?.mediaItemIds ?? (Array.isArray(items?.items) ? items.items.map((x) => x?.id ?? x?.mediaItemId ?? x) : []);
+				if (contextMenu && rawIds.length > 0) onMediaItem({ mediaCollection: MediaItems.fromIds(rawIds), contextMenu }, ContextMenu.trace.err.withContext("onMediaItem"));
 			});
 			ContextMenu.onOpen(unloads, async ({ event, contextMenu }) => {
 				if (event.type === "ALBUM") {
@@ -2192,7 +2237,30 @@
 			}
 			return (data?.data ?? []).flatMap(({ id, type, meta }) => (meta === undefined ? [] : [{ id, type, meta: { itemId: meta.itemId } }]));
 		},
-		lyrics: (id) => hostGet("host.lyrics", { id: String(id) }),
+		lyrics: async (id) => {
+			const tid = String(id);
+			const direct = await hostGet("host.lyrics", { id: tid });
+			if (direct) return direct;
+			try {
+				const cc = reduxStore.getState().session?.countryCode ?? "US";
+				const { data, response } = await TidalApi.openApi.GET("/tracks/{id}/relationships/lyrics", {
+					params: { path: { id: tid }, query: { countryCode: cc, include: ["lyrics"] } },
+				});
+				if (!response?.ok || !data) return undefined;
+				const inc = Array.isArray(data.included) ? data.included.find((x) => x?.type === "lyrics") : undefined;
+				const attr = inc?.attributes ?? data.data?.attributes;
+				if (!attr || (!attr.text && !attr.lrcText)) return undefined;
+				return {
+					trackId: Number(tid) || tid,
+					lyrics: String(attr.text ?? ""),
+					subtitles: String(attr.lrcText ?? ""),
+					isRightToLeft: String(attr.direction ?? "").toLowerCase() === "rtl",
+					lyricsProvider: attr.provider?.name ?? "TIDAL",
+				};
+			} catch {
+				return undefined;
+			}
+		},
 		playbackInfo: (id, q) => {
 			const owner = L.pluginFromStack() ?? L.running ?? null;
 			const playingId = reduxStore.getState().playbackControls?.playbackContext?.actualProductId;
@@ -2499,6 +2567,7 @@
 		console.error(`[${erroredPlugin.name}] Listener error in ${context}:`, err);
 		erroredPlugin.setLoadError(`${context}: ${err?.message ?? String(err)}`);
 	};
+	L.listenerError = listenerError;
 
 	const dashAudioCodecs = new Map(Object.entries({ mp4a: "AAC", "ac-3": "DD", "ec-3": "DD+", opus: "OPUS", dtsc: "DTS", alac: "ALAC", flac: "FLAC" }));
 	const parseDashDuration = (duration = "") => {
@@ -2759,7 +2828,7 @@
 		static _patchedProps = [];
 		static add(unloadsSet, imageIds, url) {
 			const ids = (Array.isArray(imageIds) ? imageIds : [imageIds]).filter((id) => typeof id === "string" && id.length > 0);
-			const override = { imageIds: ids.map((id) => id.toLowerCase()), url: String(url) };
+			const override = { imageIds: ids.map((id) => id.toLowerCase()), url: String(url), owner: L.currentPlugin() ?? null };
 			this._overrides.add(override);
 			this._update();
 			const remove = () => {
@@ -2921,9 +2990,20 @@
 		static version = new Signal(0);
 		static _changed() {
 			this.version._ = this.version._ + 1;
+			try {
+				const shortcuts = [...this.shortcuts.values()].map((s) => ({
+					id: String(s.id),
+					plugin: String(s._plugin ?? ""),
+					label: String(s.label),
+					keys: s.keys.join(", "),
+					enabled: !!s.enabled,
+				}));
+				callOp("shortcuts.sync", { shortcuts });
+			} catch {}
 		}
-		constructor(options) {
+		constructor(options, plugin = "") {
 			this.options = options;
+			this._plugin = plugin;
 			this.defaultKeys = (Array.isArray(options.keys) ? options.keys : [options.keys]).map(Shortcut.normalize);
 		}
 		get id() {
@@ -2963,7 +3043,8 @@
 			}
 		}
 		static register(unloadsSet, options) {
-			const shortcut = new Shortcut(options);
+			const owner = L.pluginFromStack?.() ?? L.running ?? "";
+			const shortcut = new Shortcut(options, owner);
 			this.shortcuts.set(options.id, shortcut);
 			scSyncListener();
 			this._changed();
@@ -3116,12 +3197,23 @@
 		static _storage = core.ReactiveStore.getPluginStorage("@luna/lib.AudioCache", { limitBytes: 0 });
 		static async url(trackId) {
 			const info = await lib.getPlaybackInfo(trackId, reduxStore.getState().settings?.quality?.streaming).catch(() => undefined);
-			if (info?.manifestMimeType === "application/vnd.tidal.bts") return info.manifest?.urls?.[0];
+			if (info?.manifestMimeType === "application/vnd.tidal.bts") {
+				if (typeof info.manifest === "string") {
+					try {
+						return JSON.parse(L.utf8dec(L.b64dec(info.manifest)))?.urls?.[0];
+					} catch {
+						return undefined;
+					}
+				}
+				return info.manifest?.urls?.[0];
+			}
 			return undefined;
 		}
 		static async status(trackId) {
 			const url = await this.url(trackId);
-			return url !== undefined ? nativeLib().audioCacheStatus(url) : undefined;
+			if (url === undefined) return undefined;
+			const s = await nativeLib().audioCacheStatus(url);
+			return s && (s.complete || (s.held ?? 0) > 0) ? s : undefined;
 		}
 		static async prefetch(trackId) {
 			const url = await this.url(trackId);
@@ -3152,6 +3244,17 @@
 		}
 	}
 
+	L.sweepImageOverrides = (plugin) => {
+		if (!plugin || ImageOverrides._overrides.size === 0) return;
+		let removed = false;
+		for (const o of [...ImageOverrides._overrides]) {
+			if (o.owner === plugin) {
+				ImageOverrides._overrides.delete(o);
+				removed = true;
+			}
+		}
+		if (removed) ImageOverrides._update();
+	};
 	const lib = {
 		unloads,
 		parseDasha,

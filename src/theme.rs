@@ -394,19 +394,45 @@ pub fn titlebar_inset(ctx: &egui::Context) -> f32 {
     }
 }
 
+static MONOSPACE_UI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Switches the app's UI font helpers to egui's monospace family when a
+/// native theme selects [`crate::native_theme::FontStyle::Monospace`].
+pub fn set_monospace_override(on: bool) {
+    MONOSPACE_UI.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the active native theme requests monospace typography across the UI.
+#[inline]
+pub fn monospace_override() -> bool {
+    MONOSPACE_UI.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn regular(size: f32) -> egui::FontId {
+    if monospace_override() {
+        return egui::FontId::monospace(size);
+    }
     fastframe_fonts::Weight::Regular.font_id(size)
 }
 
 pub fn medium(size: f32) -> egui::FontId {
+    if monospace_override() {
+        return egui::FontId::monospace(size);
+    }
     fastframe_fonts::Weight::Medium.font_id(size)
 }
 
 pub fn semibold(size: f32) -> egui::FontId {
+    if monospace_override() {
+        return egui::FontId::monospace(size);
+    }
     fastframe_fonts::Weight::SemiBold.font_id(size)
 }
 
 pub fn bold(size: f32) -> egui::FontId {
+    if monospace_override() {
+        return egui::FontId::monospace(size);
+    }
     fastframe_fonts::Weight::Bold.font_id(size)
 }
 
@@ -547,11 +573,16 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
 
     use egui::FontFamily::{Monospace, Proportional};
     use egui::{FontId, TextStyle};
+    let ui_family = if monospace_override() {
+        Monospace
+    } else {
+        Proportional
+    };
     style.text_styles = [
-        (TextStyle::Small, FontId::new(11.5, Proportional)),
-        (TextStyle::Body, FontId::new(14.0, Proportional)),
-        (TextStyle::Button, FontId::new(14.0, Proportional)),
-        (TextStyle::Heading, FontId::new(22.0, Proportional)),
+        (TextStyle::Small, FontId::new(11.5, ui_family.clone())),
+        (TextStyle::Body, FontId::new(14.0, ui_family.clone())),
+        (TextStyle::Button, FontId::new(14.0, ui_family.clone())),
+        (TextStyle::Heading, FontId::new(22.0, ui_family)),
         (TextStyle::Monospace, FontId::new(13.0, Monospace)),
     ]
     .into();
@@ -965,11 +996,24 @@ pub fn paint_icon(ui: &egui::Ui, icon: Icon, rect: egui::Rect, size: f32, color:
 
 /// Make keyboard focus visible without changing the control's layout.
 pub fn focus_ring(ui: &egui::Ui, response: &Response) {
+    focus_ring_radius(ui, response, 4.0);
+}
+
+/// Keyboard focus outline with a custom corner radius (for pill/round buttons).
+/// On unthemed TIDAL Dark/Light, draws a calm neutral ring instead of a loud
+/// neon cyan outline; custom themes keep their own selection stroke.
+pub fn focus_ring_radius(ui: &egui::Ui, response: &Response, radius: f32) {
     if response.has_focus() {
+        let mut stroke = ui.visuals().selection.stroke;
+        if stroke.color == Palette::dark().accent {
+            stroke = Stroke::new(1.5, Color32::from_white_alpha(115));
+        } else if stroke.color == Palette::light().accent {
+            stroke = Stroke::new(1.5, Color32::from_black_alpha(105));
+        }
         ui.painter().rect_stroke(
             response.rect.expand(2.0),
-            4.0,
-            ui.visuals().selection.stroke,
+            radius,
+            stroke,
             egui::StrokeKind::Outside,
         );
     }
@@ -1248,7 +1292,11 @@ pub fn pill_button_named(
             crate::motion::tidal::PILL_PRESS_SCALE,
         );
         let rect = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
-        let radius = rect.height() / 2.0;
+        let native = crate::native_theme::active();
+        let radius = match native.as_deref() {
+            Some(nt) if nt.corners.button <= 2.0 => nt.corners.button.max(0.0),
+            _ => rect.height() / 2.0,
+        };
         let fade = crate::motion::progress(
             ui.ctx(),
             response.id.with("fill"),
@@ -1277,7 +1325,11 @@ pub fn pill_button_named(
         let pos = rect.center() - galley.size() / 2.0;
         ui.painter().galley(pos, galley, color);
     }
-    focus_ring(ui, &response);
+    let focus_r = match crate::native_theme::active().as_deref() {
+        Some(nt) if nt.corners.button <= 2.0 => nt.corners.button.max(0.0) + 2.0,
+        _ => rect.height() / 2.0 + 2.0,
+    };
+    focus_ring_radius(ui, &response, focus_r);
     response
 }
 
@@ -1379,7 +1431,19 @@ fn soft_button_inner(
                 crate::motion::tidal::HOVER,
             )
         };
-        ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
+        let native = crate::native_theme::active();
+        let radius = match native.as_deref() {
+            Some(nt) if nt.corners.button <= 2.0 => nt.corners.button.max(0.0),
+            _ => rect.height() / 2.0,
+        };
+        ui.painter().rect_filled(rect, radius, fill);
+        if !active
+            && let Some(nt) = native.as_deref()
+            && let Some(stroke) = crate::native_theme::paint::region_stroke(nt)
+        {
+            ui.painter()
+                .rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+        }
         let mut x = rect.left() + padding.x;
         if let Some(icon) = icon {
             let icon = if dismiss.is_some() && hovered {

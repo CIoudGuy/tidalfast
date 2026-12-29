@@ -23,9 +23,10 @@
 //! ETags (a `304` costs no GitHub quota), refreshed when the page opens at
 //! most every few hours, and read by the UI as one cheap `Arc` snapshot.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -41,7 +42,7 @@ pub const RECENT_DAYS: i64 = 45;
 /// The most the New shelf shows.
 pub const SHELF_LEN: usize = 6;
 /// The head of a theme's CSS that is read for its manifest and colours.
-const CSS_HEAD: usize = 160 * 1024;
+const CSS_HEAD: usize = 512 * 1024;
 /// The largest GitHub API answer read.
 const MAX_JSON: usize = 16 * 1024 * 1024;
 
@@ -741,6 +742,9 @@ struct ThemeDates {
 struct Cache {
     version: u32,
     fetched_at: Option<i64>,
+    /// When the community theme CSS previews last finished (unix seconds).
+    #[serde(default)]
+    themes_fetched_at: Option<i64>,
     /// By API URL.
     releases: HashMap<String, Cached<ReleaseInfo>>,
     repos: HashMap<String, Cached<RepoInfo>>,
@@ -757,8 +761,9 @@ struct Cache {
 }
 
 /// 2: theme previews. 3: a cache from before the download counts were
-/// dropped is read as it is (its download totals are ignored).
-const CACHE_VERSION: u32 = 3;
+/// dropped is read as it is (its download totals are ignored). 4: native
+/// importer previews with per-region glass, flush-left chrome, and full bases.
+const CACHE_VERSION: u32 = 4;
 
 fn index_of(cache: &Cache) -> Index {
     let mut index = Index {
@@ -851,8 +856,21 @@ struct Shared {
     index: Arc<Index>,
     loaded: bool,
     loading: bool,
-    /// When the last attempt started (unix seconds).
+    /// When the last full attempt started (unix seconds).
     attempted: i64,
+    /// When the last fast theme-preview attempt started (unix seconds).
+    themes_attempted: i64,
+}
+
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic generation bumped every time the shared index changes.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+fn bump_generation() {
+    GENERATION.fetch_add(1, Ordering::Release);
 }
 
 fn shared() -> &'static Mutex<Shared> {
@@ -863,6 +881,7 @@ fn shared() -> &'static Mutex<Shared> {
             loaded: false,
             loading: false,
             attempted: 0,
+            themes_attempted: 0,
         })
     })
 }
@@ -880,11 +899,13 @@ pub fn snapshot(dir: &Path) -> Arc<Index> {
         s.loaded = true;
         let cache = read_cache(&cache_path(dir));
         s.index = Arc::new(index_of(&cache));
+        bump_generation();
     }
     if s.loading && !s.index.loading {
         let mut index = (*s.index).clone();
         index.loading = true;
         s.index = Arc::new(index);
+        bump_generation();
     }
     s.index.clone()
 }
@@ -921,6 +942,94 @@ pub fn due(now: i64) -> bool {
         .is_ok_and(|s| !s.loading && refresh_wanted(now, s.index.fetched_at, s.attempted))
 }
 
+/// Whether every catalogue theme already has a fresh cached preview.
+fn themes_complete_and_fresh(cache: &Cache, now: i64) -> bool {
+    cache
+        .themes_fetched_at
+        .is_some_and(|t| now - t < FRESH_SECS)
+        && CATALOG.iter().all(|e| {
+            cache
+                .css
+                .get(&e.url())
+                .is_some_and(|c| c.data.preview.is_some())
+        })
+}
+
+/// Whether community theme CSS previews need a fast background fetch right now
+/// (independent of whether plugin stores have finished listing).
+pub fn themes_due(now: i64) -> bool {
+    #[cfg(feature = "demo")]
+    if std::env::var_os("TIDALFAST_DEMO_LUNA_FIXTURE").is_some() {
+        return false;
+    }
+    shared().lock().is_ok_and(|s| {
+        !s.loading
+            && now - s.themes_attempted >= RETRY_SECS
+            && s.index.themes.iter().any(|t| t.preview.is_none())
+    })
+}
+
+/// Fetches community theme CSS previews in parallel immediately (uses raw
+/// GitHub links with zero API rate-limit cost), publishing incremental
+/// snapshots and persisting them to disk as soon as they finish.
+pub fn refresh_themes(dir: &Path, now: i64, wake: impl Fn() + Send + 'static) -> bool {
+    #[cfg(feature = "demo")]
+    if std::env::var_os("TIDALFAST_DEMO_LUNA_FIXTURE").is_some() {
+        return false;
+    }
+    let path = cache_path(dir);
+    {
+        let Ok(mut s) = shared().lock() else {
+            return false;
+        };
+        if s.loading || now - s.themes_attempted < RETRY_SECS {
+            return false;
+        }
+        if !s.loaded {
+            s.loaded = true;
+            s.index = Arc::new(index_of(&read_cache(&path)));
+            bump_generation();
+        }
+        if !s.index.themes.iter().any(|t| t.preview.is_none()) {
+            return false;
+        }
+        s.loading = true;
+        s.themes_attempted = now;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("luna-theme-previews".into())
+        .spawn(move || {
+            let mut cache = read_cache(&path);
+            if let Some(net) = Net::new() {
+                let css_ok = fetch_themes_css_parallel(&net.client, &mut cache, &mut |snap| {
+                    if let Ok(mut s) = shared().lock() {
+                        let mut idx = index_of(snap);
+                        idx.loading = true;
+                        s.index = Arc::new(idx);
+                        bump_generation();
+                    }
+                    wake();
+                });
+                if css_ok {
+                    cache.themes_fetched_at = Some(now);
+                }
+                write_cache(&path, &cache);
+            }
+            if let Ok(mut s) = shared().lock() {
+                s.index = Arc::new(index_of(&cache));
+                s.loading = false;
+                bump_generation();
+            }
+            wake();
+        });
+    if spawned.is_err()
+        && let Ok(mut s) = shared().lock()
+    {
+        s.loading = false;
+    }
+    true
+}
+
 /// Starts a background refresh when the cache is older than [`FRESH_SECS`]
 /// (or the last attempt stopped early) and none is running. `wake` is called
 /// whenever the index changed.
@@ -948,18 +1057,28 @@ pub fn refresh(
         if !s.loaded {
             s.loaded = true;
             s.index = Arc::new(index_of(&read_cache(&path)));
+            bump_generation();
         }
         if !refresh_wanted(now, s.index.fetched_at, s.attempted) {
             return false;
         }
         s.loading = true;
         s.attempted = now;
+        s.themes_attempted = now;
     }
     let spawned = std::thread::Builder::new()
         .name("luna-store-index".into())
         .spawn(move || {
             let mut cache = read_cache(&path);
-            let complete = fetch_all(&mut cache, &stores, now, &wake);
+            let complete = fetch_all_progress(&path, &mut cache, &stores, now, &mut |snap| {
+                if let Ok(mut s) = shared().lock() {
+                    let mut idx = index_of(snap);
+                    idx.loading = true;
+                    s.index = Arc::new(idx);
+                    bump_generation();
+                }
+                wake();
+            });
             if complete {
                 cache.fetched_at = Some(now);
             }
@@ -967,6 +1086,7 @@ pub fn refresh(
             if let Ok(mut s) = shared().lock() {
                 s.index = Arc::new(index_of(&cache));
                 s.loading = false;
+                bump_generation();
             }
             wake();
         });
@@ -984,6 +1104,8 @@ struct Net {
     client: reqwest::blocking::Client,
     /// GitHub's API said stop (rate limit); the rest waits for next time.
     limited: bool,
+    /// Latest `x-ratelimit-remaining` reported by `api.github.com`.
+    remaining: Option<i64>,
 }
 
 /// What a refresh needs from the network (a fake in the tests).
@@ -1007,8 +1129,178 @@ impl Net {
         Some(Net {
             client,
             limited: false,
+            remaining: None,
         })
     }
+}
+
+fn get_head_with_client(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    etag: Option<&str>,
+) -> Fetch<(String, Option<String>)> {
+    let mut req = client
+        .get(url)
+        .header("Range", format!("bytes=0-{}", CSS_HEAD - 1));
+    if let Some(etag) = etag {
+        req = req.header("If-None-Match", etag);
+    }
+    let Ok(resp) = req.send() else {
+        return Fetch::Failed;
+    };
+    if resp.status().as_u16() == 304 {
+        return Fetch::Unchanged;
+    }
+    if !resp.status().is_success() {
+        return Fetch::Failed;
+    }
+    let tag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    use std::io::Read;
+    let mut head = Vec::new();
+    match resp.take(CSS_HEAD as u64).read_to_end(&mut head) {
+        Ok(_) => Fetch::Fresh((String::from_utf8_lossy(&head).into_owned(), tag)),
+        Err(_) => Fetch::Failed,
+    }
+}
+
+/// Fetches all community theme bases and CSS files across a small worker pool
+/// (raw GitHub links do not count toward the GitHub API quota), compiling
+/// theme previews in parallel and reporting incremental progress to the UI.
+fn fetch_themes_css_parallel(
+    client: &reqwest::blocking::Client,
+    cache: &mut Cache,
+    on_progress: &mut dyn FnMut(&Cache),
+) -> bool {
+    const WORKERS: usize = 6;
+    const PROGRESS_BATCH: usize = 4;
+
+    // 1. Collect unique base theme URLs (~4 total) and fetch them concurrently.
+    let mut base_urls: Vec<String> = Vec::new();
+    for entry in CATALOG {
+        if let Some(b) = entry.base_url()
+            && !base_urls.contains(&b)
+        {
+            base_urls.push(b);
+        }
+    }
+    let bases: HashMap<String, Option<String>> = if base_urls.is_empty() {
+        HashMap::new()
+    } else {
+        let next = AtomicUsize::new(0);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            let n_workers = WORKERS.min(base_urls.len());
+            for _ in 0..n_workers {
+                let client = client.clone();
+                let tx = tx.clone();
+                let urls = &base_urls;
+                let next = &next;
+                s.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(url) = urls.get(i) else {
+                            break;
+                        };
+                        let fetched = match get_head_with_client(
+                            &client,
+                            &crate::luna::themes::fetch_url(url),
+                            None,
+                        ) {
+                            Fetch::Fresh((css, _)) => Some(css),
+                            _ => None,
+                        };
+                        let _ = tx.send((url.clone(), fetched));
+                    }
+                });
+            }
+            drop(tx);
+        });
+        rx.into_iter().collect()
+    };
+
+    // 2. Prepare per-entry jobs with existing ETags, then fetch & compile in parallel.
+    let jobs: Vec<(String, Option<String>, Option<String>)> = CATALOG
+        .iter()
+        .map(|entry| {
+            let url = entry.url();
+            let etag = cache.css.get(&url).and_then(|c| c.etag.clone());
+            let base = entry.base_url();
+            (url, etag, base)
+        })
+        .collect();
+
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<(String, Option<Cached<ThemeCss>>, bool)>();
+    let mut all_ok = true;
+
+    std::thread::scope(|s| {
+        let n_workers = WORKERS.min(jobs.len().max(1));
+        for _ in 0..n_workers {
+            let client = client.clone();
+            let tx = tx.clone();
+            let jobs = &jobs;
+            let bases = &bases;
+            let next = &next;
+            s.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((url, etag, base_url)) = jobs.get(i) else {
+                        break;
+                    };
+                    let fetch_target = crate::luna::themes::fetch_url(url);
+                    let res = match get_head_with_client(&client, &fetch_target, etag.as_deref()) {
+                        Fetch::Fresh((text, tag)) => match base_url {
+                            Some(b) => match bases.get(b).and_then(|v| v.as_deref()) {
+                                Some(base_css) => (
+                                    url.clone(),
+                                    Some(Cached {
+                                        etag: tag,
+                                        data: colourway_css(base_css, &text),
+                                    }),
+                                    true,
+                                ),
+                                None => (url.clone(), None, false),
+                            },
+                            None => (
+                                url.clone(),
+                                Some(Cached {
+                                    etag: tag,
+                                    data: theme_css(&text),
+                                }),
+                                true,
+                            ),
+                        },
+                        Fetch::Unchanged => (url.clone(), None, true),
+                        Fetch::Skipped | Fetch::Failed => (url.clone(), None, false),
+                    };
+                    let _ = tx.send(res);
+                }
+            });
+        }
+        drop(tx);
+
+        let mut updated_since_notify = 0usize;
+        for (url, entry, ok) in rx {
+            all_ok &= ok;
+            if let Some(cached) = entry {
+                cache.css.insert(url, cached);
+                updated_since_notify += 1;
+                if updated_since_notify >= PROGRESS_BATCH {
+                    updated_since_notify = 0;
+                    on_progress(cache);
+                }
+            }
+        }
+        if updated_since_notify > 0 {
+            on_progress(cache);
+        }
+    });
+
+    all_ok
 }
 
 impl Http for Net {
@@ -1033,14 +1325,16 @@ impl Http for Net {
             return Fetch::Failed;
         };
         if api
-            && resp
+            && let Some(left) = resp
                 .headers()
                 .get("x-ratelimit-remaining")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<i64>().ok())
-                .is_some_and(|left| left <= 1)
         {
-            self.limited = true;
+            self.remaining = Some(left);
+            if left <= 1 {
+                self.limited = true;
+            }
         }
         let status = resp.status();
         if status.as_u16() == 304 {
@@ -1081,34 +1375,7 @@ impl Http for Net {
     }
 
     fn get_head(&mut self, url: &str, etag: Option<&str>) -> Fetch<(String, Option<String>)> {
-        let mut req = self
-            .client
-            .get(url)
-            .header("Range", format!("bytes=0-{}", CSS_HEAD - 1));
-        if let Some(etag) = etag {
-            req = req.header("If-None-Match", etag);
-        }
-        let Ok(resp) = req.send() else {
-            return Fetch::Failed;
-        };
-        if resp.status().as_u16() == 304 {
-            return Fetch::Unchanged;
-        }
-        if !resp.status().is_success() {
-            return Fetch::Failed;
-        }
-        let tag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        // Only the head is wanted, also when a server ignores the Range.
-        use std::io::Read;
-        let mut head = Vec::new();
-        match resp.take(CSS_HEAD as u64).read_to_end(&mut head) {
-            Ok(_) => Fetch::Fresh((String::from_utf8_lossy(&head).into_owned(), tag)),
-            Err(_) => Fetch::Failed,
-        }
+        get_head_with_client(&self.client, url, etag)
     }
 
     fn last_modified(&mut self, url: &str) -> Option<i64> {
@@ -1128,13 +1395,68 @@ enum Fetch<T> {
 }
 
 /// Returns whether every part finished (nothing was cut short).
+#[allow(dead_code)]
 fn fetch_all(cache: &mut Cache, stores: &[ListedStore], now: i64, wake: &dyn Fn()) -> bool {
     let Some(mut net) = Net::new() else {
         return false;
     };
-    fetch_all_with(&mut net, cache, stores, now, wake)
+    fetch_all_with_progress(&mut net, cache, stores, now, &mut |_| wake())
 }
 
+fn fetch_all_progress(
+    path: &Path,
+    cache: &mut Cache,
+    stores: &[ListedStore],
+    now: i64,
+    on_progress: &mut dyn FnMut(&Cache),
+) -> bool {
+    let Some(mut net) = Net::new() else {
+        return false;
+    };
+    let mut complete = true;
+    // Phase 0: raw theme CSS previews (zero GitHub API quota, parallel across
+    // worker threads). Persist immediately so previews never vanish on close.
+    if !themes_complete_and_fresh(cache, now) {
+        let css_ok = fetch_themes_css_parallel(&net.client, cache, on_progress);
+        if css_ok {
+            cache.themes_fetched_at = Some(now);
+        }
+        complete &= css_ok;
+        write_cache(path, cache);
+    }
+    // Phase 1: store release dates first so every store gets dates before the
+    // hourly unauthenticated GitHub API budget can run low.
+    for store in stores {
+        complete &= fetch_store(&mut net, cache, store, now, Pass::Releases);
+    }
+    on_progress(cache);
+    // Phase 2: unique theme repositories (stars + pushed/created dates).
+    let mut seen_repos: HashSet<&str> = HashSet::new();
+    for entry in CATALOG {
+        if seen_repos.insert(entry.repo) {
+            complete &= fetch_theme_repo(&mut net, cache, entry.repo);
+        }
+    }
+    on_progress(cache);
+    // Phase 3: store repositories (stars + created date).
+    for store in stores {
+        complete &= fetch_store(&mut net, cache, store, now, Pass::Repos);
+    }
+    on_progress(cache);
+    // Phase 4: per-file commit dates are optional when API quota is tight
+    // because `repo.pushed` already provides real Updated sorting for themes.
+    if !net.limited && net.remaining.is_none_or(|left| left > 15) {
+        for entry in CATALOG {
+            if net.limited || net.remaining.is_some_and(|left| left <= 10) {
+                break;
+            }
+            let _ = fetch_theme_dates(&mut net, cache, entry);
+        }
+    }
+    complete && !net.limited
+}
+
+#[allow(dead_code)]
 fn fetch_all_with(
     net: &mut dyn Http,
     cache: &mut Cache,
@@ -1142,24 +1464,41 @@ fn fetch_all_with(
     now: i64,
     wake: &dyn Fn(),
 ) -> bool {
+    fetch_all_with_progress(net, cache, stores, now, &mut |_| wake())
+}
+
+fn fetch_all_with_progress(
+    net: &mut dyn Http,
+    cache: &mut Cache,
+    stores: &[ListedStore],
+    now: i64,
+    on_progress: &mut dyn FnMut(&Cache),
+) -> bool {
     let mut complete = true;
     // GitHub answers 60 API requests an hour to an address without a
     // sign-in, and a first refresh needs more. What the store shows most
     // goes first: every store's release (dates), then the
     // themes (their CSS from raw links, which need no API request, and
-    // their repositories' stars), then the stores' repositories (stars, a
-    // new store's badge), then each theme file's dates. Answers that did
-    // not change (304) do not count, so later refreshes are cheap.
+    // each unique repository's stars once), then the stores' repositories
+    // (stars, a new store's badge), then each theme file's dates. Answers
+    // that did not change (304) do not count, so later refreshes are cheap.
     for store in stores {
         complete &= fetch_store(net, cache, store, now, Pass::Releases);
     }
-    wake();
-    // A base is shared by many colourways: fetched once.
+    on_progress(cache);
+    // Bases and GitHub repositories are shared across colourways: fetch once.
     let mut bases = HashMap::new();
-    for entry in CATALOG {
-        complete &= fetch_theme(net, cache, entry, &mut bases);
+    let mut seen_repos: HashSet<&str> = HashSet::new();
+    for (idx, entry) in CATALOG.iter().enumerate() {
+        complete &= fetch_theme_css(net, cache, entry, &mut bases);
+        if seen_repos.insert(entry.repo) {
+            complete &= fetch_theme_repo(net, cache, entry.repo);
+        }
+        if (idx + 1) % 8 == 0 {
+            on_progress(cache);
+        }
     }
-    wake();
+    on_progress(cache);
     for store in stores {
         complete &= fetch_store(net, cache, store, now, Pass::Repos);
     }
@@ -1172,7 +1511,19 @@ fn fetch_all_with(
 /// A catalogue theme's CSS (with its base's, for a colourway) and its
 /// repository. `bases` holds the bases fetched in this refresh, by URL
 /// (`None`: it failed).
+#[allow(dead_code)]
 fn fetch_theme(
+    net: &mut dyn Http,
+    cache: &mut Cache,
+    entry: &CatalogEntry,
+    bases: &mut HashMap<String, Option<String>>,
+) -> bool {
+    let css_ok = fetch_theme_css(net, cache, entry, bases);
+    let repo_ok = fetch_theme_repo(net, cache, entry.repo);
+    css_ok && repo_ok
+}
+
+fn fetch_theme_css(
     net: &mut dyn Http,
     cache: &mut Cache,
     entry: &CatalogEntry,
@@ -1221,22 +1572,26 @@ fn fetch_theme(
         Fetch::Unchanged => {}
         Fetch::Skipped | Fetch::Failed => ok = false,
     }
-    let api = repo_api(entry.repo);
+    ok
+}
+
+fn fetch_theme_repo(net: &mut dyn Http, cache: &mut Cache, repo: &str) -> bool {
+    let api = repo_api(repo);
     let tag = cache.repos.get(&api).and_then(|c| c.etag.clone());
     match net.get_json(&api, tag.as_deref()) {
         Fetch::Fresh((value, tag)) => {
             cache.repos.insert(
-                api.clone(),
+                api,
                 Cached {
                     etag: tag,
                     data: parse_repo(&value),
                 },
             );
+            true
         }
-        Fetch::Unchanged => {}
-        Fetch::Skipped | Fetch::Failed => ok = false,
+        Fetch::Unchanged => true,
+        Fetch::Skipped | Fetch::Failed => false,
     }
-    ok
 }
 
 /// A catalogue theme file's own history: the newest commit, then the oldest.
@@ -1597,7 +1952,7 @@ fn theme_css(css: &str) -> ThemeCss {
             let author = crate::luna::author::parse(&v["author"]);
             out.author = author
                 .name
-                .map(|n| n.trim().to_string())
+                .map(|n| n.trim().trim_start_matches('@').trim().to_string())
                 .filter(|n| !n.is_empty());
             out.author_url = author.url;
             out.author_avatar = author.avatar;
@@ -1606,9 +1961,19 @@ fn theme_css(css: &str) -> ThemeCss {
     }
     let (colors, dark) = palette(css);
     out.colors = colors;
-    out.dark = dark;
-    out.preview = Some(crate::ui::theme_preview::resolve_both(css));
+    let previews = crate::ui::theme_preview::resolve_both(css);
+    out.dark = preview_is_dark(&previews, dark);
+    out.preview = Some(previews);
     out
+}
+
+fn preview_is_dark(previews: &crate::ui::theme_preview::Previews, fallback: bool) -> bool {
+    match (previews[0].styled, previews[1].styled) {
+        (true, false) => previews[0].dark,
+        (false, true) => previews[1].dark,
+        (true, true) if previews[0].dark == previews[1].dark => previews[0].dark,
+        _ => fallback,
+    }
 }
 
 /// A colourway's card: its own manifest and colours (the base sets none),
@@ -1619,7 +1984,9 @@ fn theme_css(css: &str) -> ThemeCss {
 fn colourway_css(base_head: &str, colourway: &str) -> ThemeCss {
     let mut out = theme_css(colourway);
     let both = crate::luna::themes::with_base(whole_rules(base_head), colourway);
-    out.preview = Some(crate::ui::theme_preview::resolve_both(&both));
+    let previews = crate::ui::theme_preview::resolve_both(&both);
+    out.dark = preview_is_dark(&previews, out.dark);
+    out.preview = Some(previews);
     out
 }
 
@@ -1663,6 +2030,12 @@ fn whole_rules(css: &str) -> &str {
 /// Mostly transparent colours are not colours.
 pub fn parse_color(value: &str) -> Option<[u8; 3]> {
     let v = value.trim().trim_end_matches("!important").trim();
+    if v.eq_ignore_ascii_case("white") {
+        return Some([255, 255, 255]);
+    }
+    if v.eq_ignore_ascii_case("black") {
+        return Some([0, 0, 0]);
+    }
     if let Some(hex) = v.strip_prefix('#') {
         let hex = hex.trim();
         if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1832,3 +2205,121 @@ pub fn palette(css: &str) -> (Vec<[u8; 3]>, bool) {
 #[cfg(test)]
 #[path = "store_index_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave17c_tests {
+    use super::*;
+
+    #[test]
+    fn cache_version_and_css_head_handle_full_bases() {
+        const { assert!(CSS_HEAD >= 512 * 1024) };
+        assert_eq!(CACHE_VERSION, 4);
+        assert_eq!(parse_color("white"), Some([255, 255, 255]));
+        assert_eq!(parse_color("BLACK !important"), Some([0, 0, 0]));
+    }
+
+    #[test]
+    fn theme_css_strips_leading_at_and_derives_dark_from_compiled_preview() {
+        let light_over_black = r#"
+/* { "name": "Pastel", "author": "@itzzexcel" } */
+:root { --wave-color-text-main: #000000; --bg: #000000; }
+._mainContainer_6519c30 {
+    background-color: #000000;
+    background-image: linear-gradient(180deg, #ffffff, #ffe8f6) !important;
+}
+"#;
+        let t = theme_css(light_over_black);
+        assert_eq!(t.author.as_deref(), Some("itzzexcel"));
+        assert!(
+            !t.dark,
+            "light gradient over black base must derive dark=false"
+        );
+
+        let adaptive_light = r#"
+@media (prefers-color-scheme: light) {
+    :root { --wave-color-solid-base-fill: #ffffff; --wave-color-text-main: #000000; }
+    body { background-color: #ffffff; }
+}
+"#;
+        let al = theme_css(adaptive_light);
+        assert!(!al.dark, "light-only adaptive theme must derive dark=false");
+    }
+
+    #[test]
+    fn fetch_all_deduplicates_catalog_repo_api_calls() {
+        struct CountingHttp {
+            repo_calls: Vec<String>,
+        }
+        impl Http for CountingHttp {
+            fn get_json(&mut self, url: &str, _: Option<&str>) -> Fetch<(Value, Option<String>)> {
+                if url.starts_with("https://api.github.com/repos/") && !url.contains("/commits?") {
+                    self.repo_calls.push(url.to_string());
+                }
+                Fetch::Fresh((
+                    serde_json::json!({
+                        "created_at": "2025-01-01T00:00:00Z",
+                        "pushed_at": "2026-09-30T00:00:00Z",
+                        "stargazers_count": 5
+                    }),
+                    None,
+                ))
+            }
+            fn get_head(&mut self, _: &str, _: Option<&str>) -> Fetch<(String, Option<String>)> {
+                Fetch::Fresh((":root { --bg: #111; }".into(), None))
+            }
+            fn last_modified(&mut self, _: &str) -> Option<i64> {
+                None
+            }
+            fn limited(&self) -> bool {
+                false
+            }
+        }
+        let mut net = CountingHttp {
+            repo_calls: Vec::new(),
+        };
+        let mut cache = Cache::default();
+        let mut progress_hits = 0usize;
+        let ok = fetch_all_with_progress(&mut net, &mut cache, &[], 1_700_000_000, &mut |_| {
+            progress_hits += 1;
+        });
+        assert!(ok);
+        assert!(
+            progress_hits >= 2,
+            "expected incremental progress updates, got {progress_hits}"
+        );
+        let unique_repos: HashSet<&str> = CATALOG.iter().map(|e| e.repo).collect();
+        assert_eq!(
+            net.repo_calls.len(),
+            unique_repos.len(),
+            "repo_api must be called once per unique catalog repo ({}), got {}",
+            unique_repos.len(),
+            net.repo_calls.len()
+        );
+    }
+
+    #[test]
+    fn themes_complete_and_fresh_tracks_missing_previews_and_generation_bumps() {
+        let now = 1_700_000_000;
+        let mut cache = Cache {
+            version: CACHE_VERSION,
+            themes_fetched_at: Some(now - 60),
+            ..Cache::default()
+        };
+        assert!(!themes_complete_and_fresh(&cache, now));
+        for entry in CATALOG {
+            cache.css.insert(
+                entry.url(),
+                Cached {
+                    etag: None,
+                    data: theme_css(":root { --bg: #111; }"),
+                },
+            );
+        }
+        assert!(themes_complete_and_fresh(&cache, now));
+        assert!(!themes_complete_and_fresh(&cache, now + FRESH_SECS));
+
+        let g0 = generation();
+        bump_generation();
+        assert!(generation() > g0);
+    }
+}

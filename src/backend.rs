@@ -8,6 +8,7 @@
 //! shuffle, the queue and state reads) goes to it.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -943,11 +944,23 @@ pub enum Command {
     CheckForUpdates {
         manual: bool,
         source: crate::updates::Source,
+        channel: crate::settings::UpdateChannel,
+        generation: u64,
     },
+    ScheduleUpdateCheck {
+        delay: Duration,
+        generation: u64,
+    },
+    CancelUpdateSchedule,
     InspectUpdate,
     DownloadUpdate {
         release: crate::updates::Release,
         source: crate::updates::Source,
+        channel: crate::settings::UpdateChannel,
+        generation: u64,
+    },
+    CancelUpdateDownload {
+        generation: u64,
     },
     InstallUpdate {
         prepared: Box<crate::updates::Prepared>,
@@ -1103,11 +1116,18 @@ pub enum Event {
     ListenBrainzStorageFailed(crate::credentials::Error),
     UpdateSupport(Result<crate::updates::Installation, String>),
     UpdateProgress {
-        received: u64,
-        total: u64,
+        generation: u64,
+        progress: crate::updates::DownloadProgress,
     },
-    UpdateDownloaded(Result<Box<crate::updates::Prepared>, String>),
+    UpdateDownloaded {
+        generation: u64,
+        cancelled: bool,
+        result: Result<Box<crate::updates::Prepared>, String>,
+    },
     UpdateInstalling(Result<(), String>),
+    UpdateCheckDue {
+        generation: u64,
+    },
     Auth(AuthStatus),
     /// The signed-in account's plan, as TIDAL names it ("HIFI", ...).
     Subscription(Option<String>),
@@ -1121,6 +1141,9 @@ pub enum Event {
     Error(String),
     UpdateChecked {
         manual: bool,
+        generation: u64,
+        channel: crate::settings::UpdateChannel,
+        offer: Option<crate::updates::UpdateOffer>,
         result: Result<Option<crate::updates::Release>, String>,
     },
     Lyrics {
@@ -1532,8 +1555,11 @@ impl Backend {
                 Command::Accent { .. }
                     | Command::Shutdown
                     | Command::CheckForUpdates { .. }
+                    | Command::ScheduleUpdateCheck { .. }
+                    | Command::CancelUpdateSchedule
                     | Command::InspectUpdate
                     | Command::DownloadUpdate { .. }
+                    | Command::CancelUpdateDownload { .. }
                     | Command::InstallUpdate { .. }
             )
         {
@@ -1927,11 +1953,27 @@ struct Worker {
     /// Shared blocking HTTP client reused across offline downloads; rebuilt
     /// only when `engine_config.proxy` changes.
     offline_client: Option<(ProxyConfig, reqwest::blocking::Client)>,
+    /// Shared blocking HTTP client reused across update checks and downloads;
+    /// rebuilt only when `engine_config.proxy` changes.
+    update_client: Option<(ProxyConfig, reqwest::blocking::Client)>,
+    /// Cached anonymous install id loaded once from settings/dirs.
+    update_install_id: Option<String>,
+    /// Active update download cancellation token, keyed by download generation.
+    update_download_cancel: Option<(u64, Arc<AtomicBool>)>,
+    /// Background timer for the next periodic automatic update check.
+    update_timer: Option<tokio::task::AbortHandle>,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        if let Some((_, cancel)) = self.update_download_cancel.take() {
+            cancel.store(true, AtomicOrdering::Relaxed);
+        }
+        if let Some(timer) = self.update_timer.take() {
+            timer.abort();
+        }
         self.clear_offline_client();
+        self.clear_update_client();
     }
 }
 
@@ -1948,7 +1990,10 @@ impl Worker {
         commands: mpsc::UnboundedSender<Command>,
         waker: Waker,
     ) -> Self {
-        let report_plays = crate::settings::Settings::load(&dirs.settings_file()).report_plays;
+        let initial_settings = crate::settings::Settings::load(&dirs.settings_file());
+        let report_plays = initial_settings.report_plays;
+        let update_install_id =
+            crate::install_id::current(&dirs, initial_settings.anonymous_install_id);
         let plays = crate::play_report::PlayReporting::spawn(
             dirs.play_report_queue_file(),
             dirs.listens_file(),
@@ -1987,6 +2032,10 @@ impl Worker {
             activity_dumped: false,
             offline_jobs: HashMap::new(),
             offline_client: None,
+            update_client: None,
+            update_install_id,
+            update_download_cancel: None,
+            update_timer: None,
             #[cfg(not(test))]
             credentials: CredentialStore::new(dirs.clone()),
             #[cfg(test)]
@@ -2035,6 +2084,34 @@ impl Worker {
         }
     }
 
+    /// Drops the cached blocking update client on a plain OS thread so
+    /// tearing down its internal Tokio runtime never panics on an async thread.
+    fn clear_update_client(&mut self) {
+        if let Some((_, client)) = self.update_client.take() {
+            let _ = std::thread::Builder::new()
+                .name("drop-update-client".into())
+                .spawn(move || drop(client));
+        }
+    }
+
+    async fn update_http_client(&mut self) -> Result<reqwest::blocking::Client, String> {
+        let proxy = self.engine_config.proxy.clone();
+        if let Some((cached_proxy, client)) = &self.update_client
+            && *cached_proxy == proxy
+        {
+            return Ok(client.clone());
+        }
+        self.clear_update_client();
+        let proxy_for_build = proxy.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            crate::updates::build_http_client(&proxy_for_build).map_err(|e| format!("{e:#}"))
+        })
+        .await
+        .map_err(|_| "the update client task failed".to_string())??;
+        self.update_client = Some((proxy, client.clone()));
+        Ok(client)
+    }
+
     /// Build before replacing the transport. A rejected change leaves the
     /// existing connection in place and is reported to the UI.
     fn apply_proxy(&mut self, proxy: ProxyConfig) -> Result<bool, String> {
@@ -2044,6 +2121,7 @@ impl Worker {
         self.engine_config.proxy = proxy;
         if restart {
             self.clear_offline_client();
+            self.clear_update_client();
         }
         Ok(restart)
     }
@@ -2149,6 +2227,7 @@ impl Worker {
                 config = ProxyConfig::Invalid(error.clone());
                 self.engine_config.proxy = config.clone();
                 self.clear_offline_client();
+                self.clear_update_client();
                 self.emit(Event::Error(format!(
                     "Network configuration failed: {error}"
                 )));
@@ -2200,6 +2279,8 @@ impl Worker {
                         | Command::SignIn { .. }
                         | Command::SignOut
                         | Command::CancelSignIn
+                        | Command::CancelUpdateDownload { .. }
+                        | Command::CancelUpdateSchedule
                         | Command::Shutdown
                 )
             {
@@ -2272,6 +2353,12 @@ impl Worker {
                 Command::FlushListenBrainz => self.listenbrainz.flush(),
                 Command::ListenBrainzEvent(event) => self.on_listenbrainz_event(event),
                 Command::Shutdown => {
+                    if let Some((_, cancel)) = self.update_download_cancel.take() {
+                        cancel.store(true, AtomicOrdering::Relaxed);
+                    }
+                    if let Some(timer) = self.update_timer.take() {
+                        timer.abort();
+                    }
                     self.plays.shutdown().await;
                     self.lastfm.shutdown().await;
                     self.listenbrainz.shutdown().await;
@@ -2428,16 +2515,46 @@ impl Worker {
                         self.begin(grant, lease);
                     }
                 }
-                Command::CheckForUpdates { manual, source } => {
-                    self.check_for_updates(manual, source)
+                Command::CheckForUpdates {
+                    manual,
+                    source,
+                    channel,
+                    generation,
+                } => {
+                    self.check_for_updates(manual, source, channel, generation)
+                        .await
+                }
+                Command::ScheduleUpdateCheck { delay, generation } => {
+                    if let Some(previous) = self.update_timer.take() {
+                        previous.abort();
+                    }
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    let handle = tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let _ = events.send(Event::UpdateCheckDue { generation });
+                        waker.wake();
+                    });
+                    self.update_timer = Some(handle.abort_handle());
+                }
+                Command::CancelUpdateSchedule => {
+                    if let Some(previous) = self.update_timer.take() {
+                        previous.abort();
+                    }
                 }
                 Command::InspectUpdate => {
-                    let proxy = self.engine_config.proxy.clone();
+                    let client = self.update_http_client().await;
+                    let dirs = self.dirs.clone();
+                    let install_id = self.update_install_id.clone();
+                    let channel = crate::updates::channel();
                     let events = self.events.clone();
                     let waker = self.waker.clone();
                     tokio::task::spawn_blocking(move || {
-                        let result = crate::updates::updater(&proxy)
-                            .map_err(|error| format!("{error:#}"))
+                        let result = client
+                            .and_then(|c| {
+                                crate::updates::updater_with(c, &dirs, install_id, channel)
+                                    .map_err(|error| format!("{error:#}"))
+                            })
                             .and_then(|updater| {
                                 updater.installation().map_err(|error| error.to_string())
                             });
@@ -2445,36 +2562,80 @@ impl Worker {
                         waker.wake();
                     });
                 }
-                Command::DownloadUpdate { release, source } => {
-                    let proxy = self.engine_config.proxy.clone();
+                Command::DownloadUpdate {
+                    release,
+                    source,
+                    channel,
+                    generation,
+                } => {
+                    if let Some((_, previous)) = self.update_download_cancel.take() {
+                        previous.store(true, AtomicOrdering::Relaxed);
+                    }
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.update_download_cancel = Some((generation, cancel.clone()));
+                    let client = self.update_http_client().await;
+                    let dirs = self.dirs.clone();
+                    let install_id = self.update_install_id.clone();
                     let events = self.events.clone();
                     let waker = self.waker.clone();
                     tokio::task::spawn_blocking(move || {
-                        let result = crate::updates::updater(&proxy)
-                            .and_then(|updater| {
-                                updater
-                                    .with_source(source)
-                                    .download(&release, |received, total| {
-                                        let _ =
-                                            events.send(Event::UpdateProgress { received, total });
-                                        waker.wake();
-                                    })
+                        let events_progress = events.clone();
+                        let waker_progress = waker.clone();
+                        let outcome = client
+                            .map_err(anyhow::Error::msg)
+                            .and_then(|c| {
+                                crate::updates::updater_with(c, &dirs, install_id, channel)
                             })
-                            .map(Box::new)
-                            .map_err(|error| format!("{error:#}"));
-                        let _ = events.send(Event::UpdateDownloaded(result));
+                            .and_then(|updater| {
+                                updater.with_source(source).download_tracked(
+                                    &release,
+                                    cancel.clone(),
+                                    move |progress| {
+                                        let _ = events_progress.send(Event::UpdateProgress {
+                                            generation,
+                                            progress,
+                                        });
+                                        waker_progress.wake();
+                                    },
+                                )
+                            });
+                        let cancelled = cancel.load(AtomicOrdering::Relaxed)
+                            || outcome
+                                .as_ref()
+                                .err()
+                                .is_some_and(crate::updates::is_cancelled);
+                        let result = outcome.map(Box::new).map_err(|error| format!("{error:#}"));
+                        let _ = events.send(Event::UpdateDownloaded {
+                            generation,
+                            cancelled,
+                            result,
+                        });
                         waker.wake();
                     });
+                }
+                Command::CancelUpdateDownload { generation } => {
+                    if let Some((active_gen, cancel)) = &self.update_download_cancel
+                        && (generation == 0 || *active_gen == generation)
+                    {
+                        cancel.store(true, AtomicOrdering::Relaxed);
+                    }
                 }
                 Command::InstallUpdate {
                     prepared,
                     arguments,
                 } => {
-                    let proxy = self.engine_config.proxy.clone();
+                    let client = self.update_http_client().await;
+                    let dirs = self.dirs.clone();
+                    let install_id = self.update_install_id.clone();
+                    let channel = crate::updates::channel();
                     let events = self.events.clone();
                     let waker = self.waker.clone();
                     tokio::task::spawn_blocking(move || {
-                        let result = crate::updates::updater(&proxy)
+                        let result = client
+                            .map_err(anyhow::Error::msg)
+                            .and_then(|c| {
+                                crate::updates::updater_with(c, &dirs, install_id, channel)
+                            })
                             .and_then(|updater| updater.handoff(*prepared, arguments))
                             .map_err(|error| format!("{error:#}"));
                         let _ = events.send(Event::UpdateInstalling(result));
@@ -4024,12 +4185,22 @@ impl Worker {
 
     // ---- reads -------------------------------------------------------------
 
-    fn check_for_updates(&self, manual: bool, source: crate::updates::Source) {
-        let proxy = self.engine_config.proxy.clone();
+    async fn check_for_updates(
+        &mut self,
+        manual: bool,
+        source: crate::updates::Source,
+        channel: crate::settings::UpdateChannel,
+        generation: u64,
+    ) {
+        let client = self.update_http_client().await;
+        let dirs = self.dirs.clone();
+        let install_id = self.update_install_id.clone();
         let events = self.events.clone();
         let waker = self.waker.clone();
         tokio::task::spawn_blocking(move || {
-            let result = crate::updates::updater(&proxy)
+            let result = client
+                .map_err(anyhow::Error::msg)
+                .and_then(|c| crate::updates::updater_with(c, &dirs, install_id, channel))
                 .and_then(|updater| updater.with_source(source).check())
                 .map_err(|error| {
                     if error
@@ -4041,7 +4212,21 @@ impl Worker {
                         format!("{error:#}")
                     }
                 });
-            let _ = events.send(Event::UpdateChecked { manual, result });
+            let offer = if result.as_ref().is_ok_and(Option::is_some) {
+                crate::updates::latest_offer()
+            } else {
+                None
+            };
+            if !manual && result.is_ok() {
+                crate::updates::record_auto_check_unix(&dirs.update_cache_dir());
+            }
+            let _ = events.send(Event::UpdateChecked {
+                manual,
+                generation,
+                channel,
+                offer,
+                result,
+            });
             waker.wake();
         });
     }

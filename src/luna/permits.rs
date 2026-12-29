@@ -82,6 +82,30 @@ impl Access {
             Access::LocalPlayback => "play local or plugin-supplied audio through Tidalfast".into(),
         }
     }
+
+    /// Clear explanation of what a plugin uses this permission for, distinguishing
+    /// read-only metadata and in-memory audio analysis from file downloads.
+    pub fn purpose(&self) -> &'static str {
+        match self {
+            Access::Credentials => {
+                "read your TIDAL access token for direct account-authenticated requests"
+            }
+            Access::GlobalShortcuts => "listen for global keyboard shortcuts across the desktop",
+            Access::Pipe { .. } => {
+                "connect to another local application over its named pipe or socket"
+            }
+            Access::SaveAudio => {
+                "read unencrypted TIDAL audio streams (for in-memory DSP, visualizers, analysis, or saving files)"
+            }
+            Access::ExclusiveOutput => "switch audio output to exclusive (bit-perfect) mode",
+            Access::OpenApi => {
+                "read catalog metadata and playlists through TIDAL's official API using your session"
+            }
+            Access::LocalPlayback => {
+                "supply local or custom audio streams to Tidalfast's playback engine"
+            }
+        }
+    }
 }
 
 /// A question for the user: may this plugin do this?
@@ -93,6 +117,14 @@ pub struct PermissionRequest {
     pub access: Access,
     /// What else the user should see: the shortcuts asked for so far.
     pub detail: Vec<String>,
+}
+
+/// Whether a granted permission is persisted across restarts or lasts only
+/// for the current session/run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum GrantScope {
+    Always,
+    Once,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +300,35 @@ impl Permits {
             .map(|((_, access), _)| access.clone())
             .collect();
         out.sort();
+        out
+    }
+
+    /// Permissions granted with "Allow once" for `plugin` during this session, sorted.
+    #[cfg(test)]
+    pub fn once_for(&self, plugin: &str) -> Vec<Access> {
+        let mut out: Vec<Access> = self
+            .lock()
+            .states
+            .iter()
+            .filter(|((p, _), s)| p == plugin && **s == State::Run)
+            .map(|((_, access), _)| access.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Every plugin's active session-only ("Allow once") grants, sorted.
+    pub fn all_once(&self) -> std::collections::BTreeMap<String, Vec<Access>> {
+        let mut out: std::collections::BTreeMap<String, Vec<Access>> =
+            std::collections::BTreeMap::new();
+        for ((plugin, access), state) in &self.lock().states {
+            if *state == State::Run {
+                out.entry(plugin.clone()).or_default().push(access.clone());
+            }
+        }
+        for list in out.values_mut() {
+            list.sort();
+        }
         out
     }
 
@@ -574,5 +635,23 @@ mod tests {
         assert!(p.allowed("a", &Access::SaveAudio));
         assert!(p.allowed("a", &Access::Credentials));
         assert_eq!(p.standing("b", &Access::LocalPlayback), Standing::Denied);
+    }
+
+    #[test]
+    fn session_once_grants_are_listed_and_revocable() {
+        let p = Permits::default();
+        p.ask("a", Access::OpenApi, None, 1.0);
+        p.answer(p.requests()[0].id, ProgramChoice::Once);
+        p.ask("a", Access::SaveAudio, None, 2.0);
+        p.answer(p.requests()[0].id, ProgramChoice::Always);
+
+        assert_eq!(p.once_for("a"), vec![Access::OpenApi]);
+        assert_eq!(p.all_once().get("a"), Some(&vec![Access::OpenApi]));
+        assert!(p.allowed("a", &Access::OpenApi));
+
+        p.revoke("a", &Access::OpenApi);
+        assert!(p.once_for("a").is_empty());
+        assert_eq!(p.standing("a", &Access::OpenApi), Standing::Ask);
+        assert!(p.allowed("a", &Access::SaveAudio));
     }
 }

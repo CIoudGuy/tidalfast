@@ -100,8 +100,12 @@ class History(unittest.TestCase):
         self.assertEqual(found[0]["version"], "8.0.0")
 
     def test_a_prerelease_lists_its_channel_and_sorts_below_its_release(self):
+        (self.dir / "v8.0.0-alpha.1.md").write_text("Notes 8.0.0-alpha.1\n", encoding="utf-8")
         found = self.history("8.0.0-beta.1")
-        self.assertEqual(found[0]["version"], "8.0.0-beta.1")
+        versions = [e["version"] for e in found]
+        self.assertEqual(versions[0], "8.0.0-beta.1")
+        self.assertNotIn("8.0.0-alpha.1", versions)
+        self.assertIn("7.11.0", versions)
 
     def test_prerelease_numbers_sort_numerically(self):
         for version in ("8.0.0-alpha.2", "8.0.0-alpha.9", "8.0.0-alpha.10"):

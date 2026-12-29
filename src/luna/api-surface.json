@@ -157,6 +157,7 @@
       "uuid"
     ],
     "@luna/lib Shortcut": [
+      "_plugin",
       "_warnConflicts",
       "conflicts",
       "defaultKeys",
@@ -714,6 +715,10 @@
       "kind": "function",
       "members": []
     },
+    "__ensureShim": {
+      "kind": "function",
+      "members": []
+    },
     "buildActions": {
       "kind": "object",
       "members": []
@@ -759,8 +764,11 @@
         "@luna/dev",
         "@luna/lib",
         "@luna/lib.native",
+        "@luna/linux",
         "@luna/ui",
+        "@mui/icons-material",
         "@mui/material",
+        "@mui/material/styles",
         "oby",
         "react",
         "react-dom",

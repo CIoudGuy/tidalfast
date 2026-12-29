@@ -296,11 +296,19 @@ struct State {
     /// the box they show: the pointer there is over them, whatever the page
     /// has under it.
     floats_now: Vec<(String, Rect)>,
-    /// (overlay version, base palette, themed palette)
-    theme: Option<(u64, Palette, Palette)>,
+    /// (overlay version, native_theme_active, base palette, themed palette)
+    theme: Option<(u64, bool, Palette, Palette)>,
+    /// `(root_theme_version, THEME_TEXT color)` for which `theme` was resolved
+    /// when `native_theme` is active, so `oneko` style ticks and virtualized
+    /// `row:*` scroll updates do not bust `themed_palette`.
+    theme_cache_key: Option<(u64, Option<String>)>,
     /// What the installed plugin fonts were made from.
     fonts_key: Option<u64>,
     fonts_loading: Option<Receiver<FontsDone>>,
+    /// Last seen `LunaSnapshot::version`; when plugins or themes are loaded,
+    /// unloaded, or toggled, drop stale `element_families` so unloaded plugins'
+    /// fonts don't stay resident while transient DOM updates keep them cached.
+    snapshot_version: u64,
     /// The `font-family` values plugin elements have carried while Luna
     /// runs, as of this overlay version (read once per version, not per
     /// frame; tidal-genres' `monospace` pills).
@@ -327,6 +335,14 @@ struct State {
     fullscreen: Option<bool>,
     /// `main`'s scrollTop last frame, for `scroll` events.
     main_top: Option<f32>,
+    /// Last time a `"scroll"` DOM event was emitted for `#main`, for 33ms
+    /// throttling with trailing-edge flush on settle.
+    main_scroll_sent_at: Option<Instant>,
+    /// Trailing `(scrollTop, scrollHeight)` queued while throttled.
+    main_scroll_pending: Option<(f32, f32)>,
+    /// Physical `Numpad0..=9` keys currently pressed (so matching `keyup`
+    /// events also report `code: "Numpad*"`).
+    pressed_numpad: [bool; 10],
     /// TIDAL's `--wave-*` tokens from the palette, then plugin variables.
     vars: Arc<BTreeMap<String, String>>,
     /// The `root_theme_version` that `vars` was built from (so `themed_palette`
@@ -830,6 +846,8 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
             });
             underlay::clear_claims();
             native_focus::reset();
+            keep_pages(&[]);
+            super::theme_motion::sync_overlay_version(0);
             forget_textures();
             if had_fonts {
                 crate::theme::install_plugin_fonts(ctx, &[], None);
@@ -845,6 +863,11 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
         if s.luna.is_none() {
             s.luna = Some(luna.clone());
         }
+        let snap_ver = luna.snapshot().version;
+        if snap_ver != s.snapshot_version {
+            s.snapshot_version = snap_ver;
+            s.element_families = None;
+        }
         rotate_row_actions(ctx, s);
         #[cfg(test)]
         if s.test_overlay {
@@ -859,12 +882,12 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
             let theme_changed = root_changed || overlay.theme_version != old.theme_version;
             if root_changed {
                 s.root_theme_gen = s.root_theme_gen.wrapping_add(1);
+                s.theme_cache_key = None;
+                s.element_families = None;
                 super::theme_motion::sync_overlay_version(s.root_theme_gen);
                 clear_gradient_mesh_caches();
             }
-            if theme_changed {
-                s.theme_gen = s.theme_gen.wrapping_add(1);
-            }
+            let mut row_only_no_underlay = false;
             let boxes_moved = if root_changed {
                 underlay::clear_claims();
                 old.may_move_boxes(&overlay)
@@ -873,6 +896,10 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
                 old.may_move_boxes_with_diff(&overlay, &[])
             } else {
                 let changed_keys = diff_host_keys(&old.hosts, &overlay.hosts);
+                row_only_no_underlay = !changed_keys.is_empty()
+                    && changed_keys.iter().all(|k| k.starts_with("row:"))
+                    && !row_hosts_have_underlay(&old)
+                    && !row_hosts_have_underlay(&s.overlay);
                 let changed: HashSet<&str> = changed_keys.iter().copied().collect();
                 underlay::evict_claims(changed_keys.iter().copied());
                 carry_looks_with_diff(s, &old, &overlay, Some((&changed_keys, &changed)));
@@ -881,9 +908,12 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
             if theme_changed {
                 s.has_host_styles = overlay_has_host_styles(&s.overlay);
                 HAS_HOST_STYLES.with(|h| h.set(s.has_host_styles));
-                s.underlay_flags = underlay::UnderlayFlags::from_overlay(&s.overlay);
-                s.underlay.clear_plan();
-                super::backdrop::invalidate_blur_cache();
+                if !row_only_no_underlay {
+                    s.theme_gen = s.theme_gen.wrapping_add(1);
+                    s.underlay_flags = underlay::UnderlayFlags::from_overlay(&s.overlay);
+                    s.underlay.clear_plan();
+                    super::backdrop::invalidate_blur_cache();
+                }
             }
             s.has_anchored_injected = s.overlay.injected.iter().any(|i| !i.anchor.is_empty());
             s.pictures = sets_pictures(&s.overlay);
@@ -931,7 +961,8 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
             }
         }
         s.frame.viewport = [window.width(), window.height()];
-        s.frame.light = ctx.theme() == egui::Theme::Light;
+        s.frame.light = crate::native_theme::active()
+            .map_or_else(|| ctx.theme() == egui::Theme::Light, |nt| !nt.palette.dark);
         s.frame.reduced_motion = crate::motion::reduced(ctx);
         s.frame.shell.rect = rect(window);
         let fullscreen = window_fullscreen(ctx);
@@ -953,6 +984,46 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
     fonts_tick(ctx);
     forward_keys(ctx);
     forward_drop(ctx);
+}
+
+/// Whether a host override carries any style or pseudo-element that `underlay`
+/// inspects (used to avoid clearing the underlay plan when virtualized `row:*`
+/// entries enter/leave with no row underlay rules).
+fn host_has_underlay_rule(h: &HostOverride) -> bool {
+    let st = &h.style;
+    let pseudo_any = |pred: fn(&Style) -> bool| {
+        h.before.as_ref().is_some_and(pred) || h.after.as_ref().is_some_and(pred)
+    };
+    h.hidden()
+        || st.color.is_some()
+        || st.text_shadow.is_some()
+        || st.fill.is_some()
+        || st.transform.is_some()
+        || st.animation.is_some()
+        || st.custom.is_some()
+        || st.filter.is_some()
+        || pseudo_any(|p| p.filter.is_some())
+        || st.mask_image.is_some()
+        || pseudo_any(|p| p.mask_image.is_some())
+        || st.clip_path.is_some()
+        || pseudo_any(|p| p.clip_path.is_some())
+        || h.before.is_some()
+        || h.after.is_some()
+        || st.background_color.is_some()
+        || st.background_image.is_some()
+        || st.border.is_some()
+        || st.border_color.is_some()
+        || st.border_width.is_some()
+        || st.border_image.is_some()
+        || st.box_shadow.is_some()
+        || st.backdrop_filter.is_some()
+        || h.glass
+}
+
+fn row_hosts_have_underlay(o: &DomOverlay) -> bool {
+    o.hosts
+        .iter()
+        .any(|(k, h)| k.starts_with("row:") && host_has_underlay_rule(h))
 }
 
 /// Keys whose `HostOverride` was added, removed, or changed between two
@@ -1068,7 +1139,7 @@ fn carry_looks_with_diff(
         }
     };
     let Some((changed_keys, changed)) = diff else {
-        if let Some((v, _, _)) = s.theme.as_mut()
+        if let Some((v, _, _, _)) = s.theme.as_mut()
             && *v == from
         {
             *v = to;
@@ -1125,15 +1196,19 @@ fn carry_looks_with_diff(
     if any_changed(PALETTE_KEYS) {
         // Palette (and therefore `s.vars`) may change; only bail out if the
         // resolved palette actually differs from what `s.theme` cached.
-        let palette_same = s
-            .theme
-            .as_ref()
-            .is_some_and(|(v, base, prev)| *v == from && themed(base, new) == *prev);
+        let palette_same = s.theme.as_ref().is_some_and(|(v, na, base, prev)| {
+            *v == from
+                && (if *na {
+                    themed_over_native(base, new)
+                } else {
+                    themed(base, new)
+                }) == *prev
+        });
         if !palette_same {
             return;
         }
     }
-    if let Some((v, _, _)) = s.theme.as_mut()
+    if let Some((v, _, _, _)) = s.theme.as_mut()
         && *v == from
     {
         *v = to;
@@ -1470,8 +1545,7 @@ pub fn end_frame(ctx: &egui::Context) {
             None
         };
         if let Some(wait) = scroll_wait
-            && !s.has_host_styles
-            && !s.has_anchored_injected
+            && (!s.has_host_styles || (crate::native_theme::is_active() && !s.underlay_flags.any()))
         {
             crate::luna::ui_stats::record_dom_scroll_skipped();
             ctx.request_repaint_after(wait);
@@ -1560,6 +1634,38 @@ pub fn end_frame(ctx: &egui::Context) {
                 sent_this_frame = true;
                 if rehover {
                     ctx.request_repaint();
+                }
+            }
+        }
+        if let Some((top, height)) = s.main_scroll_pending {
+            let wants_scroll = s
+                .overlay
+                .hosts
+                .get(dom_anchors::keys::MAIN)
+                .is_some_and(|h| h.listens.iter().any(|l| l == "scroll"))
+                || s.overlay
+                    .hosts
+                    .get("")
+                    .is_some_and(|h| h.listens.iter().any(|l| l == "scroll"));
+            if !wants_scroll {
+                s.main_scroll_pending = None;
+            } else {
+                let elapsed = s
+                    .main_scroll_sent_at
+                    .map_or(SCROLL_SYNC_THROTTLE, |t| t.elapsed());
+                if elapsed >= SCROLL_SYNC_THROTTLE {
+                    s.main_scroll_pending = None;
+                    s.main_scroll_sent_at = Some(Instant::now());
+                    emit(
+                        &s.luna,
+                        DomEvent {
+                            target: DomTarget::Host(dom_anchors::keys::MAIN.into()),
+                            kind: "scroll".into(),
+                            data: json!({ "scrollTop": top, "scrollHeight": height }),
+                        },
+                    );
+                } else {
+                    ctx.request_repaint_after(SCROLL_SYNC_THROTTLE - elapsed);
                 }
             }
         }
@@ -2438,7 +2544,7 @@ fn paint_host_labels(ctx: &egui::Context, s: &mut State) {
     let text = s
         .theme
         .as_ref()
-        .map_or(Color32::WHITE, |(_, _, themed)| themed.text);
+        .map_or(Color32::WHITE, |(_, _, _, themed)| themed.text);
     let vp_rect = Rect::from_min_size(
         egui::Pos2::ZERO,
         egui::vec2(s.frame.viewport[0].max(1.0), s.frame.viewport[1].max(1.0)),
@@ -2927,6 +3033,31 @@ pub fn float_host(key: &str, r: Rect) {
     }
 }
 
+fn main_rect_of(tree: Option<&HostTree>) -> Option<Rect> {
+    let r = tree?
+        .nodes
+        .iter()
+        .find(|n| n.key == dom_anchors::keys::MAIN)?
+        .rect?;
+    Some(Rect::from_min_size(
+        egui::pos2(r[0], r[1]),
+        egui::vec2(r[2], r[3]),
+    ))
+}
+
+/// Resolves clicks/wheel events that landed on `#main`'s empty background or
+/// scrollbar gutter (`Host("")`) to `Host("main")` so `#main`/`document`
+/// listeners (e.g. `scroll-restore`) see the target inside `#main`.
+fn resolve_main_target(t: DomTarget, p: egui::Pos2, tree: Option<&HostTree>) -> DomTarget {
+    if matches!(&t, DomTarget::Host(k) if k.is_empty())
+        && main_rect_of(tree).is_some_and(|r| r.expand2(egui::vec2(16.0, 0.0)).contains(p))
+    {
+        DomTarget::Host(dom_anchors::keys::MAIN.into())
+    } else {
+        t
+    }
+}
+
 /// `:hover` state and `mousemove` for plugins that use them: the element
 /// under the pointer (a plugin element drawn this frame, else the deepest
 /// anchor whose rect holds the pointer) and the pointer position, at most
@@ -3132,7 +3263,11 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
         let pressed = ctx.input(|i| i.pointer.button_pressed(egui_btn));
         let released = ctx.input(|i| i.pointer.button_released(egui_btn));
         if pressed && let Some(p) = latest_pos {
-            let t = hover_target.clone().unwrap_or_else(target);
+            let t = resolve_main_target(
+                hover_target.clone().unwrap_or_else(target),
+                p,
+                s.sent.as_deref(),
+            );
             let target_ptr = match &t {
                 DomTarget::Node(_) => under.is_some_and(|h| h.pointer_press),
                 DomTarget::Host(k) => {
@@ -3200,7 +3335,13 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
                 .position(|a| a.button == dom_button)
                 .map(|idx| s.active_presses.remove(idx));
             let p = latest_pos.or(s.press_at).unwrap_or_default();
-            let hovered_now = pos.map(|_| hover_target.clone().unwrap_or_else(target));
+            let hovered_now = pos.map(|hp| {
+                resolve_main_target(
+                    hover_target.clone().unwrap_or_else(target),
+                    hp,
+                    s.sent.as_deref(),
+                )
+            });
             let (release_target, want_ptr, want_mouse) = if let Some(active) = active {
                 let prefer_active = (active.target_ptr || active.target_mouse)
                     && hovered_now.as_ref() != Some(&active.target);
@@ -3265,6 +3406,39 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
         }
     }
     s.text_point = None;
+    // Passive (non-stealing) wheel forwarding for `#main`/`document` listeners
+    // (e.g. scroll-restore). Does not call `take_wheel`, so native scrolling is
+    // untouched; plugin widgets that actively consumed wheel already cleared it.
+    let doc_wheel = doc_listens("wheel");
+    let main_wheel = host_listens(dom_anchors::keys::MAIN, "wheel");
+    if doc_wheel || main_wheel {
+        let delta = wheel_delta(ctx);
+        if delta != egui::Vec2::ZERO {
+            let p = latest_pos.unwrap_or_default();
+            let t = resolve_main_target(
+                hover_target.clone().unwrap_or_else(target),
+                p,
+                s.sent.as_deref(),
+            );
+            let over_main = matches!(&t, DomTarget::Host(k) if k == dom_anchors::keys::MAIN)
+                || main_rect_of(s.sent.as_deref()).is_some_and(|r| r.contains(p));
+            if doc_wheel || over_main {
+                let m = ctx.input(|i| i.modifiers);
+                emit(
+                    luna,
+                    DomEvent {
+                        target: t,
+                        kind: "wheel".into(),
+                        data: json!({
+                            "deltaX": -delta.x, "deltaY": -delta.y, "deltaMode": 0,
+                            "clientX": p.x, "clientY": p.y, "pageX": p.x, "pageY": p.y,
+                            "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
+                        }),
+                    },
+                );
+            }
+        }
+    }
     // Moves go out while a document-level listener wants them (oneko), or
     // to a plugin element under the pointer that listens itself. Only emit
     // the specific move event type(s) that are actually listened for.
@@ -4552,10 +4726,18 @@ pub fn footer_shade() -> bool {
 
 /// TIDAL's frosted chip under the back and forward arrows
 /// (`div._container_bb78f1d { background:
-/// var(--frosted-glass-floating-surface) }`): a theme's value of the token
-/// (Tidal Light's `#dbdbdb59`), or TIDAL's own `#282828bf` under a theme
-/// that leaves it, light or dark. Without a theme, the palette's chip.
+/// var(--frosted-glass-floating-surface) }`): under an active native theme,
+/// matches the theme's light/dark polarity; under a Luna CSS theme, uses
+/// the theme's value of the token (Tidal Light's `#dbdbdb59`), or TIDAL's
+/// own `#282828bf` when left unset. Without a theme, the palette's chip.
 pub fn frosted_chip(palette: &Palette) -> Color32 {
+    if crate::native_theme::is_active() {
+        return if palette.dark {
+            Color32::from_rgba_unmultiplied(40, 40, 40, 191)
+        } else {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 18)
+        };
+    }
     let token = on()
         .then(|| {
             with(|s| {
@@ -5814,7 +5996,7 @@ fn nav_style_now(key: &str) -> Option<NavStyle> {
 /// fill. The sidebar is that black with no theme, and a theme that colours
 /// the sidebar alone shows a black band there.
 pub fn library_heading_box(dark: bool) -> Option<Color32> {
-    if !on() || !dark || with(|s| s.overlay.hosts.is_empty()) {
+    if !on() || !dark || crate::native_theme::is_active() || with(|s| s.overlay.hosts.is_empty()) {
         return None;
     }
     let tidal = with(|s| {
@@ -7091,7 +7273,7 @@ pub fn home_tile(
     subtitle: &str,
 ) -> Option<String> {
     if !on() {
-        return None;
+        return crate::native_theme::is_active().then(|| "tile-item:native".to_string());
     }
     let mut key = None;
     note(|f| {
@@ -7716,6 +7898,9 @@ pub struct CoverStyle {
     /// border-radius: var(--border-radius) !important }`, no value: square).
     /// `None` keeps the circle.
     pub portrait: Option<f32>,
+    /// `background-image: url(...)` resolved from the cover or its wrapper
+    /// boxes (e.g. avatar replacement plugins).
+    pub background_url: Option<String>,
 }
 
 /// A percentage `border-radius` of half or more: TIDAL's circle.
@@ -7743,6 +7928,7 @@ impl CoverStyle {
             filter: None,
             transition: None,
             portrait: None,
+            background_url: None,
         }
     }
 }
@@ -7849,6 +8035,10 @@ fn cover_style_uncached(boxes: &[String]) -> Option<CoverStyle> {
                     }
                 }
                 style.box_shadows.extend(layers);
+                found = true;
+            }
+            if let Some(url) = style_bg_url(s, vars) {
+                style.background_url = Some(url);
                 found = true;
             }
             found.then_some(())
@@ -8897,25 +9087,54 @@ pub fn take_scroll_top(key: &str) -> Option<f32> {
 }
 
 /// `main`'s scroll position and content height (scroll-to-playing looks
-/// for the scroll container by them); `scroll` goes to listeners when it moves.
+/// for the scroll container by them); `scroll` goes to listeners when it moves,
+/// throttled to 33ms with a trailing-edge flush on settle.
 pub fn main_scroll(ui: &egui::Ui, top: f32, height: f32, viewport: Rect) {
     if !on() {
         return;
     }
-    let moved = with(|s| {
+    let action = with(|s| {
         s.frame.main_scroll = Some([top, height.max(viewport.height())]);
         let moved = s.main_top.is_some_and(|t| (t - top).abs() > 0.5);
         s.main_top = Some(top);
-        moved
+        if !moved {
+            return None;
+        }
+        let wants_scroll = s
+            .overlay
+            .hosts
+            .get(dom_anchors::keys::MAIN)
+            .is_some_and(|h| h.listens.iter().any(|l| l == "scroll"))
+            || s.overlay
+                .hosts
+                .get("")
+                .is_some_and(|h| h.listens.iter().any(|l| l == "scroll"));
+        if !wants_scroll {
+            s.main_scroll_pending = None;
+            return None;
+        }
+        let elapsed = s
+            .main_scroll_sent_at
+            .map_or(SCROLL_SYNC_THROTTLE, |t| t.elapsed());
+        if elapsed >= SCROLL_SYNC_THROTTLE {
+            s.main_scroll_sent_at = Some(Instant::now());
+            s.main_scroll_pending = None;
+            Some(Ok((top, height)))
+        } else {
+            s.main_scroll_pending = Some((top, height));
+            Some(Err(SCROLL_SYNC_THROTTLE - elapsed))
+        }
     });
-    if moved && (listens(dom_anchors::keys::MAIN, "scroll") || listens("", "scroll")) {
-        send(
-            DomTarget::Host(dom_anchors::keys::MAIN.into()),
-            "scroll",
-            json!({ "scrollTop": top, "scrollHeight": height }),
-        );
+    if let Some(res) = action {
+        match res {
+            Ok((top, height)) => send(
+                DomTarget::Host(dom_anchors::keys::MAIN.into()),
+                "scroll",
+                json!({ "scrollTop": top, "scrollHeight": height }),
+            ),
+            Err(wait) => ui.ctx().request_repaint_after(wait),
+        }
     }
-    let _ = ui;
 }
 
 /// The rect where the page itself is drawn (the scroll area).
@@ -8991,7 +9210,7 @@ pub(crate) fn viewport() -> [f32; 2] {
 /// sidebar card), `None` while Luna is off or no theme moves the shell.
 /// Resolved once per overlay change and window size.
 pub fn theme_layout(ctx: &egui::Context) -> Option<Arc<super::theme_layout::ThemeLayout>> {
-    if !on() {
+    if !on() || crate::native_theme::is_active() {
         return None;
     }
     let size = ctx.content_rect().size();
@@ -9299,27 +9518,40 @@ pub fn attr(key: &str, name: &str) -> Option<String> {
     })
 }
 
-/// Whether a plugin set the `src` of one of TIDAL's elements in `o`.
+/// Whether a plugin set the `src` of one of TIDAL's elements or a `url(...)`
+/// `background-image` in `o`.
 fn sets_pictures(o: &DomOverlay) -> bool {
-    o.hosts
-        .values()
-        .any(|h| h.attrs.iter().any(|(n, _)| n == "src"))
+    o.hosts.values().any(|h| {
+        h.attrs.iter().any(|(n, _)| n == "src")
+            || h.style
+                .background_image
+                .as_deref()
+                .is_some_and(|b| contains_ascii_icase(b, "url("))
+    })
 }
 
 /// The picture a plugin put in one of TIDAL's `<img>` elements in place of
 /// TIDAL's (`img.src = ...`: uwu-ifier's nekos on every image, AltPlay's
-/// cover of the song it plays), when the art loader can fetch it. Every
-/// native picture that is an `img` in TIDAL draws through here, `key` being
-/// that `img`'s anchor. The key is only built while some plugin set a
-/// picture, and the art loader fetches and decodes a picture only when it
-/// is painted, at the size painted, so pictures no plugin changed cost
-/// nothing more.
+/// cover of the song it plays, or CSS `background-image: url(...)` on a
+/// profile avatar), when the art loader can fetch it. Every native picture
+/// that is an `img` in TIDAL draws through here, `key` being that `img`'s
+/// anchor. The key is only built while some plugin set a picture, and the art
+/// loader fetches and decodes a picture only when it is painted, at the size
+/// painted, so pictures no plugin changed cost nothing more.
 pub fn picture<K: AsRef<str>>(key: impl FnOnce() -> K) -> Option<String> {
     if !on() || !with(|s| s.pictures) {
         return None;
     }
-    attr(key().as_ref(), "src")
+    let key = key();
+    let k = key.as_ref();
+    attr(k, "src")
         .filter(|src| src.starts_with("https://") || src.starts_with("http://"))
+        .or_else(|| background_url(k))
+        .or_else(|| {
+            (k == dom_anchors::keys::PROFILE_PIC_IMG)
+                .then(|| background_url(dom_anchors::keys::PROFILE_PIC))
+                .flatten()
+        })
 }
 
 fn style_color(
@@ -9656,17 +9888,20 @@ fn fold_veil(fill: Color32, veil: Color32) -> Color32 {
     )
 }
 
+/// Extracts a safe `url(...)` from a style's `background-image`.
+fn style_bg_url(style: &Style, vars: &BTreeMap<String, String>) -> Option<String> {
+    let image = css::resolve_vars(style.background_image.as_deref()?, vars);
+    let start = image.find("url(")? + 4;
+    let end = image[start..].find(')')? + start;
+    let url = image[start..end]
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'');
+    (!url.is_empty() && css::safe_uri(url)).then(|| url.to_string())
+}
+
 /// The `url(...)` of a plugin's `background-image` on an anchor.
 pub fn background_url(key: &str) -> Option<String> {
-    host(key, |h, vars| {
-        let image = css::resolve_vars(h.style.background_image.as_deref()?, vars);
-        let start = image.find("url(")? + 4;
-        let end = image[start..].find(')')? + start;
-        let url = image[start..end]
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'');
-        (!url.is_empty() && css::safe_uri(url)).then(|| url.to_string())
-    })
+    host(key, |h, vars| style_bg_url(&h.style, vars))
 }
 
 /// A plugin's border on an anchor (`border` style), or `fallback` when a
@@ -9907,6 +10142,16 @@ pub fn display(key: &str) -> Option<String> {
 /// (radiant-lyrics' `12px 12px 0 0` on the Lyrics tab while its menu hangs
 /// under it).
 pub fn corners(key: &str) -> Option<egui::CornerRadius> {
+    if let Some(nt) = crate::native_theme::active()
+        && key.starts_with("tile-item:")
+    {
+        let r = if nt.corners.card <= 0.5 {
+            0
+        } else {
+            nt.corners.card.clamp(0.0, 12.0).round() as u8
+        };
+        return Some(egui::CornerRadius::same(r));
+    }
     let viewport = viewport();
     host(key, |h, vars| {
         let value = h.style.border_radius.as_deref()?;
@@ -10678,13 +10923,13 @@ pub fn filter_raw_input(raw: &mut egui::RawInput) {
         if keys_first
             && let egui::Event::Key {
                 key,
+                physical_key,
                 pressed: true,
                 repeat,
                 modifiers,
-                ..
             } = e
         {
-            if !key_press(key, repeat, modifiers) {
+            if !key_press(key, physical_key, repeat, modifiers) {
                 events.push(e);
             }
             continue;
@@ -10831,13 +11076,19 @@ const KEY_WAIT: Duration = Duration::from_millis(50);
 /// A key pressed outside a text field while a plugin's listener hears keys
 /// before TIDAL's shortcuts: sends its `keydown` and waits briefly for the
 /// listeners; whether one stopped it before it bubbled to the document.
-fn key_press(key: egui::Key, repeat: bool, m: egui::Modifiers) -> bool {
+fn key_press(
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    repeat: bool,
+    m: egui::Modifiers,
+) -> bool {
+    let numpad = track_numpad_state(key, physical_key, true);
     let Some((luna, event)) = with(|s| {
         s.keydowns_sent = true;
         let event = DomEvent {
             target: DomTarget::Host(String::new()),
             kind: "keydown".into(),
-            data: key_data(key, repeat, m),
+            data: key_data_with_physical(key, physical_key, repeat, m, numpad),
         };
         #[cfg(test)]
         TEST_EVENTS.with(|e| e.borrow_mut().push(event.clone()));
@@ -11078,17 +11329,17 @@ fn forward_keys(ctx: &egui::Context) {
     if !down && !up {
         return;
     }
-    let events: Vec<(egui::Key, bool, bool, egui::Modifiers)> = ctx.input(|i| {
+    let events: Vec<(egui::Key, Option<egui::Key>, bool, bool, egui::Modifiers)> = ctx.input(|i| {
         i.events
             .iter()
             .filter_map(|e| match e {
                 egui::Event::Key {
                     key,
+                    physical_key,
                     pressed,
                     repeat,
                     modifiers,
-                    ..
-                } => Some((*key, *pressed, *repeat, *modifiers)),
+                } => Some((*key, *physical_key, *pressed, *repeat, *modifiers)),
                 _ => None,
             })
             .collect()
@@ -11097,25 +11348,121 @@ fn forward_keys(ctx: &egui::Context) {
     if events.is_empty() || ctx.egui_wants_keyboard_input() {
         return;
     }
-    for (key, pressed, repeat, m) in events {
+    for (key, physical_key, pressed, repeat, m) in events {
+        let numpad = track_numpad_state(key, physical_key, pressed);
         if (pressed && !down) || (!pressed && !up) {
             continue;
         }
         send(
             DomTarget::Host(String::new()),
             if pressed { "keydown" } else { "keyup" },
-            key_data(key, repeat, m),
+            key_data_with_physical(key, physical_key, repeat, m, numpad),
         );
     }
 }
 
-/// A key event's `key`, `code`, `repeat` and modifier fields.
-fn key_data(key: egui::Key, repeat: bool, m: egui::Modifiers) -> serde_json::Value {
-    let (dom_key, code) = dom_key(key, m.shift);
+/// Maps `egui::Key::Num0..=Num9` to `0..=9`.
+fn numpad_digit_index(key: egui::Key) -> Option<u8> {
+    match key {
+        egui::Key::Num0 => Some(0),
+        egui::Key::Num1 => Some(1),
+        egui::Key::Num2 => Some(2),
+        egui::Key::Num3 => Some(3),
+        egui::Key::Num4 => Some(4),
+        egui::Key::Num5 => Some(5),
+        egui::Key::Num6 => Some(6),
+        egui::Key::Num7 => Some(7),
+        egui::Key::Num8 => Some(8),
+        egui::Key::Num9 => Some(9),
+        _ => None,
+    }
+}
+
+/// Queries whether the physical Windows numpad digit key (`VK_NUMPAD0..=9`) is
+/// currently held down, disambiguating `Numpad0..9` from top-row `Digit0..9`
+/// since `egui-winit` maps both to `egui::Key::Num0..9`.
+#[cfg(target_os = "windows")]
+fn os_numpad_digit_down(digit: u8) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_NUMPAD0};
+    let vk = i32::from(VK_NUMPAD0) + i32::from(digit);
+    // SAFETY: `GetAsyncKeyState` takes a plain virtual-key integer and has no pointer/memory preconditions.
+    let state = unsafe { GetAsyncKeyState(vk) };
+    (state as u16) & 0x8000 != 0
+}
+
+#[cfg(not(target_os = "windows"))]
+fn os_numpad_digit_down(_digit: u8) -> bool {
+    false
+}
+
+/// Tracks physical numpad key presses across `keydown`/`keyup` pairs.
+fn track_numpad_state(key: egui::Key, physical_key: Option<egui::Key>, pressed: bool) -> bool {
+    let digit = physical_key
+        .and_then(numpad_digit_index)
+        .or_else(|| numpad_digit_index(key));
+    let Some(d) = digit else {
+        return false;
+    };
+    let numlock_off_numpad =
+        physical_key.is_some_and(|pk| pk != key && numpad_digit_index(pk).is_some());
+    with(|s| {
+        if pressed {
+            let is_numpad = numlock_off_numpad || os_numpad_digit_down(d);
+            s.pressed_numpad[usize::from(d)] = is_numpad;
+            is_numpad
+        } else {
+            let was = std::mem::take(&mut s.pressed_numpad[usize::from(d)]);
+            was || numlock_off_numpad
+        }
+    })
+}
+
+/// A key event's `key`, `code`, `repeat` and modifier fields, preserving
+/// physical `Numpad0..9` codes when the key originated from the numpad.
+fn key_data_with_physical(
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    repeat: bool,
+    m: egui::Modifiers,
+    numpad: bool,
+) -> serde_json::Value {
+    let (dom_key, code) = dom_key_with_physical(key, physical_key, m.shift, numpad);
     json!({
         "key": dom_key, "code": code, "repeat": repeat,
         "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
     })
+}
+
+/// DOM `key` and `code` for an `egui::Event::Key` in plugin windows and the
+/// main document, preserving physical `Numpad0..9` when detected.
+pub fn dom_key_event(
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    pressed: bool,
+    shift: bool,
+) -> (String, String) {
+    let numpad = track_numpad_state(key, physical_key, pressed);
+    dom_key_with_physical(key, physical_key, shift, numpad)
+}
+
+/// Pure DOM `(key, code)` mapping with optional physical key and numpad flag.
+pub fn dom_key_with_physical(
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    shift: bool,
+    numpad: bool,
+) -> (String, String) {
+    if let Some(pk) = physical_key
+        && let Some(d) = numpad_digit_index(pk)
+        && (numpad || pk != key)
+    {
+        let (logical, _) = dom_key(key, shift);
+        return (logical, format!("Numpad{d}"));
+    }
+    if numpad && let Some(d) = numpad_digit_index(key) {
+        return (d.to_string(), format!("Numpad{d}"));
+    }
+    dom_key(key, shift)
 }
 
 /// DOM `key` and `code` for an egui key.
@@ -11156,7 +11503,7 @@ pub fn is_themed() -> bool {
     if !on() {
         return false;
     }
-    with(|s| s.theme.as_ref().is_some_and(|(_, _, p)| p.themed))
+    with(|s| s.theme.as_ref().is_some_and(|(_, _, _, p)| p.themed))
 }
 
 /// Whether any Luna theme or stylesheet has active visual overrides (palette
@@ -11169,7 +11516,7 @@ pub fn has_visual_theme() -> bool {
     with(|s| {
         s.has_host_styles
             || !s.overlay.vars.is_empty()
-            || s.theme.as_ref().is_some_and(|(_, _, p)| p.themed)
+            || s.theme.as_ref().is_some_and(|(_, _, _, p)| p.themed)
     })
 }
 
@@ -11381,19 +11728,44 @@ pub fn themed_palette(base: Palette) -> Palette {
     if !on() {
         return base;
     }
+    let native_active = crate::native_theme::is_active();
     with(|s| {
         let version = s.overlay.version;
-        if let Some((v, b, themed)) = &s.theme
-            && *v == version
+        let root_version = s.overlay.root_theme_version;
+        let theme_text_color = s
+            .overlay
+            .hosts
+            .get(dom_anchors::keys::THEME_TEXT)
+            .and_then(|h| h.style.color.as_deref());
+        if let Some((v, na, b, themed)) = &s.theme
+            && *na == native_active
             && *b == base
         {
-            return *themed;
+            let version_hit = *v == version;
+            let root_hit = native_active
+                && root_version != 0
+                && s.theme_cache_key.as_ref().is_some_and(|(rv, tc)| {
+                    *rv == root_version && tc.as_deref() == theme_text_color
+                });
+            if version_hit || root_hit {
+                return *themed;
+            }
         }
-        let themed = themed(&base, &s.overlay);
-        let same_vars = s.theme.as_ref().is_some_and(|(_, prev_base, prev_themed)| {
-            *prev_base == base && *prev_themed == themed
-        }) && s.vars_root_version == Some(s.overlay.root_theme_version);
-        s.theme = Some((version, base, themed));
+        let themed = if native_active {
+            themed_over_native(&base, &s.overlay)
+        } else {
+            themed(&base, &s.overlay)
+        };
+        let same_vars = s
+            .theme
+            .as_ref()
+            .is_some_and(|(_, prev_na, prev_base, prev_themed)| {
+                *prev_na == native_active && *prev_base == base && *prev_themed == themed
+            })
+            && s.vars_root_version == Some(root_version);
+        s.theme = Some((version, native_active, base, themed));
+        s.theme_cache_key =
+            (root_version != 0).then(|| (root_version, theme_text_color.map(str::to_string)));
         if same_vars {
             return themed;
         }
@@ -11478,7 +11850,7 @@ pub fn wave_tokens(p: &Palette) -> BTreeMap<String, String> {
         ),
         (
             "--wave-color-solid-contrast-fill",
-            if p.themed {
+            if p.themed && p.dark {
                 "#ffffff".into()
             } else {
                 hex(p.text)
@@ -11714,6 +12086,19 @@ pub fn wave_tokens(p: &Palette) -> BTreeMap<String, String> {
         out.push((k.to_string(), v));
     }
     out.push((
+        "--market-core-fill-dark-color".into(),
+        if p.dark {
+            hex(p.panel)
+        } else {
+            "#141414".into()
+        },
+    ));
+    out.push(("--market-core-radius-none".into(), "0px".into()));
+    out.push(("--market-core-radius-100".into(), "4px".into()));
+    out.push(("--market-core-radius-200".into(), "8px".into()));
+    out.push(("--market-core-radius-300".into(), "12px".into()));
+    out.push(("--market-core-radius-full".into(), "9999px".into()));
+    out.push((
         "--market-core-yellow-text-color".into(),
         if p.dark {
             "#ffbf00".into()
@@ -11752,11 +12137,157 @@ pub fn vars() -> Arc<BTreeMap<String, String>> {
     with(|s| s.vars.clone())
 }
 
+/// Additive palette layering when a pure-Rust `NativeTheme` is active:
+/// preserves `base` (`NativeTheme`'s resolved palette) untouched unless an
+/// active non-theme visual plugin (e.g. CoverTheme, radiant-lyrics) explicitly
+/// declares token or page colour overrides in `o`.
+pub(crate) fn themed_over_native(base: &Palette, o: &DomOverlay) -> Palette {
+    if o.vars.is_empty()
+        && o.page.background_color.is_none()
+        && o.page.color.is_none()
+        && o.hosts.is_empty()
+    {
+        return *base;
+    }
+    let mut p = *base;
+    let mut overridden = false;
+    let var = |names: &[&str]| {
+        names.iter().find_map(|n| {
+            let v = o.vars.get(*n)?;
+            let c = css::color(&css::resolve_vars(v, &o.vars))?;
+            (c.a() > 0).then_some(c)
+        })
+    };
+    let host_color = |key: &str| {
+        let v = o.hosts.get(key)?.style.color.as_deref()?;
+        css::color(&css::resolve_vars(v, &o.vars)).filter(|c| c.a() > 0)
+    };
+    if let Some(c) = var(&[
+        "--wave-color-solid-base-fill",
+        "--wave-color-solid-base-base",
+        "--wave-color-background",
+        "--wave-color-solid-base-darkest",
+    ])
+    .or_else(|| {
+        o.page
+            .background_color
+            .as_deref()
+            .and_then(|v| css::color(&css::resolve_vars(v, &o.vars)))
+            .filter(|c| c.a() > 0 && !(base.tidal_dark() && *c == base.window))
+    }) {
+        p.window = opaque(c);
+        p.dark = luminance(p.window) < 0.5;
+        overridden = true;
+    }
+    if let Some(c) = var(&["--wave-color-solid-base-bright"]) {
+        p.panel = opaque_over(c, p.window);
+        overridden = true;
+    }
+    if let Some(c) = var(&[
+        "--wave-color-solid-base-brighter",
+        "--wave-color-solid-base-brighter-fill",
+    ]) {
+        p.surface = opaque_over(c, p.window);
+        overridden = true;
+    }
+    if let Some(c) = var(&[
+        "--wave-color-solid-base-brightest",
+        "--wave-color-background-hover",
+    ]) {
+        p.surface_hover = opaque_over(c, p.window);
+        overridden = true;
+    }
+    if let Some(c) = var(&["--wave-color-background-active"]) {
+        p.surface_active = opaque_over(c, p.window);
+        overridden = true;
+    }
+    if let Some(c) = var(&["--wave-color-background-elevated"]) {
+        p.overlay = opaque_over(c, p.window);
+        overridden = true;
+    }
+    if let Some(c) = var(&["--wave-color-border"]) {
+        p.outline = opaque_over(c, p.window);
+        overridden = true;
+    }
+    if let Some(c) = host_color(dom_anchors::keys::THEME_TEXT)
+        .or_else(|| {
+            var(&[
+                "--wave-color-text-main",
+                "--wave-color-text",
+                "--wave-color-solid-contrast-fill",
+                "--market-core-text-10-color",
+            ])
+        })
+        .or_else(|| {
+            o.page
+                .color
+                .as_deref()
+                .and_then(|v| css::color(&css::resolve_vars(v, &o.vars)))
+                .filter(|c| c.a() > 0)
+        })
+    {
+        p.text = opaque_over(c, p.window);
+        overridden = true;
+    }
+    if let Some(c) = var(&[
+        "--wave-color-text-secondary",
+        "--wave-color-solid-contrast-darker",
+        "--market-core-text-20-color",
+    ]) {
+        p.secondary = opaque_over(c, p.window);
+        overridden = true;
+    }
+    if let Some(c) = var(&[
+        "--wave-color-text-tertiary",
+        "--wave-color-solid-contrast-darkest",
+        "--market-core-text-30-color",
+    ]) {
+        p.dim = opaque_over(c, p.window);
+        overridden = true;
+    }
+    if let Some(c) = var(&[
+        "--wave-color-solid-accent-fill",
+        "--wave-color-solid-accent-base",
+        "--wave-color-accent",
+    ]) {
+        p.accent = opaque(c);
+        p.accent_hover = var(&["--wave-color-solid-accent-bright"])
+            .map(opaque)
+            .unwrap_or_else(|| blend(p.accent, Color32::WHITE, 0.3));
+        p.on_accent = if luminance(p.accent) > 0.5 {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        };
+        overridden = true;
+    }
+    if let Some(c) = var(&[
+        "--wave-color-solid-warning-fill",
+        "--wave-color-text-danger",
+        "--wave-color-solid-rainbow-red-fill",
+    ]) {
+        p.danger = opaque(c);
+        overridden = true;
+    }
+    if let Some(c) = var(&["--wave-color-solid-rainbow-yellow-fill"]) {
+        p.warning = opaque(c);
+        overridden = true;
+    }
+    if overridden {
+        readable(&mut p, base);
+    }
+    p.themed = base.themed || p != *base;
+    p
+}
+
 /// [`themed_palette`]'s mapping, pure: TIDAL's design tokens a theme sets
 /// (`--wave-color-solid-base-fill` and the rest of the ramp, text, accent,
 /// warning), the page's background and text colour, the text colour themes
 /// give TIDAL's `[data-wave-color]` text roles (over the tokens).
 pub fn themed(base: &Palette, o: &DomOverlay) -> Palette {
+    if crate::native_theme::is_active() {
+        return themed_over_native(base, o);
+    }
     let mut p = *base;
     let var = |names: &[&str]| {
         names.iter().find_map(|n| {
@@ -14930,7 +15461,8 @@ pub fn paint_page(ui: &egui::Ui) {
     // with no picture is TIDAL's black body there; eframe's grey ground
     // showed through in Tidalfast) or lays a picture under it.
     let clear = stacked_fill(dom_anchors::keys::MAIN).is_some_and(|c| c.a() < 255);
-    if clear || see_through() {
+    let native_canvas = crate::native_theme::active().is_some_and(|nt| nt.has_canvas_bg());
+    if (clear || see_through()) && !(native_canvas && o.page.background_color.is_none()) {
         ui.painter()
             .rect_filled(ui.max_rect(), 0.0, document_fill(&o));
     }
@@ -16541,7 +17073,7 @@ fn paint_dots(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DotMeshKey {
-    r: [u32; 4],
+    size: [u32; 2],
     at: [u32; 2],
     radius: u32,
     tile: [u32; 2],
@@ -16555,12 +17087,23 @@ const LINEAR_ROUNDED_MESH_CACHE_CAP: usize = 96;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RadialMeshKey {
-    r: [u32; 4],
+    size: [u32; 2],
     center: [u32; 2],
     radii: [u32; 2],
     corner: Option<egui::CornerRadius>,
     repeating: bool,
     stops_hash: u64,
+}
+
+fn translate_mesh(mesh: &Arc<egui::Mesh>, delta: egui::Vec2) -> egui::Shape {
+    if delta == egui::Vec2::ZERO {
+        return egui::Shape::Mesh(Arc::clone(mesh));
+    }
+    let mut out = (**mesh).clone();
+    for v in &mut out.vertices {
+        v.pos += delta;
+    }
+    egui::Shape::Mesh(Arc::new(out))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16657,6 +17200,10 @@ fn paint_dots_rounded(
     if w < 4.0 || h < 4.0 {
         return;
     }
+    let origin = r.min.to_vec2();
+    let local_r = Rect::from_min_size(egui::Pos2::ZERO, r.size());
+    let local_vis = visible.translate(-origin);
+    let local_clip = clip_rounded.map(|(hr, cr)| (hr.translate(-origin), cr));
     let rect_bits = |b: Rect| {
         [
             b.min.x.to_bits(),
@@ -16666,12 +17213,12 @@ fn paint_dots_rounded(
         ]
     };
     let key = DotMeshKey {
-        r: rect_bits(r),
+        size: [r.width().to_bits(), r.height().to_bits()],
         at: [at[0].to_bits(), at[1].to_bits()],
         radius: radius.to_bits(),
         tile: [w.to_bits(), h.to_bits()],
-        clip_rounded: clip_rounded.map(|(hr, cr)| (rect_bits(hr), cr)),
-        visible: rect_bits(visible),
+        clip_rounded: local_clip.map(|(hr, cr)| (rect_bits(hr), cr)),
+        visible: rect_bits(local_vis),
     };
     let template = DOT_MESH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -16699,24 +17246,25 @@ fn paint_dots_rounded(
         }
         let ox = w * at[0];
         let oy = h * at[1];
-        let col_start = ((visible.left() - outer_r - r.left() - ox) / w)
+        let col_start = ((local_vis.left() - outer_r - local_r.left() - ox) / w)
             .floor()
             .max(0.0) as i32;
-        let col_end = ((visible.right() + outer_r - r.left() - ox) / w)
+        let col_end = ((local_vis.right() + outer_r - local_r.left() - ox) / w)
             .ceil()
             .max(0.0) as i32;
-        let row_start = ((visible.top() - outer_r - r.top() - oy) / h)
+        let row_start = ((local_vis.top() - outer_r - local_r.top() - oy) / h)
             .floor()
             .max(0.0) as i32;
-        let row_end = ((visible.bottom() + outer_r - r.top() - oy) / h)
+        let row_end = ((local_vis.bottom() + outer_r - local_r.top() - oy) / h)
             .ceil()
             .max(0.0) as i32;
         let cols = (col_end - col_start + 1).max(0) as usize;
         let rows = (row_end - row_start + 1).max(0) as usize;
         let est = cols.saturating_mul(rows).min(8192);
         // Batch every visible dot of the tiled layer into a single template Mesh
-        // (WHITE inner vertices, TRANSPARENT AA fringe) so animated color/alpha
-        // frames recolor in-place without repeating trig or clipping.
+        // in local `(0, 0)..(w, h)` space (WHITE inner vertices, TRANSPARENT AA
+        // fringe) so scrolling and animated color frames reuse it without
+        // repeating trig or rounded-corner clipping.
         let mut mesh = egui::Mesh::default();
         mesh.vertices.reserve(est * (1 + segs * 2));
         mesh.indices.reserve(est * (segs * 9));
@@ -16724,18 +17272,18 @@ fn paint_dots_rounded(
         let clear = Color32::TRANSPARENT;
         let s = segs as u32;
         for row in row_start..=row_end {
-            let y = r.top() + (row as f32) * h;
-            if y >= r.bottom() {
+            let y = local_r.top() + (row as f32) * h;
+            if y >= local_r.bottom() {
                 break;
             }
             let cy = y + oy;
             for col in col_start..=col_end {
-                let x = r.left() + (col as f32) * w;
-                if x >= r.right() {
+                let x = local_r.left() + (col as f32) * w;
+                if x >= local_r.right() {
                     break;
                 }
                 let c = egui::pos2(x + ox, cy);
-                if let Some((hr, cr)) = clip_rounded
+                if let Some((hr, cr)) = local_clip
                     && cr != egui::CornerRadius::ZERO
                     && !point_in_rounded_rect(c, hr, cr)
                 {
@@ -16770,7 +17318,7 @@ fn paint_dots_rounded(
         if color == Color32::WHITE {
             painter
                 .with_clip_rect(visible)
-                .add(egui::Shape::Mesh(template));
+                .add(translate_mesh(&template, origin));
             return;
         }
         let tinted = DOT_TINTED_CACHE.with(|cache| {
@@ -16784,7 +17332,9 @@ fn paint_dots_rounded(
             None
         });
         if let Some(mesh) = tinted {
-            painter.with_clip_rect(visible).add(egui::Shape::Mesh(mesh));
+            painter
+                .with_clip_rect(visible)
+                .add(translate_mesh(&mesh, origin));
             return;
         }
         let mut mesh = (*template).clone();
@@ -16801,7 +17351,9 @@ fn paint_dots_rounded(
             }
             cache.push((key, color, Arc::clone(&arc)));
         });
-        painter.with_clip_rect(visible).add(egui::Shape::Mesh(arc));
+        painter
+            .with_clip_rect(visible)
+            .add(translate_mesh(&arc, origin));
     }
 }
 
@@ -17158,14 +17710,12 @@ fn paint_radial_full(
     lengths: Option<&[Option<[f32; 2]>]>,
     corner: Option<egui::CornerRadius>,
 ) {
+    let origin = r.min.to_vec2();
+    let local_r = Rect::from_min_size(egui::Pos2::ZERO, r.size());
+    let local_center = egui::pos2(center.x - r.min.x, center.y - r.min.y);
     let key = RadialMeshKey {
-        r: [
-            r.min.x.to_bits(),
-            r.min.y.to_bits(),
-            r.max.x.to_bits(),
-            r.max.y.to_bits(),
-        ],
-        center: [center.x.to_bits(), center.y.to_bits()],
+        size: [r.width().to_bits(), r.height().to_bits()],
+        center: [local_center.x.to_bits(), local_center.y.to_bits()],
         radii: [radii.x.to_bits(), radii.y.to_bits()],
         corner,
         repeating,
@@ -17190,12 +17740,23 @@ fn paint_radial_full(
     };
     if let Some(mesh) = hit {
         let clip = painter.clip_rect().intersect(r);
-        painter.with_clip_rect(clip).add(egui::Shape::Mesh(mesh));
+        painter
+            .with_clip_rect(clip)
+            .add(translate_mesh(&mesh, origin));
         return;
     }
-    if let Some(mesh) = radial_mesh_full(r, center, radii, stops, at, repeating, lengths, corner) {
-        let clip = painter.clip_rect().intersect(r);
-        if lengths.is_none() {
+    if lengths.is_none() {
+        if let Some(mesh) = radial_mesh_full(
+            local_r,
+            local_center,
+            radii,
+            stops,
+            at,
+            repeating,
+            None,
+            corner,
+        ) {
+            let clip = painter.clip_rect().intersect(r);
             let arc = Arc::new(mesh);
             RADIAL_MESH_CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
@@ -17204,10 +17765,15 @@ fn paint_radial_full(
                 }
                 cache.push((key, stops.to_vec(), at.to_vec(), Arc::clone(&arc)));
             });
-            painter.with_clip_rect(clip).add(egui::Shape::Mesh(arc));
-        } else {
-            painter.with_clip_rect(clip).add(mesh);
+            painter
+                .with_clip_rect(clip)
+                .add(translate_mesh(&arc, origin));
         }
+    } else if let Some(mesh) =
+        radial_mesh_full(r, center, radii, stops, at, repeating, lengths, corner)
+    {
+        let clip = painter.clip_rect().intersect(r);
+        painter.with_clip_rect(clip).add(mesh);
     }
 }
 
@@ -18322,6 +18888,7 @@ pub(crate) fn test_overlay_keep(o: DomOverlay) {
     with(|s| {
         s.vars = o.vars.clone_arc();
         s.vars_root_version = None;
+        s.theme_cache_key = None;
         s.has_host_styles = overlay_has_host_styles(&o);
         HAS_HOST_STYLES.with(|h| h.set(s.has_host_styles));
         s.root_theme_gen = s.root_theme_gen.wrapping_add(1);
@@ -18464,10 +19031,12 @@ pub(crate) fn test_overlay(overlay: Option<DomOverlay>) {
             with(|s| {
                 s.vars = o.vars.clone_arc();
                 s.vars_root_version = None;
+                s.theme_cache_key = None;
                 s.has_host_styles = overlay_has_host_styles(&o);
                 HAS_HOST_STYLES.with(|h| h.set(s.has_host_styles));
                 s.root_theme_gen = s.root_theme_gen.wrapping_add(1);
                 s.theme_gen = s.theme_gen.wrapping_add(1);
+                s.element_families = None;
                 s.underlay.clear_plan();
                 s.underlay_flags = underlay::UnderlayFlags::from_overlay(&o);
                 s.has_anchored_injected = o.injected.iter().any(|i| !i.anchor.is_empty());
@@ -24153,7 +24722,7 @@ mod tests {
             carry_looks(s, &o2);
             s.overlay = Arc::new(o2);
             assert!(
-                s.theme.as_ref().is_some_and(|(v, _, _)| *v == 11),
+                s.theme.as_ref().is_some_and(|(v, _, _, _)| *v == 11),
                 "s.theme must carry when palette keys are unchanged"
             );
             let boxes = s.theme_boxes.as_ref().expect("theme_boxes carried");
@@ -24246,7 +24815,7 @@ mod tests {
             carry_looks(s, &o2);
             s.overlay = Arc::new(o2);
             assert!(
-                s.theme.as_ref().is_some_and(|(v, _, _)| *v == 21),
+                s.theme.as_ref().is_some_and(|(v, _, _, _)| *v == 21),
                 "s.theme must carry when resolved palette did not change"
             );
             assert!(
@@ -25214,6 +25783,7 @@ mod tests {
             .insert(dom_anchors::keys::MAIN_CONTAINER.into(), mc);
         s.theme = Some((
             2,
+            false,
             crate::theme::Palette::dark(),
             themed(&crate::theme::Palette::dark(), &new2),
         ));
@@ -25915,6 +26485,344 @@ mod tests {
         );
 
         test_clear_underlay();
+        test_overlay(None);
+    }
+
+    #[test]
+    fn themed_over_native_layers_plugin_accent_without_resetting_native_surfaces() {
+        let mut native = Palette::dark();
+        native.window = Color32::from_rgb(18, 20, 32);
+        native.panel = Color32::from_rgb(24, 27, 42);
+        native.surface = Color32::from_rgb(30, 34, 52);
+        native.overlay = Color32::from_rgb(36, 40, 62);
+
+        assert_eq!(themed_over_native(&native, &DomOverlay::default()), native);
+
+        let mut o = DomOverlay::default();
+        o.vars
+            .insert("--wave-color-solid-accent-fill".into(), "#e052a0".into());
+        let layered = themed_over_native(&native, &o);
+        assert_eq!(layered.accent, Color32::from_rgb(0xe0, 0x52, 0xa0));
+        assert_eq!(layered.window, native.window);
+        assert_eq!(layered.panel, native.panel);
+        assert_eq!(layered.surface, native.surface);
+        assert_eq!(layered.overlay, native.overlay);
+        assert!(layered.themed);
+    }
+
+    #[test]
+    fn radial_and_dot_mesh_caches_reuse_local_meshes_across_scroll_offsets() {
+        clear_gradient_mesh_caches();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let stops = [Color32::from_rgb(255, 100, 180), Color32::TRANSPARENT];
+        let at = [0.0_f32, 1.0_f32];
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter().with_clip_rect(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 800.0),
+            ));
+            let r1 = Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(120.0, 80.0));
+            let r2 = Rect::from_min_size(egui::pos2(10.0, 220.0), egui::vec2(120.0, 80.0));
+            paint_radial_full(
+                &p,
+                r1,
+                egui::pos2(70.0, 60.0),
+                egui::vec2(60.0, 40.0),
+                &stops,
+                &at,
+                false,
+                None,
+                Some(egui::CornerRadius::same(8)),
+            );
+            paint_radial_full(
+                &p,
+                r2,
+                egui::pos2(70.0, 260.0),
+                egui::vec2(60.0, 40.0),
+                &stops,
+                &at,
+                false,
+                None,
+                Some(egui::CornerRadius::same(8)),
+            );
+            paint_dots_rounded(
+                &p,
+                r1,
+                [0.5, 0.5],
+                1.5,
+                Color32::from_rgb(255, 255, 200),
+                Some([20.0, 20.0]),
+                Some((r1, egui::CornerRadius::same(8))),
+            );
+            paint_dots_rounded(
+                &p,
+                r2,
+                [0.5, 0.5],
+                1.5,
+                Color32::from_rgb(255, 255, 200),
+                Some([20.0, 20.0]),
+                Some((r2, egui::CornerRadius::same(8))),
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            RADIAL_MESH_CACHE.with(|c| c.borrow().len()),
+            1,
+            "scrolling radial gradient must reuse cached local-space mesh"
+        );
+        assert_eq!(
+            DOT_MESH_CACHE.with(|c| c.borrow().len()),
+            1,
+            "scrolling dot layer must reuse cached local-space mesh"
+        );
+        clear_gradient_mesh_caches();
+        assert_eq!(RADIAL_MESH_CACHE.with(|c| c.borrow().len()), 0);
+        assert_eq!(DOT_MESH_CACHE.with(|c| c.borrow().len()), 0);
+    }
+
+    #[test]
+    fn element_families_rebuilds_without_retaining_stale_fonts() {
+        use crate::luna::dom::{Injected, VNode};
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        test_overlay(Some(DomOverlay {
+            version: 101,
+            injected: vec![Injected {
+                anchor: "main".into(),
+                position: Position::Append,
+                nodes: vec![VNode {
+                    id: 1,
+                    tag: "span".into(),
+                    style: Style {
+                        font_family: Some("Wave2ETestMono".into()),
+                        ..Style::default()
+                    },
+                    ..VNode::default()
+                }],
+            }],
+            ..DomOverlay::default()
+        }));
+        fonts_tick(&ctx);
+        assert!(with(|s| {
+            s.element_families
+                .as_ref()
+                .is_some_and(|(_, list)| list.iter().any(|f| f == "Wave2ETestMono"))
+        }));
+
+        test_overlay(Some(DomOverlay {
+            version: 102,
+            ..DomOverlay::default()
+        }));
+        fonts_tick(&ctx);
+        assert!(with(|s| {
+            s.element_families
+                .as_ref()
+                .is_some_and(|(_, list)| list.is_empty())
+        }));
+        test_overlay(None);
+    }
+
+    struct NativeResetGuard;
+    impl Drop for NativeResetGuard {
+        fn drop(&mut self) {
+            crate::native_theme::clear();
+            test_overlay(None);
+        }
+    }
+
+    #[test]
+    fn frosted_chip_uses_light_surface_on_light_native_themes_and_preserves_dark() {
+        let _guard = NativeResetGuard;
+        let light_theme = crate::native_theme::presets::by_id("builtin:catppuccin").unwrap();
+        let resolved_light = crate::native_theme::resolve(light_theme, false, 1).unwrap();
+        let light_palette = resolved_light.palette;
+        crate::native_theme::set(Some(Arc::new(resolved_light)));
+        assert_eq!(
+            frosted_chip(&light_palette),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 18)
+        );
+
+        let resolved_dark = crate::native_theme::resolve(light_theme, true, 2).unwrap();
+        let dark_palette = resolved_dark.palette;
+        crate::native_theme::set(Some(Arc::new(resolved_dark)));
+        assert_eq!(
+            frosted_chip(&dark_palette),
+            Color32::from_rgba_unmultiplied(40, 40, 40, 191)
+        );
+    }
+
+    #[test]
+    fn library_heading_box_is_suppressed_under_native_theme() {
+        let _guard = NativeResetGuard;
+        let mut o = DomOverlay {
+            version: 201,
+            ..DomOverlay::default()
+        };
+        o.hosts
+            .insert("sidebar".to_string(), HostOverride::default());
+        test_overlay(Some(o));
+        assert!(library_heading_box(true).is_some());
+
+        let glass = crate::native_theme::presets::by_id("builtin:frosted-glass").unwrap();
+        let resolved = crate::native_theme::resolve(glass, true, 1).unwrap();
+        crate::native_theme::set(Some(Arc::new(resolved)));
+        assert_eq!(library_heading_box(true), None);
+    }
+
+    #[test]
+    fn home_tile_corners_respect_native_theme_sharp_corners() {
+        let _guard = NativeResetGuard;
+        let mono = crate::native_theme::presets::by_id("builtin:monospace-terminal").unwrap();
+        let resolved = crate::native_theme::resolve(mono, true, 1).unwrap();
+        crate::native_theme::set(Some(Arc::new(resolved)));
+        assert_eq!(corners("tile-item:0"), Some(egui::CornerRadius::ZERO));
+        assert_eq!(corners("tile-item:native"), Some(egui::CornerRadius::ZERO));
+    }
+
+    #[test]
+    fn paint_page_preserves_native_canvas_when_plugin_has_no_page_bg_color() {
+        let _guard = NativeResetGuard;
+        let glass = crate::native_theme::presets::by_id("builtin:frosted-glass").unwrap();
+        let resolved = crate::native_theme::resolve(glass, true, 1).unwrap();
+        assert!(resolved.has_canvas_bg());
+        crate::native_theme::set(Some(Arc::new(resolved)));
+
+        let mut o = DomOverlay {
+            version: 202,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            dom_anchors::keys::MAIN.to_string(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("transparent".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_page(ui);
+        });
+        out.textures_delta.clear();
+        let painted_black = out.shapes.iter().any(|s| {
+            matches!(
+                &s.shape,
+                egui::Shape::Rect(r) if r.fill == Color32::BLACK
+            )
+        });
+        assert!(
+            !painted_black,
+            "paint_page must not wipe a native theme canvas with fallback black document_fill"
+        );
+    }
+
+    #[test]
+    fn themed_over_native_preserves_base_themed_and_avoids_mutation() {
+        let _guard = NativeResetGuard;
+        let mut base = Palette::dark();
+        base.themed = true;
+        base.surface = Color32::from_rgb(0x18, 0x1a, 0x26);
+        base.accent = Color32::from_rgb(0x7a, 0xa2, 0xf7);
+
+        // Non-palette plugin host override (e.g. `oneko` or `Tidal Tags` on `row:*`)
+        // must preserve `base.themed == true` and leave every palette field untouched.
+        let mut o = DomOverlay {
+            version: 1,
+            root_theme_version: 1,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "row:pl0:0".into(),
+            HostOverride {
+                classes: vec!["tagged".into()],
+                ..HostOverride::default()
+            },
+        );
+        let out = themed_over_native(&base, &o);
+        assert!(
+            out.themed,
+            "themed_over_native must preserve base.themed == true"
+        );
+        assert_eq!(out, base, "unoverridden native palette must remain exact");
+    }
+
+    #[test]
+    fn light_native_theme_wave_tokens_keep_dark_contrast_fill() {
+        let mut light_themed = Palette::light();
+        light_themed.themed = true;
+        let tokens = wave_tokens(&light_themed);
+        assert_ne!(
+            tokens
+                .get("--wave-color-solid-contrast-fill")
+                .map(String::as_str),
+            Some("#ffffff"),
+            "Light NativeTheme must not set white-on-white --wave-color-solid-contrast-fill"
+        );
+
+        let mut dark_themed = Palette::dark();
+        dark_themed.themed = true;
+        let dark_tokens = wave_tokens(&dark_themed);
+        assert_eq!(
+            dark_tokens
+                .get("--wave-color-solid-contrast-fill")
+                .map(String::as_str),
+            Some("#ffffff")
+        );
+    }
+
+    #[test]
+    fn dom_key_with_physical_preserves_numpad_codes() {
+        assert_eq!(
+            dom_key_with_physical(egui::Key::Num5, Some(egui::Key::Num5), false, true),
+            ("5".into(), "Numpad5".into())
+        );
+        assert_eq!(
+            dom_key_with_physical(egui::Key::Num5, Some(egui::Key::Num5), false, false),
+            ("5".into(), "Digit5".into())
+        );
+        // NumLock off: logical ArrowLeft from physical Numpad4.
+        assert_eq!(
+            dom_key_with_physical(egui::Key::ArrowLeft, Some(egui::Key::Num4), false, false),
+            ("ArrowLeft".into(), "Numpad4".into())
+        );
+    }
+
+    #[test]
+    fn cover_style_and_picture_resolve_background_url() {
+        let mut o = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            dom_anchors::keys::PROFILE_PIC.into(),
+            HostOverride {
+                style: Style {
+                    background_image: Some("url(\"https://example.invalid/avatar.png\")".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let style = cover_style_uncached(&[
+            dom_anchors::keys::PROFILE_PIC.to_string(),
+            dom_anchors::keys::PROFILE_PIC_IMG.to_string(),
+        ])
+        .expect("background-image url must produce CoverStyle");
+        assert_eq!(
+            style.background_url.as_deref(),
+            Some("https://example.invalid/avatar.png")
+        );
+        assert_eq!(
+            picture(|| dom_anchors::keys::PROFILE_PIC_IMG).as_deref(),
+            Some("https://example.invalid/avatar.png")
+        );
         test_overlay(None);
     }
 }

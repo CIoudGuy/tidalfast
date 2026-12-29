@@ -188,6 +188,7 @@ fetch("{base}/ping").catch(() => {{}});
         text: "Rec entry".into(),
         color: None,
         hidden: false,
+        ..ContextMenuItem::default()
     }]);
     record_until(&luna, &path, 10, |v| {
         has(&v["menu"], |m| {

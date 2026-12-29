@@ -635,6 +635,7 @@ pub mod keys {
     pub const CONTEXT_MENU_TITLES: &str = "contextmenu-header:titles";
     pub const CONTEXT_MENU_TITLE: &str = "contextmenu-header:title";
     pub const CONTEXT_MENU_SUBTITLE: &str = "contextmenu-header:subtitle";
+    pub const CONTEXT_MENU_CLOSE: &str = "contextmenu-close";
 
     /// `sidebar:<data-test>`
     pub fn sidebar_item(test: &str) -> String {
@@ -5190,6 +5191,7 @@ fn sidebar_with_quality(
             el(LIB_SORT, Some(LIB_ACTION), "button")
                 .class("_actionButton_94d13f9")
                 .class("_sortButton_38442a7")
+                .test("folders-playlists-sort-menu")
                 .attr("aria-label", "Sort playlists")
                 .at(sort),
         );
@@ -11276,6 +11278,12 @@ pub fn context_menu(out: &mut Vec<HostNode>, menu: &ContextMenu) {
                 .at(item.rect),
         );
     }
+    out.push(
+        el(keys::CONTEXT_MENU_CLOSE, Some(keys::CONTEXT_MENU), "button")
+            .test("context-menu-close-button")
+            .attr("type", "button")
+            .attr("aria-label", "Close"),
+    );
 }
 
 /// `[data-test=confirm-modal]` (or general `ReactModal__Content` dialog)

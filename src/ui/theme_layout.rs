@@ -881,6 +881,53 @@ fn gap(n: f32) -> i8 {
     n.clamp(0.0, MAX_GAP).round() as i8
 }
 
+fn horizontal_margins(
+    style: &Style,
+    vars: &BTreeMap<String, String>,
+    vw: f32,
+    viewport: [f32; 2],
+) -> (f32, f32) {
+    let (mut left, mut right) = (0.0f32, 0.0f32);
+    if let Some(raw) = style.margin.as_deref() {
+        let resolved = css::resolve_vars(raw, vars);
+        let cleaned = resolved.trim().trim_end_matches("!important").trim();
+        let vals: Vec<f32> = css::words_iter(cleaned)
+            .map(|w| {
+                css::length(w, EM, vw, viewport)
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(0.0)
+                    .max(0.0)
+            })
+            .collect();
+        match vals.as_slice() {
+            [a] => {
+                left = *a;
+                right = *a;
+            }
+            [_, h] => {
+                left = *h;
+                right = *h;
+            }
+            [_, h, _] => {
+                left = *h;
+                right = *h;
+            }
+            [_, r, _, l, ..] => {
+                right = *r;
+                left = *l;
+            }
+            [] => {}
+        }
+    }
+    if let Some(ml) = len(style.margin_left.as_deref(), vars, vw, viewport) {
+        left = ml.max(0.0);
+    }
+    if let Some(mr) = len(style.margin_right.as_deref(), vars, vw, viewport) {
+        right = mr.max(0.0);
+    }
+    (left, right)
+}
+
 fn player_bar(
     style: &Style,
     vars: &BTreeMap<String, String>,
@@ -898,6 +945,11 @@ fn player_bar(
         width = width.max(min);
     }
     let side = ((vw - width) / 2.0).max(0.0);
+    let (left, right) = if side < 0.5 {
+        horizontal_margins(style, vars, vw, viewport)
+    } else {
+        (side, side)
+    };
     // Down, the bar's window lengths and `%` are of TIDAL's window, 30
     // taller than the page Tidalfast's shows (Lunallena's `bottom: 2vh`).
     let tidal = [vw, viewport[1] + TITLE_BAR];
@@ -907,14 +959,13 @@ fn player_bar(
         0.0
     };
     let radius = radii(style.border_radius.as_deref(), vars, viewport);
-    if side < 0.5 && bottom < 0.5 && radius == CornerRadius::ZERO {
+    if left < 0.5 && right < 0.5 && bottom < 0.5 && radius == CornerRadius::ZERO {
         return None;
     }
-    let side = gap(side);
     Some(Floating {
         gaps: Margin {
-            left: side,
-            right: side,
+            left: gap(left),
+            right: gap(right),
             top: 0,
             bottom: gap(bottom),
         },
@@ -1619,5 +1670,21 @@ mod tests {
         assert!((layers[1].blur - 8.0).abs() < 1e-3);
         assert_eq!(layers[1].color, None);
         assert!(text_shadows(Some("none"), &vars, VIEW, 14.0).is_empty());
+    }
+
+    #[test]
+    fn player_bar_reads_horizontal_margin_for_sharp_floating_bars() {
+        let vars = BTreeMap::new();
+        let style = Style {
+            margin: Some("0px 20px".into()),
+            bottom: Some("14px".into()),
+            border_radius: Some("0px".into()),
+            ..Style::default()
+        };
+        let fl = player_bar(&style, &vars, VIEW).expect("margin-inset floating bar");
+        assert_eq!(fl.gaps.left, 20);
+        assert_eq!(fl.gaps.right, 20);
+        assert_eq!(fl.gaps.bottom, 14);
+        assert_eq!(fl.radius, CornerRadius::ZERO);
     }
 }

@@ -694,6 +694,7 @@ const FLOATING_TOP_PAD: f32 = 22.0;
 
 /// The floating panel's rect in a window of `screen`.
 pub fn floating_rect(ctx: &egui::Context, screen: egui::Rect) -> egui::Rect {
+    let native = crate::native_theme::is_active();
     // TIDAL's panel sits 60 under its content row's top: it moves with a
     // row a theme moves ([`super::row_shift`]) and as the theme moves its
     // wrapper (the cotton candy family's `translateY(2.6em)`); its foot
@@ -704,12 +705,16 @@ pub fn floating_rect(ctx: &egui::Context, screen: egui::Rect) -> egui::Rect {
         + theme::top_bar_height()
         + 4.0
         + super::row_shift(ctx)
-        + super::plugin_dom::theme_layout(ctx).map_or(0.0, |l| l.flow.queue);
+        + if native {
+            0.0
+        } else {
+            super::plugin_dom::theme_layout(ctx).map_or(0.0, |l| l.flow.queue)
+        };
     let foot = screen.bottom() - super::player_bar::reserved_height(ctx) - 20.0;
     // A theme's margins, width and height for the panel in TIDAL's 350-point
     // wrapper (Sunken Tidal's full-bleed panel: `margin: 0; width: 100%;
     // height: 100%`, its foot under the player bar).
-    if let Some(q) = super::plugin_dom::theme_layout(ctx).and_then(|l| l.queue) {
+    if !native && let Some(q) = super::plugin_dom::theme_layout(ctx).and_then(|l| l.queue) {
         let left = wrapper_left(screen) + q.left;
         return egui::Rect::from_min_max(
             egui::pos2(left, top),
@@ -756,7 +761,9 @@ pub fn reserve_for(app: &App, ctx: &egui::Context, page: egui::Rect) -> f32 {
 /// centres its album 333 in from a 2137 window with the queue open, the
 /// middle of the whole window, not of what the panel leaves.
 pub fn reserve_in(ctx: &egui::Context, open: bool, page: egui::Rect) -> f32 {
-    if super::plugin_dom::theme_layout(ctx).is_some_and(|l| l.main_reach > 0.0) {
+    if !crate::native_theme::is_active()
+        && super::plugin_dom::theme_layout(ctx).is_some_and(|l| l.main_reach > 0.0)
+    {
         return 0.0;
     }
     // The page ends at the wrapper's edge, whatever the panel's margins in
@@ -819,71 +826,112 @@ pub fn floating_panel(app: &mut App, ui: &mut egui::Ui) {
                     egui::pos2(clip.max.x, clip.max.y.min(bar_top)),
                 ));
             }
-            let key = crate::luna::dom_anchors::keys::QUEUE_PANEL;
-            let boxed = super::plugin_dom::paints_box(key);
-            // A theme that shapes the panel (its corners, border, shadow)
-            // but gives it no fill of its own leaves TIDAL's (Minimalist
-            // Black, Giorgeous): the panel stays a card, not a hole. One that
-            // also takes away its backdrop blur (`backdrop-filter: none`,
-            // Sunken Tidal) leaves TIDAL's glass alone over what is behind
-            // (TIDAL 2.46.0: the page at 65 %).
-            if boxed
-                && super::plugin_dom::fill(key).is_none()
-                && !super::plugin_dom::backdrop_cleared(key)
-            {
-                super::plugin_dom::claim_fill_of(key);
-                ui.painter()
-                    .rect_filled(panel, 12.0, floating_fill(&palette, over_now_playing));
-            }
-            // A theme's box for TIDAL's side panel replaces the native one.
-            // A theme that styles the panel without painting a box (a font,
-            // `filter: none`, a text colour: Giorgeous, Minimalist Black,
-            // Meteor Night) leaves TIDAL's panel as it is (TIDAL 2.46.0,
-            // captured), not a hole onto the window.
-            let styled = super::plugin_dom::queue_panel(ui, panel, over_now_playing);
-            let themed = styled
-                && (boxed
-                    || super::plugin_dom::fill(crate::luna::dom_anchors::keys::QUEUE_PANEL)
-                        .is_some());
-            if !themed {
-                super::plugin_dom::claim_fill_of(key);
-                super::plugin_dom::claim_border_of(key);
-            }
-            // TIDAL's grey glass stays over a theme's fill unless the theme
-            // replaced the panel's background (TIDAL 2.46.0, captured: Blur's
-            // 25 % grey and Abyss Neptune's 80 % black give TIDAL's grey 27
-            // and 21, not near black).
-            if themed && super::plugin_dom::queue_glass() {
-                let corners =
-                    super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::QUEUE_PANEL)
-                        .and_then(|look| look.corners)
-                        .unwrap_or(egui::CornerRadius::same(12));
-                ui.painter().rect_filled(panel, corners, QUEUE_GLASS);
-            }
-            let stroke = if themed {
-                egui::Stroke::NONE
+            let native = crate::native_theme::active();
+            let (fill, stroke, corners, use_shadow) = if let Some(nt) = native.as_deref() {
+                let corner_r = nt.corners.panel.clamp(0.0, 255.0).round() as u8;
+                let corners = egui::CornerRadius::same(corner_r);
+                let reg = nt.region(crate::native_theme::RegionKind::Queue);
+                let painted = crate::native_theme::paint::paint_region_bg(
+                    ui,
+                    panel,
+                    corners,
+                    crate::native_theme::RegionKind::Queue,
+                    nt,
+                );
+                let native_stroke = crate::native_theme::paint::region_stroke(nt);
+                let stroke = if painted && native_stroke.is_some() {
+                    egui::Stroke::NONE
+                } else {
+                    native_stroke.unwrap_or_else(|| {
+                        egui::Stroke::new(1.0, floating_border(&palette, over_now_playing))
+                    })
+                };
+                let fill = if painted {
+                    egui::Color32::TRANSPARENT
+                } else if reg.has_fill {
+                    reg.fill
+                } else {
+                    floating_fill(&palette, over_now_playing)
+                };
+                let use_shadow = !over_now_playing && (!painted || reg.fill.a() == 255);
+                (fill, stroke, corners, use_shadow)
             } else {
-                egui::Stroke::new(1.0, floating_border(&palette, over_now_playing))
-            };
-            let frame = Frame::new()
-                .fill(if themed {
+                let key = crate::luna::dom_anchors::keys::QUEUE_PANEL;
+                let boxed = super::plugin_dom::paints_box(key);
+                // A theme that shapes the panel (its corners, border, shadow)
+                // but gives it no fill of its own leaves TIDAL's (Minimalist
+                // Black, Giorgeous): the panel stays a card, not a hole. One that
+                // also takes away its backdrop blur (`backdrop-filter: none`,
+                // Sunken Tidal) leaves TIDAL's glass alone over what is behind
+                // (TIDAL 2.46.0: the page at 65 %).
+                if boxed
+                    && super::plugin_dom::fill(key).is_none()
+                    && !super::plugin_dom::backdrop_cleared(key)
+                {
+                    super::plugin_dom::claim_fill_of(key);
+                    ui.painter().rect_filled(
+                        panel,
+                        12.0,
+                        floating_fill(&palette, over_now_playing),
+                    );
+                }
+                // A theme's box for TIDAL's side panel replaces the native one.
+                // A theme that styles the panel without painting a box (a font,
+                // `filter: none`, a text colour: Giorgeous, Minimalist Black,
+                // Meteor Night) leaves TIDAL's panel as it is (TIDAL 2.46.0,
+                // captured), not a hole onto the window.
+                let styled = super::plugin_dom::queue_panel(ui, panel, over_now_playing);
+                let themed = styled
+                    && (boxed
+                        || super::plugin_dom::fill(crate::luna::dom_anchors::keys::QUEUE_PANEL)
+                            .is_some());
+                if !themed {
+                    super::plugin_dom::claim_fill_of(key);
+                    super::plugin_dom::claim_border_of(key);
+                }
+                // TIDAL's grey glass stays over a theme's fill unless the theme
+                // replaced the panel's background (TIDAL 2.46.0, captured: Blur's
+                // 25 % grey and Abyss Neptune's 80 % black give TIDAL's grey 27
+                // and 21, not near black).
+                if themed && super::plugin_dom::queue_glass() {
+                    let corners =
+                        super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::QUEUE_PANEL)
+                            .and_then(|look| look.corners)
+                            .unwrap_or(egui::CornerRadius::same(12));
+                    ui.painter().rect_filled(panel, corners, QUEUE_GLASS);
+                }
+                let stroke = if themed {
+                    egui::Stroke::NONE
+                } else {
+                    egui::Stroke::new(1.0, floating_border(&palette, over_now_playing))
+                };
+                let fill = if themed {
                     egui::Color32::TRANSPARENT
                 } else {
                     floating_fill(&palette, over_now_playing)
-                })
+                };
+                (
+                    fill,
+                    stroke,
+                    egui::CornerRadius::same(12),
+                    !over_now_playing && !themed,
+                )
+            };
+            let frame = Frame::new()
+                .fill(fill)
                 .stroke(stroke)
-                .corner_radius(12)
+                .corner_radius(corners)
                 // Over the now-playing view the panel is see-through, and a
                 // shadow would show through it.
-                .shadow(if over_now_playing || themed {
-                    egui::epaint::Shadow::NONE
-                } else {
+                .shadow(if use_shadow {
                     egui::epaint::Shadow {
                         offset: [0, 10],
                         blur: 24,
                         spread: 0,
                         color: egui::Color32::from_black_alpha(60),
                     }
+                } else {
+                    egui::epaint::Shadow::NONE
                 })
                 // TIDAL's title sits lower than its sides' 16 points.
                 .inner_margin(Margin {
@@ -901,14 +949,18 @@ pub fn floating_panel(app: &mut App, ui: &mut egui::Ui) {
                     - egui::Vec2::splat(2.0 * stroke.width);
                 ui.set_min_size(inner);
                 ui.set_max_size(inner);
-                // Under a theme the panel's words are TIDAL's own colours.
-                let page_palette = app.palette;
-                app.palette = super::plugin_dom::tidal_panel_text(
-                    page_palette,
-                    super::plugin_dom::SidePanel::Queue,
-                );
-                floating_contents(app, ui);
-                app.palette = page_palette;
+                if native.is_some() {
+                    floating_contents(app, ui);
+                } else {
+                    // Under a theme the panel's words are TIDAL's own colours.
+                    let page_palette = app.palette;
+                    app.palette = super::plugin_dom::tidal_panel_text(
+                        page_palette,
+                        super::plugin_dom::SidePanel::Queue,
+                    );
+                    floating_contents(app, ui);
+                    app.palette = page_palette;
+                }
             });
         });
 }
@@ -972,6 +1024,13 @@ fn floating_contents(app: &mut App, ui: &mut egui::Ui) {
     let mut close = false;
     let mut save = false;
     let luna = super::plugin_dom::on();
+    if luna {
+        super::plugin_slots::inline(
+            ui,
+            crate::luna::dom_anchors::keys::QUEUE_HEADER,
+            crate::luna::dom::Position::Prepend,
+        );
+    }
     egui::Sides::new().show(
         ui,
         |ui| {
@@ -991,6 +1050,11 @@ fn floating_contents(app: &mut App, ui: &mut egui::Ui) {
             );
             let title = ui.add(egui::Label::new(galley).selectable(false));
             if luna {
+                super::plugin_slots::inline(
+                    ui,
+                    crate::luna::dom_anchors::keys::QUEUE_TITLE,
+                    crate::luna::dom::Position::Append,
+                );
                 let text = gettext(locale, "Play queue").to_string();
                 let rect = super::plugin_dom::rect(title.rect);
                 super::plugin_dom::note(|f| f.queue_title = Some((text, rect)));
@@ -1010,6 +1074,11 @@ fn floating_contents(app: &mut App, ui: &mut egui::Ui) {
             let save_button = save_button_response(ui, &palette, offer_save, locale);
             save = save_button.as_ref().is_some_and(egui::Response::clicked);
             if luna {
+                super::plugin_slots::inline(
+                    ui,
+                    crate::luna::dom_anchors::keys::QUEUE_HEADER,
+                    crate::luna::dom::Position::Append,
+                );
                 // The header's buttons, as TIDAL's `playqueue-header` holds them.
                 let rect = |r: &egui::Response| super::plugin_dom::rect(r.rect);
                 let buttons = [save_button.as_ref().and_then(rect), rect(&close_button)];
@@ -1478,6 +1547,9 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
             widgets::item_menu(ui, app, item, None, None);
         });
     }
+    if let Some(row_key) = key.as_deref() {
+        super::plugin_slots::inline(&mut right, row_key, crate::luna::dom::Position::Append);
+    }
     let heading = take_heading(ui);
     note_queue_row(
         app,
@@ -1493,6 +1565,9 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
         ],
         heading,
     );
+    if let Some(row_key) = key.as_deref() {
+        super::plugin_slots::column(ui, row_key, crate::luna::dom::Position::After);
+    }
     if key.is_some() {
         let words = title_words
             .is_positive()

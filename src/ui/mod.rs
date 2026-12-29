@@ -70,6 +70,7 @@ pub mod theme_gradient;
 pub mod theme_layout;
 pub mod theme_motion;
 pub mod theme_preview;
+pub mod theme_studio;
 #[cfg(test)]
 mod tidal_parity_tests;
 pub mod titlebar;
@@ -114,6 +115,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     dialogs::note_popup_open_before_ui(ctx);
     let signed_in = app.is_connected() && app.user.is_some();
     keys::handle(app, ctx, signed_in);
+    // Native theme full-window canvas paints underneath everything, before any
+    // Luna plugin backdrop canvas (e.g. immersive-bloom, audio-visualizer).
+    let native = crate::native_theme::active();
+    if let Some(nt) = native.as_deref() {
+        crate::native_theme::paint::paint_canvas(ui, ui.max_rect(), nt, Some(app.backend.art()));
+    }
     // Backgrounds Luna theme plugins set on the page, under everything.
     plugin_dom::paint_page(ui);
     let connecting = matches!(app.auth, AuthStatus::Connecting | AuthStatus::Starting)
@@ -198,8 +205,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // it to the window's bottom and shows round it, so the bar is drawn
     // after the page. Its room is kept for the panels beside the page.
     let page_under_bar = !covered
-        && (player_bar::page_runs_under(ctx)
-            || (slide <= 0.0 && player_bar::glass_filters_page(&app.palette)));
+        && (native.as_deref().is_some_and(|nt| {
+            nt.player_bar_floating().is_some() || (slide <= 0.0 && nt.has_page_under_bar())
+        }) || (native.is_none()
+            && (player_bar::page_runs_under(ctx)
+                || (slide <= 0.0 && player_bar::glass_filters_page(&app.palette)))));
     if page_under_bar {
         player_bar::keep_room(ui);
     } else {
@@ -225,8 +235,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         } else {
             0.0
         };
-        let (reach, inset) =
-            plugin_dom::theme_layout(ctx).map_or((0.0, 0.0), |l| (l.main_reach, l.main_inset));
+        let (reach, inset) = if native.is_some() {
+            (0.0, 0.0)
+        } else {
+            plugin_dom::theme_layout(ctx).map_or((0.0, 0.0), |l| (l.main_reach, l.main_inset))
+        };
         let clip_top = if titlebar_over {
             window.top()
         } else {
@@ -257,6 +270,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 sidebar::show(app, ui);
                 None
             };
+            if app.theme_studio.is_open() {
+                theme_studio::reserve_right_room(ctx, ui);
+            }
             if app.show_lyrics_panel {
                 lyrics::side_panel(app, ui);
             }
@@ -275,7 +291,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     page.set_clip_rect(padded(room, pad).intersect(ui.clip_rect()));
                     central(app, &mut page, under, pad);
                 }
-                None => central(app, ui, under, 0.0),
+                None => {
+                    central(app, ui, under, 0.0);
+                }
             }
         }
         keep_room_for_panels(app, ctx);
@@ -293,13 +311,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             titlebar::show_over_page(app, ui, window);
         }
     }
-    // TIDAL's play queue floats over the page and the now-playing view.
-    queue::floating_panel(app, ui);
+    // TIDAL's play queue floats over the page and the now-playing view
+    // (yields the right edge while Theme Studio is open so they never collide).
+    if !app.theme_studio.is_open() {
+        queue::floating_panel(app, ui);
+    }
     // Positioned elements Luna plugins add to `body`.
     plugin_slots::floating(ui);
     title_bar_shadow(ctx);
     plugins::editor_window(app, ctx);
     dialogs::show(app, ctx);
+    theme_studio::draw(ctx, app);
     let record_result = upload_record::draw_record_overlay(ctx, &mut app.studio.record);
     app.handle_record_overlay_result(record_result);
     if app.plugins.pending_program().is_some() {
@@ -315,12 +337,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     toasts(app, ctx, player_bar::reserved_height(ctx) + 16.0);
     // Now Playing paints over a dark backdrop even in Light mode (unless a
     // theme explicitly lightens it), so keep window caption buttons high-contrast.
-    let controls_palette =
-        if view && (app.palette.dark || !plugin_dom::now_playing_is_light_themed(ctx)) {
-            theme::Palette::dark()
-        } else {
-            app.palette
-        };
+    let native_light_np = native
+        .as_deref()
+        .is_some_and(|nt| nt.override_now_playing_bg && !nt.dark);
+    let controls_palette = if view
+        && !native_light_np
+        && (app.palette.dark || !plugin_dom::now_playing_is_light_themed(ctx))
+    {
+        theme::Palette::dark()
+    } else {
+        app.palette
+    };
     window_controls(ui, &controls_palette, app.locale);
     window_resize(ui);
     cursor::apply(ctx);
@@ -789,6 +816,9 @@ fn paint_cover_backdrop(
 /// sidebar's slot is what lies left of `main` and the width it reaches
 /// under the sidebar.
 fn main_box(app: &App, ctx: &egui::Context, page: Rect) -> Option<(f32, f32)> {
+    if crate::native_theme::is_active() {
+        return None;
+    }
     let layout = plugin_dom::theme_layout(ctx)?;
     let window = ctx.content_rect();
     let left = page.left() - layout.main_inset;
@@ -807,10 +837,9 @@ fn padded(mut room: Rect, pad: f32) -> Rect {
 /// The page, in the room `ui` has left, reaching `under` points further
 /// down (under a floating player bar); `pad` points of `#main`'s left
 /// padding lie left of that room, inside its clip.
-fn central(app: &mut App, ui: &mut egui::Ui, under: f32, pad: f32) {
+fn central(app: &mut App, ui: &mut egui::Ui, under: f32, pad: f32) -> egui::Id {
     if under <= 0.0 {
-        page_panel(app, ui, 0.0);
-        return;
+        return page_panel(app, ui, 0.0);
     }
     let mut room = ui.available_rect_before_wrap();
     room.max.y += under;
@@ -821,7 +850,7 @@ fn central(app: &mut App, ui: &mut egui::Ui, under: f32, pad: f32) {
     let clip = clip.intersect(ui.ctx().content_rect());
     let mut page = ui.new_child(egui::UiBuilder::new().max_rect(room));
     page.set_clip_rect(clip.intersect(padded(room, pad)));
-    page_panel(app, &mut page, under);
+    page_panel(app, &mut page, under)
 }
 
 fn show_uploads_with_folders(app: &mut App, ui: &mut egui::Ui, folder_id: Option<&str>) {
@@ -858,16 +887,29 @@ fn show_uploads_with_folders(app: &mut App, ui: &mut egui::Ui, folder_id: Option
     app.handle_upload_folder_actions(folder_actions);
 }
 
-fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
+fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) -> egui::Id {
     let palette = app.palette;
+    let native = crate::native_theme::active();
+    let main_fill = match native.as_deref() {
+        Some(nt) => {
+            if plugin_dom::clears_fill(crate::luna::dom_anchors::keys::MAIN) {
+                Color32::TRANSPARENT
+            } else {
+                let fill = nt.main_surface_fill();
+                if fill.a() == 255 {
+                    plugin_dom::surface(crate::luna::dom_anchors::keys::MAIN, fill)
+                } else {
+                    fill
+                }
+            }
+        }
+        None => plugin_dom::surface(crate::luna::dom_anchors::keys::MAIN, palette.window),
+    };
     // Where `#main`'s padding box starts: the content's own panel clips at
     // its content box.
     let main_left = ui.clip_rect().left();
     egui::CentralPanel::default()
-        .frame(Frame::new().fill(plugin_dom::surface(
-            crate::luna::dom_anchors::keys::MAIN,
-            palette.window,
-        )))
+        .frame(Frame::new().fill(main_fill))
         .show(ui, |ui| {
             let rect = ui.max_rect();
             plugin_dom::page_rect(rect);
@@ -886,7 +928,8 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
             // column too: round the panel the document's own fill shows,
             // which a theme's base colour token sets (Catppuccin's navy),
             // and not a theme's fill for `main` (Sunken Tidal's grey).
-            if reserve > 0.0
+            if native.is_none()
+                && reserve > 0.0
                 && let Some(body) = plugin_dom::queue_column_fill(plugin_dom::surface(
                     crate::luna::dom_anchors::keys::MAIN,
                     palette.window,
@@ -916,8 +959,12 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
                 // bar (TIDAL's `_hasDockedPlayer`: Sunken Tidal's
                 // `height: 100%` box is 1153 high in a 1183 window).
                 let row = (ui.ctx().content_rect().bottom() - rect.top()).max(rect.height());
-                let (top, height) = plugin_dom::theme_layout(ui.ctx())
-                    .map_or((0.0, None), |l| (l.main_top, l.main_height(row)));
+                let (top, height) = if native.is_some() {
+                    (0.0, None)
+                } else {
+                    plugin_dom::theme_layout(ui.ctx())
+                        .map_or((0.0, None), |l| (l.main_top, l.main_height(row)))
+                };
                 art_rect.min.y += top;
                 art_rect.max.y = art_rect.min.y + height.unwrap_or(row - top);
                 paint_cover_backdrop(app, ui, art_rect, &backdrop, main_left);
@@ -940,17 +987,30 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
             // top bar above keeps its full width).
             let mut body = ui.available_rect_before_wrap();
             // A theme that takes back `#main`'s room for the header lays the
-            // page under it (the header is drawn over the page then).
-            let flow = plugin_dom::theme_layout(ui.ctx()).map(|l| l.flow);
-            let under_header = flow.map_or(0.0, |f| f.page_under_header(body.top() - rect.top()));
+            // page under it (the header is drawn over the page then). With a
+            // frosted NativeTheme topbar, content also scrolls underneath so
+            // GPU backdrop blur filters live scrolled page content.
+            let native_topbar_glass = native.as_deref().is_some_and(|nt| {
+                nt.region(crate::native_theme::RegionKind::Topbar)
+                    .has_glass()
+            });
+            let under_header = if native_topbar_glass {
+                (body.top() - rect.top()).max(0.0)
+            } else if native.is_some() {
+                0.0
+            } else {
+                let flow = plugin_dom::theme_layout(ui.ctx()).map(|l| l.flow);
+                flow.map_or(0.0, |f| f.page_under_header(body.top() - rect.top()))
+            };
             body.min.y -= under_header;
             let reserve = queue::reserve_for(app, ui.ctx(), body);
-            // Its id is the same with the queue open or closed, so the page
-            // keeps its scroll position (and the state under it) as the
-            // panel comes and goes.
+            // Its id is anchored independently of ancestor wrappers (`central`,
+            // `moved_row`, `page_left`, queue panel), so the page keeps its
+            // scroll position when switching between docked and floating/glass
+            // themes or toggling side panels.
             let mut host = ui.new_child(
                 egui::UiBuilder::new()
-                    .id_salt("page-body")
+                    .id(egui::Id::new("tidalfast-page-body"))
                     .max_rect(Rect::from_min_max(
                         body.min,
                         pos2(body.right() - reserve, body.bottom()),
@@ -974,6 +1034,18 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
                     if let Some(prev) = &prev_scroll_style {
                         *ui.style_mut() = (**prev).clone();
                     }
+                    // `#main`'s and `.mainContent`'s top margins and
+                    // paddings a theme sets move the page's content (the
+                    // cotton candy family's 18 down, Sugarcoat's 56). One
+                    // that pulls it up under the header moved the body up
+                    // (`page_under_header`); its first 4 points are here.
+                    // Record `scroll_anchor::content_start` after the frosted
+                    // header spacer (and compensate `finish`'s top by the same
+                    // `under_header`) so toggling frosted topbar never shifts
+                    // anchored scroll offsets.
+                    if native_topbar_glass && under_header > 0.0 {
+                        ui.add_space(under_header);
+                    }
                     scroll_anchor::content_start(ui);
                     // A plugin's own page (AltPlay's library) goes first in
                     // `main`, across its width; while it hides the page it
@@ -986,14 +1058,11 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
                     {
                         return;
                     }
-                    // `#main`'s and `.mainContent`'s top margins and
-                    // paddings a theme sets move the page's content (the
-                    // cotton candy family's 18 down, Sugarcoat's 56). One
-                    // that pulls it up under the header moved the body up
-                    // (`page_under_header`); its first 4 points are here.
-                    let shift = plugin_dom::theme_layout(ui.ctx()).map_or(0.0, |l| l.flow.page);
-                    if shift != 0.0 {
-                        ui.add_space(shift.max(-4.0));
+                    if !native_topbar_glass && native.is_none() {
+                        let shift = plugin_dom::theme_layout(ui.ctx()).map_or(0.0, |l| l.flow.page);
+                        if shift != 0.0 {
+                            ui.add_space(shift.max(-4.0));
+                        }
                     }
                     Frame::new()
                         .inner_margin(Margin {
@@ -1120,12 +1189,18 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
                 });
             // A page that moved what is above the view asks for the view to
             // follow (see `scroll_anchor`).
+            let anchor_top = scroll.inner_rect.top()
+                + if native_topbar_glass {
+                    under_header
+                } else {
+                    0.0
+                };
             scroll_anchor::finish(
                 ui.ctx(),
                 scroll.id,
                 scroll.state.offset.y,
                 scroll.content_size.y - scroll.inner_rect.height(),
-                scroll.inner_rect.top(),
+                anchor_top,
             );
             plugin_dom::main_scroll(
                 ui,
@@ -1140,12 +1215,19 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
                 scroll.state.offset.y,
                 Rect::from_min_max(pos2(rect.left().min(main_left), rect.top()), rect.max),
             );
-            if header_tab.is_none() {
+            if header_tab.is_none() && !native_topbar_glass {
                 header_shadow(ui, scroll.inner_rect, scroll.state.offset.y, palette.dark);
             }
-            sticky::show(app, ui, scroll.inner_rect);
+            let sticky_area = Rect::from_min_max(
+                pos2(
+                    scroll.inner_rect.left(),
+                    scroll.inner_rect.top() + under_header,
+                ),
+                scroll.inner_rect.max,
+            );
+            sticky::show(app, ui, sticky_area);
             if let Page::Artist(id) = app.page().clone() {
-                artist::sticky_header(app, ui, scroll.inner_rect, &id, scroll.state.offset.y);
+                artist::sticky_header(app, ui, sticky_area, &id, scroll.state.offset.y);
             }
             if let Some(tab) = header_tab {
                 // Placed from the page area's top, above the room it keeps.
@@ -1155,7 +1237,9 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
                 );
                 topbar::show_tab(app, ui, tab, page);
             }
-        });
+            scroll.id
+        })
+        .inner
 }
 
 /// Where the next shape painted into `ui`'s layer will go.
@@ -1292,7 +1376,7 @@ const fn windows_chrome_visible(on_windows: bool, fullscreen: bool) -> bool {
 /// screen, nor on macOS, where TIDAL draws no such bar.
 fn title_bar_shadow(ctx: &egui::Context) {
     let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-    if cfg!(target_os = "macos") || fullscreen {
+    if cfg!(target_os = "macos") || fullscreen || crate::native_theme::is_active() {
         return;
     }
     let window = ctx.content_rect();
@@ -1315,7 +1399,7 @@ fn title_bar_shadow(ctx: &egui::Context) {
 /// macOS draws none (its traffic lights sit in the header).
 pub(crate) fn row_shift(ctx: &egui::Context) -> f32 {
     let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-    if cfg!(target_os = "macos") || fullscreen {
+    if cfg!(target_os = "macos") || fullscreen || crate::native_theme::is_active() {
         return 0.0;
     }
     plugin_dom::theme_layout(ctx).map_or(0.0, |l| l.flow.row)
@@ -1735,7 +1819,7 @@ pub(crate) fn toast_wake(toast: &Toast, reduced: bool) -> std::time::Duration {
 }
 
 /// Gap between stacked toasts.
-const TOAST_GAP: f32 = 8.0;
+const TOAST_GAP: f32 = 10.0;
 /// How long a toast takes to slide and fade in.
 const TOAST_IN: f32 = 0.18;
 
@@ -1760,8 +1844,20 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
     if app.toasts.is_empty() {
         return;
     }
-    let fill = app.palette.overlay;
-    let palette = dialogs::overlay_palette(&app.palette, fill);
+    let native = crate::native_theme::active();
+    let raw_fill = native.as_deref().map_or(app.palette.overlay, |nt| {
+        let reg = nt.region(crate::native_theme::RegionKind::Menu);
+        if reg.has_fill {
+            reg.fill
+        } else {
+            nt.palette.overlay
+        }
+    });
+    let eff_fill = crate::native_theme::resolve::composite_over(raw_fill, app.palette.window);
+    let mut palette = dialogs::overlay_palette(&app.palette, eff_fill);
+    palette.text = crate::native_theme::ensure_contrast(palette.text, eff_fill, 4.5);
+    palette.dim = crate::native_theme::ensure_contrast(palette.dim, eff_fill, 3.0);
+    palette.accent = crate::native_theme::ensure_contrast(palette.accent, eff_fill, 3.0);
     let pointer = ctx.input(|input| input.pointer.hover_pos());
     let reduced = crate::motion::reduced(ctx);
     let measure = ctx.layer_painter(egui::LayerId::new(
@@ -1824,45 +1920,96 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
     );
     let mut chosen = None;
     let mut hovers = Vec::new();
+    let last_index = app.toasts.len().saturating_sub(1);
     for (index, (toast, (m, rect))) in app
         .toasts
         .iter()
         .zip(measured.iter().zip(rects.iter()))
         .enumerate()
     {
+        if rect.bottom() < screen.top() {
+            continue;
+        }
         let age = toast.age().as_secs_f32();
         let opacity = toast_opacity(age, toast_life(&toast.kind).as_secs_f32(), reduced);
+        let max_slide = if index == last_index {
+            12.0
+        } else {
+            (TOAST_GAP - 2.0).max(0.0)
+        };
         let slide = if reduced || age >= TOAST_IN {
             0.0
         } else {
-            (1.0 - crate::motion::tidal::TOAST.ease.at(age / TOAST_IN)) * 12.0
+            (1.0 - crate::motion::tidal::TOAST.ease.at(age / TOAST_IN)) * max_slide
         };
-        let at = rect.min + egui::vec2(0.0, slide);
+        let at = egui::pos2(
+            rect.min.x.clamp(
+                screen.left() + 8.0,
+                (screen.right() - m.size.x - 8.0).max(screen.left() + 8.0),
+            ),
+            rect.min.y + slide,
+        );
         let actionable = toast.action.is_some();
         egui::Area::new(egui::Id::new(("toast", index)))
             .fixed_pos(at)
+            .constrain(false)
             .order(egui::Order::Tooltip)
             .interactable(actionable)
             .show(ctx, |ui| {
                 ui.set_opacity(opacity);
                 let (rect, _) = ui.allocate_exact_size(m.size, egui::Sense::hover());
-                let radius = CornerRadius::same(16);
-                ui.painter().add(
-                    egui::epaint::Shadow {
-                        offset: [0, 4],
-                        blur: 16,
-                        spread: 0,
-                        color: palette.shadow,
+                let radius = native.as_deref().map_or(CornerRadius::same(16), |nt| {
+                    CornerRadius::same(nt.corners.popup.clamp(0.0, 255.0).round() as u8)
+                });
+                let native_stroke = native
+                    .as_deref()
+                    .and_then(crate::native_theme::paint::region_stroke);
+                let stroke = native_stroke.unwrap_or_else(|| Stroke::new(1.0, palette.outline));
+                let mut painted = false;
+                if let Some(nt) = native.as_deref() {
+                    let reg = nt.region(crate::native_theme::RegionKind::Menu);
+                    if reg.has_fill || reg.has_glass() {
+                        if reg.fill.a() == 255 {
+                            ui.painter().add(
+                                egui::epaint::Shadow {
+                                    offset: [0, 4],
+                                    blur: 16,
+                                    spread: 0,
+                                    color: palette.shadow,
+                                }
+                                .as_shape(rect, radius),
+                            );
+                        }
+                        painted = crate::native_theme::paint::paint_region_bg(
+                            ui,
+                            rect,
+                            radius,
+                            crate::native_theme::RegionKind::Menu,
+                            nt,
+                        );
+                        if painted && native_stroke.is_none() {
+                            ui.painter().rect_stroke(
+                                rect,
+                                radius,
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                     }
-                    .as_shape(rect, radius),
-                );
-                ui.painter().rect(
-                    rect,
-                    radius,
-                    palette.overlay,
-                    Stroke::new(1.0, palette.outline),
-                    egui::StrokeKind::Inside,
-                );
+                }
+                if !painted {
+                    ui.painter().add(
+                        egui::epaint::Shadow {
+                            offset: [0, 4],
+                            blur: 16,
+                            spread: 0,
+                            color: palette.shadow,
+                        }
+                        .as_shape(rect, radius),
+                    );
+                    ui.painter()
+                        .rect(rect, radius, eff_fill, stroke, egui::StrokeKind::Inside);
+                }
                 let (icon, color) = match toast.kind {
                     ToastKind::Info => (Icon::CircleCheck, palette.accent),
                     ToastKind::Error => (Icon::CircleAlert, palette.danger),
@@ -1928,6 +2075,79 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
 /// closure (keeping descendant widgets completely untouched). Returns `None`
 /// while Luna is off or no theme overrides scrollbar visuals.
 pub(crate) fn apply_scrollbar_theme(ui: &mut egui::Ui) -> Option<std::sync::Arc<egui::Style>> {
+    if let Some(nt) = crate::native_theme::active() {
+        let sb = &nt.scrollbar;
+        let hidden = sb.width.is_some_and(|w| w <= 0.0);
+        if !hidden
+            && sb.thumb.is_none()
+            && sb.thumb_hover.is_none()
+            && sb.track.is_none()
+            && sb.width.is_none()
+            && sb.radius.is_none()
+            && !sb.always_visible
+        {
+            return None;
+        }
+        let prev = std::sync::Arc::clone(ui.style());
+        let style = ui.style_mut();
+        if hidden {
+            style.spacing.scroll.bar_width = 0.0;
+            style.spacing.scroll.floating_width = 0.0;
+            style.spacing.scroll.dormant_handle_opacity = 0.0;
+            style.spacing.scroll.active_handle_opacity = 0.0;
+            style.spacing.scroll.interact_handle_opacity = 0.0;
+            style.spacing.scroll.dormant_background_opacity = 0.0;
+            style.spacing.scroll.active_background_opacity = 0.0;
+            style.spacing.scroll.interact_background_opacity = 0.0;
+            return Some(prev);
+        }
+        if let Some(w) = sb.width {
+            let w = w.clamp(2.0, 14.0);
+            style.spacing.scroll.bar_width = w;
+            style.spacing.scroll.floating_width = w;
+        }
+        if sb.always_visible {
+            style.spacing.scroll.dormant_handle_opacity = 0.65;
+            if sb.track.is_some() {
+                style.spacing.scroll.dormant_background_opacity = 0.45;
+            }
+        }
+        if sb.track.is_some() {
+            style.spacing.scroll.active_background_opacity = 0.45;
+            style.spacing.scroll.interact_background_opacity = 0.60;
+        }
+        let floating = style.spacing.scroll.floating;
+        let color_for = |c: egui::Color32| {
+            if floating {
+                egui::Color32::from_rgb(c.r(), c.g(), c.b())
+            } else {
+                c
+            }
+        };
+        if let Some(thumb) = sb.thumb {
+            let c = color_for(thumb);
+            style.visuals.widgets.inactive.fg_stroke.color = c;
+            if sb.thumb_hover.is_none() {
+                style.visuals.widgets.hovered.fg_stroke.color = c;
+                style.visuals.widgets.active.fg_stroke.color = c;
+            }
+        }
+        if let Some(hover) = sb.thumb_hover {
+            let c = color_for(hover);
+            style.visuals.widgets.hovered.fg_stroke.color = c;
+            style.visuals.widgets.active.fg_stroke.color = c;
+        }
+        if let Some(track) = sb.track {
+            style.visuals.extreme_bg_color = color_for(track);
+        }
+        if let Some(radius) = sb.radius {
+            let cr = CornerRadius::same(radius);
+            style.visuals.widgets.inactive.corner_radius = cr;
+            style.visuals.widgets.hovered.corner_radius = cr;
+            style.visuals.widgets.active.corner_radius = cr;
+        }
+        return Some(prev);
+    }
     let sb = plugin_dom::scrollbar_theme()?;
     if sb.hidden
         || (sb.thumb.is_none()
@@ -2305,6 +2525,104 @@ mod tests {
             "toast ink {toast_ink:?} must contrast against dark overlay {:?}",
             mixed.overlay
         );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scroll_offset_survives_docked_to_floating_and_frosted_theme_switch() {
+        let root = crate::paths::unique_test_dir("scroll-theme-switch");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app.open(Page::Settings);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        crate::motion::apply(&ctx, true);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1100.0, 520.0));
+
+        let run_frame = |app: &mut App, under: f32| -> egui::Id {
+            let mut scroll_id = egui::Id::NULL;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    scroll_id = central(app, ui, under, 0.0);
+                },
+            );
+            out.textures_delta.clear();
+            scroll_id
+        };
+
+        // Start on Default (docked bar, under == 0.0) and scroll down.
+        crate::native_theme::clear();
+        let scroll_id = run_frame(&mut app, 0.0);
+        let mut state = egui::scroll_area::State::load(&ctx, scroll_id)
+            .expect("page scroll area state exists on docked theme");
+        state.offset.y = 260.0;
+        state.store(&ctx, scroll_id);
+        let scroll_id_before = run_frame(&mut app, 0.0);
+        assert_eq!(scroll_id_before, scroll_id);
+        let before = egui::scroll_area::State::load(&ctx, scroll_id)
+            .expect("scroll state before switch")
+            .offset
+            .y;
+        assert!(
+            (before - 260.0).abs() <= 1.0,
+            "expected scroll offset ~260 before switch, got {before}"
+        );
+
+        // Switch to Starlight (floating player bar + frosted glass topbar, under > 0).
+        let starlight =
+            crate::native_theme::presets::by_id("builtin:starlight").expect("starlight preset");
+        let resolved = crate::native_theme::resolve(starlight, true, 1).expect("resolved");
+        crate::native_theme::set(Some(std::sync::Arc::new(resolved)));
+        let float_id = run_frame(&mut app, 104.0);
+        assert_eq!(
+            float_id, scroll_id,
+            "page scroll area Id must stay identical across docked -> floating/frosted switch"
+        );
+        let after_float = egui::scroll_area::State::load(&ctx, float_id)
+            .expect("scroll state preserved on floating/frosted theme")
+            .offset
+            .y;
+        assert!(
+            (after_float - before).abs() <= 1.0,
+            "scroll jumped on docked -> floating/frosted switch: {before} -> {after_float}"
+        );
+
+        // Switch back to Default (docked opaque bar, under == 0.0).
+        crate::native_theme::clear();
+        let docked_id = run_frame(&mut app, 0.0);
+        assert_eq!(
+            docked_id, scroll_id,
+            "page scroll area Id must stay identical across floating/frosted -> docked switch"
+        );
+        let after_docked = egui::scroll_area::State::load(&ctx, docked_id)
+            .expect("scroll state preserved on switch back to docked")
+            .offset
+            .y;
+        assert!(
+            (after_docked - before).abs() <= 1.0,
+            "scroll jumped on floating/frosted -> docked switch: {before} -> {after_docked}"
+        );
+
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

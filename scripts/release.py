@@ -90,6 +90,23 @@ def version_key(version):
     return (int(major), int(minor), int(patch), pre is None, pre_parts)
 
 
+def version_channel(version):
+    if "-" not in version:
+        return "stable"
+    pre = version.split("-", 1)[1].lower()
+    if pre.startswith("beta") or pre.startswith("rc"):
+        return "beta"
+    return "dev"
+
+
+def channel_allows(release_ch, target_ch):
+    if target_ch == "stable":
+        return release_ch == "stable"
+    if target_ch == "beta":
+        return release_ch in ("stable", "beta")
+    return True
+
+
 def release_history(version, notes_dir=None, metainfo=None, limit=HISTORY_LIMIT):
     """The notes of the releases up to `version`, newest first, as
     [{"version", "date", "notes"}], so an update dialog can show every release
@@ -103,15 +120,16 @@ def release_history(version, notes_dir=None, metainfo=None, limit=HISTORY_LIMIT)
             if found:
                 dates[found.group(1)] = found.group(2)
     top = version_key(version)
+    target_ch = version_channel(version)
     found = []
     for path in notes_dir.glob("v*.md"):
         name = path.stem[1:]
         key = version_key(name)
         if key is None or (top is not None and key > top):
             continue
-        # A stable release lists stable releases only, as the app's What's
-        # new does: the dev and beta notes are for those channels.
-        if top is not None and top[3] and not key[3]:
+        # Match the app's What's New channel rules: stable sees stable only,
+        # beta sees beta + stable (never dev/alpha), dev sees all channels.
+        if not channel_allows(version_channel(name), target_ch):
             continue
         found.append((key, name, path))
     found.sort(reverse=True)

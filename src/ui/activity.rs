@@ -331,10 +331,28 @@ fn lerp(from: Color32, to: Color32, t: f32) -> Color32 {
 
 /// The card's own colour: TIDAL's cards are a step above the page.
 fn card_base(palette: &Palette) -> Color32 {
-    if palette.dark {
+    if palette.tidal_dark() {
         Color32::from_rgb(0x1f, 0x1f, 0x22)
     } else {
         palette.panel
+    }
+}
+
+fn activity_card_radius() -> f32 {
+    crate::native_theme::active().map_or(CARD_RADIUS, |nt| nt.corners.card.clamp(0.0, 255.0))
+}
+
+fn paint_card_border(ui: &egui::Ui, rect: Rect, radius: f32) {
+    if let Some(stroke) = crate::native_theme::active()
+        .as_deref()
+        .and_then(crate::native_theme::paint::region_stroke)
+    {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(radius.round() as u8),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
@@ -355,6 +373,7 @@ fn paint_duo_background(ui: &egui::Ui, palette: &Palette, rect: Rect, right: Col
     paint_fan(ui, &rounded_outline(rect, radius), |point| {
         lerp(base, right, (point.x - rect.left()) / rect.width().max(1.0))
     });
+    paint_card_border(ui, rect, radius);
 }
 
 /// The previous month's stage: a tinted wall and three beams from above.
@@ -557,10 +576,11 @@ fn card_response(ui: &mut egui::Ui, rect: Rect, id: &str) -> egui::Response {
         response.hovered(),
         crate::motion::tidal::HOVER,
     );
+    let radius = activity_card_radius();
     if hover > 0.0 {
         ui.painter().rect_filled(
             rect,
-            CornerRadius::same(CARD_RADIUS as u8),
+            CornerRadius::same(radius.round() as u8),
             Color32::from_white_alpha(8).gamma_multiply(hover),
         );
     }
@@ -784,7 +804,7 @@ fn top_artists_card(
         &palette,
         rect,
         artist_tint(&palette, second),
-        CARD_RADIUS,
+        activity_card_radius(),
     );
     card_header(
         ui,
@@ -867,11 +887,13 @@ fn previous_card(
     let Some(top) = report.artists.first() else {
         let rect =
             rect.unwrap_or_else(|| ui.allocate_exact_size(vec2(width, 320.0), Sense::hover()).0);
+        let radius = activity_card_radius();
         ui.painter().rect_filled(
             rect,
-            CornerRadius::same(CARD_RADIUS as u8),
+            CornerRadius::same(radius.round() as u8),
             card_base(&palette),
         );
+        paint_card_border(ui, rect, radius);
         card_header(
             ui,
             &palette,
@@ -911,13 +933,9 @@ fn previous_card(
             .0
     });
     let response = card_response(ui, rect, "previous");
-    paint_spotlight(
-        ui,
-        &palette,
-        rect,
-        artist_tint(&palette, Some(top)),
-        CARD_RADIUS,
-    );
+    let card_r = activity_card_radius();
+    paint_spotlight(ui, &palette, rect, artist_tint(&palette, Some(top)), card_r);
+    paint_card_border(ui, rect, card_r);
     card_header(
         ui,
         &palette,
@@ -970,13 +988,15 @@ fn supports_artists(ui: &mut egui::Ui, palette: &Palette, locale: Locale, width:
         } else {
             Color32::from_white_alpha(135)
         }
-    } else if palette.dark {
+    } else if palette.tidal_dark() {
         Color32::from_rgb(0x16, 0x16, 0x19)
     } else {
         palette.panel
     };
+    let radius = activity_card_radius();
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(CARD_RADIUS as u8), fill);
+        .rect_filled(rect, CornerRadius::same(radius.round() as u8), fill);
+    paint_card_border(ui, rect, radius);
     // The bars: short, tall, middling.
     let centre_x = rect.center().x;
     let bottom = rect.top() + 56.0 + 48.0;
@@ -1453,7 +1473,7 @@ fn current_hero(
         &palette,
         rect,
         artist_tint(&palette, second),
-        CARD_RADIUS,
+        activity_card_radius(),
     );
     let duo = Rect::from_min_size(
         pos2(rect.left() + CARD_PAD, rect.top() + 40.0),
@@ -1536,13 +1556,9 @@ fn past_hero_into(
     let disc = (width * 0.36).clamp(96.0, 280.0).min(inner_w.max(72.0));
     let height = 48.0 + disc + 72.0 + 96.0 + if stacked { 56.0 } else { 0.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    paint_spotlight(
-        ui,
-        &palette,
-        rect,
-        artist_tint(&palette, Some(top)),
-        CARD_RADIUS,
-    );
+    let card_r = activity_card_radius();
+    paint_spotlight(ui, &palette, rect, artist_tint(&palette, Some(top)), card_r);
+    paint_card_border(ui, rect, card_r);
     let picture = Rect::from_min_size(
         pos2(rect.center().x - disc / 2.0, rect.top() + 48.0),
         Vec2::splat(disc),

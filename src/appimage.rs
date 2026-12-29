@@ -67,6 +67,36 @@ fn tempfile_in(directory: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     Err(last.unwrap_or_else(|| std::io::Error::other("no temporary name was free")))
 }
 
+/// Removes orphaned `.tidalfast-update-*.tmp` files older than `max_age`
+/// left beside `appimage` after an interrupted replacement.
+pub fn tidy_stale_temps(appimage: &Path, now: std::time::SystemTime, max_age: std::time::Duration) {
+    let Some(directory) = appimage.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(".tidalfast-update-") || !name.ends_with(".tmp") {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| now.duration_since(modified).is_ok_and(|age| age > max_age));
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Writes `body` beside `appimage` as a temporary file, flushes it to disk,
 /// makes it executable and renames it over `appimage`. `body` is expected
 /// to check what it reads (see `updates::Verified`) and fail at its end if

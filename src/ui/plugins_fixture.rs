@@ -46,6 +46,7 @@ pub(super) fn installed(p: &StorePlugin, update: bool) -> PluginInfo {
         update_available: update,
         latest_hash: None,
         tags: vec![],
+        dependencies: vec![],
         enabled: true,
         status: PluginStatus::Running,
         message: None,

@@ -454,7 +454,7 @@ impl TidalClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<String> {
-        let mut call = Call::new(method, self.openapi(path));
+        let mut call = Call::openapi(method, self.openapi(path));
         if let Some(body) = body {
             call = call.json_api(body);
         }
@@ -465,14 +465,17 @@ impl TidalClient {
     /// uploaded and never chose a name).
     pub async fn upload_artist(&self) -> Result<Option<UploadArtist>> {
         let document: Value = self
-            .get(Call::new(Method::GET, self.openapi("artists")).query("filter[owners.id]", "me"))
+            .get(
+                Call::openapi(Method::GET, self.openapi("artists"))
+                    .query("filter[owners.id]", "me"),
+            )
             .await?;
         Ok(parse_artist(&document))
     }
 
     /// One page of the account's uploaded releases, newest first.
     pub async fn upload_albums(&self, cursor: Option<&str>) -> Result<Paged<UploadAlbum>> {
-        let mut call = Call::new(Method::GET, self.openapi("albums"))
+        let mut call = Call::openapi(Method::GET, self.openapi("albums"))
             .query("filter[owners.id]", self.user_id()?)
             .query("include", "artists,coverArt")
             .query("sort", "-createdAt");
@@ -489,7 +492,7 @@ impl TidalClient {
         album_id: &str,
         cursor: Option<&str>,
     ) -> Result<Paged<UploadTrack>> {
-        let mut call = Call::new(
+        let mut call = Call::openapi(
             Method::GET,
             self.openapi(&format!("albums/{album_id}/relationships/items")),
         )
@@ -613,7 +616,7 @@ impl TidalClient {
     pub async fn suggested_covers(&self, album_id: &str) -> Result<Vec<SuggestedCover>> {
         let document: Value = self
             .get(
-                Call::new(
+                Call::openapi(
                     Method::GET,
                     self.openapi(&format!(
                         "albums/{album_id}/relationships/suggestedCoverArts"

@@ -290,26 +290,61 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, area: Rect) {
     // (NoPlaylistBackgroundImage).
     let key = crate::luna::dom_anchors::keys::PAGE_SMALL_HEADER;
     super::plugin_dom::page_small_header(bar);
-    let fill = super::plugin_dom::surface(key, palette.window);
-    super::plugin_dom::claim_fill_of(key);
-    ui.painter().rect_filled(bar, 0.0, fill);
-    if palette.dark
-        && !super::plugin_dom::before_image_removed(key)
-        && let Some(url) = &hero.cover
-    {
-        let art = app.backend.art().clone();
-        if let Some(texture) = app.softened_covers.wash(&ctx, &art, url) {
-            let page = Rect::from_min_size(area.min, vec2(area.width(), 450.0));
-            widgets::paint_cover_wash(ui, &texture, page, 0.4);
+    if let Some(nt) = crate::native_theme::active() {
+        match native_sticky_backdrop(&nt) {
+            StickyBackdrop::Glass { veil } => {
+                crate::native_theme::paint::paint_region_bg(
+                    ui,
+                    bar,
+                    egui::CornerRadius::ZERO,
+                    crate::native_theme::RegionKind::Topbar,
+                    &nt,
+                );
+                if let Some(tint) = veil {
+                    ui.painter().rect_filled(bar, 0.0, tint);
+                }
+                if crate::native_theme::paint::region_stroke(&nt).is_none() {
+                    let line_stroke = egui::Stroke::new(1.0, palette.hairline());
+                    ui.painter().hline(
+                        bar.x_range(),
+                        bar.bottom() - line_stroke.width * 0.5,
+                        line_stroke,
+                    );
+                }
+            }
+            StickyBackdrop::Opaque(fill) => {
+                ui.painter().rect_filled(bar, 0.0, fill);
+                let line_stroke = crate::native_theme::paint::region_stroke(&nt)
+                    .unwrap_or_else(|| egui::Stroke::new(1.0, palette.hairline()));
+                ui.painter().hline(
+                    bar.x_range(),
+                    bar.bottom() - line_stroke.width * 0.5,
+                    line_stroke,
+                );
+            }
         }
+    } else {
+        let fill = super::plugin_dom::surface(key, palette.window);
+        super::plugin_dom::claim_fill_of(key);
+        ui.painter().rect_filled(bar, 0.0, fill);
+        if palette.dark
+            && !super::plugin_dom::before_image_removed(key)
+            && let Some(url) = &hero.cover
+        {
+            let art = app.backend.art().clone();
+            if let Some(texture) = app.softened_covers.wash(&ctx, &art, url) {
+                let page = Rect::from_min_size(area.min, vec2(area.width(), 450.0));
+                widgets::paint_cover_wash(ui, &texture, page, 0.4);
+            }
+        }
+        super::plugin_dom::paint_host_layers(ui, key, bar);
+        widgets::paint_vertical_gradient(
+            ui,
+            Rect::from_min_size(bar.left_bottom(), vec2(bar.width(), 10.0)),
+            Color32::from_black_alpha(if palette.dark { 90 } else { 28 }),
+            Color32::TRANSPARENT,
+        );
     }
-    super::plugin_dom::paint_host_layers(ui, key, bar);
-    widgets::paint_vertical_gradient(
-        ui,
-        Rect::from_min_size(bar.left_bottom(), vec2(bar.width(), 10.0)),
-        Color32::from_black_alpha(if palette.dark { 90 } else { 28 }),
-        Color32::TRANSPARENT,
-    );
     let inner = bar.shrink2(vec2(widgets::PAGE_PADDING, 0.0));
     // The whole title, as wide as it would run: the bar closes its buttons
     // up before it cuts a title that would otherwise fit.
@@ -612,9 +647,88 @@ fn buttons(app: &mut App, ui: &mut egui::Ui, note: &ActionsNote, fit: &Fit, loca
     collection::clear_button_style(ui);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StickyBackdrop {
+    /// Active theme configures real GPU backdrop blur on `Topbar`; optional
+    /// protective tint veil lifts near-transparent blur-only glass.
+    Glass { veil: Option<Color32> },
+    /// Active theme has no `Topbar` blur (including transparent `opacity: 0`
+    /// topbars); paint an opaque fill so scrolled page content cannot bleed.
+    Opaque(Color32),
+}
+
+fn native_sticky_backdrop(nt: &crate::native_theme::ResolvedTheme) -> StickyBackdrop {
+    let reg = nt.region(crate::native_theme::RegionKind::Topbar);
+    if reg.has_glass() {
+        let veil = (reg.fill.a() < 120).then(|| {
+            let [r, g, b, _] = nt.palette.panel.to_srgba_unmultiplied();
+            Color32::from_rgba_unmultiplied(r, g, b, 120 - reg.fill.a())
+        });
+        StickyBackdrop::Glass { veil }
+    } else if reg.has_fill && reg.fill.a() >= 245 {
+        let [r, g, b, _] = reg.fill.to_srgba_unmultiplied();
+        StickyBackdrop::Opaque(Color32::from_rgb(r, g, b))
+    } else if nt.has_canvas_bg() {
+        StickyBackdrop::Opaque(nt.palette.panel)
+    } else {
+        StickyBackdrop::Opaque(nt.palette.window)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_sticky_backdrop_blocks_transparent_unblurred_topbar() {
+        let mut transparent_topbar = crate::native_theme::ThemeVariant {
+            palette: crate::native_theme::PaletteSpec {
+                window: Some(Color32::BLACK),
+                panel: Some(Color32::from_rgb(0x0F, 0x0F, 0x12)),
+                ..Default::default()
+            },
+            background: crate::native_theme::BackgroundSpec::Solid(Color32::BLACK),
+            ..Default::default()
+        };
+        transparent_topbar.regions.topbar = crate::native_theme::RegionGlassSpec {
+            fill: None,
+            opacity: 0.0,
+            blur_px: 0.0,
+            saturate: 1.0,
+            brightness: 1.0,
+        };
+        let resolved = crate::native_theme::resolve_variant(
+            "test:transparent-topbar".into(),
+            &transparent_topbar,
+            true,
+            1,
+        );
+        match native_sticky_backdrop(&resolved) {
+            StickyBackdrop::Opaque(c) => assert_eq!(c.a(), 255),
+            other => {
+                panic!("expected opaque fallback for unblurred transparent topbar, got {other:?}")
+            }
+        }
+
+        let mut glass_topbar = crate::native_theme::ThemeVariant::default();
+        glass_topbar.regions.topbar = crate::native_theme::RegionGlassSpec {
+            fill: Some(Color32::from_rgb(0x20, 0x15, 0x32)),
+            opacity: 0.54,
+            blur_px: 14.0,
+            saturate: 1.15,
+            brightness: 1.0,
+        };
+        let glass_resolved = crate::native_theme::resolve_variant(
+            "test:glass-topbar".into(),
+            &glass_topbar,
+            true,
+            1,
+        );
+        assert_eq!(
+            native_sticky_backdrop(&glass_resolved),
+            StickyBackdrop::Glass { veil: None }
+        );
+    }
 
     #[test]
     fn the_bar_is_pinned_once_the_controls_leave_the_page_top() {

@@ -97,7 +97,70 @@ const ACTION_TYPES: &str = include_str!("action-types.txt");
 
 const LOG_LINES: usize = 300;
 const MAX_CODE: usize = 16 * 1024 * 1024;
-const MAX_BODY: usize = 64 * 1024 * 1024;
+const MAX_ZLIB_OUTPUT: usize = 64 * 1024 * 1024;
+const MAX_SAVE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Upper bound on Base64-encoded length for `limit` decoded bytes.
+const fn max_b64_len(limit: usize) -> usize {
+    (limit / 3 + 1) * 4
+}
+
+fn decode_b64_capped(
+    b64: &str,
+    limit: usize,
+    too_large_err: &str,
+    invalid_prefix: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if b64.len() > max_b64_len(limit) {
+        return Err(too_large_err.into());
+    }
+    let decoded = B64.decode(b64).map_err(|e| match invalid_prefix {
+        Some(prefix) => format!("{prefix}: {e}"),
+        None => e.to_string(),
+    })?;
+    if decoded.len() > limit {
+        return Err(too_large_err.into());
+    }
+    Ok(decoded)
+}
+
+/// Sanitizes a suggested save filename to a safe basename without directory
+/// components, parent traversal (`..`), control characters, or Windows
+/// reserved characters (`<>:"|?*`).
+fn sanitize_save_basename(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if base.is_empty()
+        || base == "."
+        || base == ".."
+        || base.contains("..")
+        || base.chars().any(|c| {
+            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\')
+        })
+    {
+        return None;
+    }
+    Some(base.to_string())
+}
+
+/// True when a request header carries the internal account-session placeholder
+/// token that must never be transmitted over the wire on a pass-through fetch.
+fn is_placeholder_auth(name: &str, value: &str) -> bool {
+    let v = value.trim();
+    if name.eq_ignore_ascii_case("x-tidal-token") {
+        return v.eq_ignore_ascii_case("tidalfast-account");
+    }
+    if name.eq_ignore_ascii_case("authorization") {
+        let mut parts = v.split_whitespace();
+        return parts
+            .next()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
+            && parts
+                .next()
+                .is_some_and(|tok| tok.eq_ignore_ascii_case("tidalfast-account"))
+            && parts.next().is_none();
+    }
+    false
+}
 
 /// Results of the manager's network work, done on worker threads.
 pub(crate) enum Fetched {
@@ -253,6 +316,10 @@ struct PluginRecord {
     package: Value,
     #[serde(default)]
     uses_dom: bool,
+    /// Remembered from the last load so disabled plugins still know whether
+    /// they export a `Settings` component.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_settings: bool,
     /// Dev install: the source without `.mjs` (a path or loopback URL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dev: Option<String>,
@@ -370,6 +437,8 @@ struct Inner {
     stores: Vec<String>,
     store_info: HashMap<String, StoreInfo>,
     context_menu: Vec<ContextMenuItem>,
+    custom_tabs: Vec<super::CustomSettingsTab>,
+    shortcuts: Vec<super::LunaShortcutInfo>,
     runtime_log: VecDeque<LogLine>,
     /// Module specifier -> source, for the module loader.
     codes: HashMap<String, String>,
@@ -396,6 +465,9 @@ struct Inner {
     /// once their unloads finished (TIDAL's runtime leaves those to the
     /// plugin), or at the deadline.
     closing: HashMap<String, Instant>,
+    /// Deferred QuickJS GC requested by plugin unload; executed once JS
+    /// finishes `unloadPlugin` + `sweepPlugin` instead of prematurely before.
+    gc_pending: bool,
     /// Plugins turned on (or reloaded) while their last run was still
     /// stopping: they load once it stopped, as TidaLuna awaits the unload.
     load_after: HashSet<String>,
@@ -748,6 +820,8 @@ impl Inner {
     /// audio streams; calls waiting for a permission answer fail.
     fn end_run(&mut self, name: &str) {
         self.hotkeys.close_plugin(name);
+        self.custom_tabs.retain(|t| t.plugin != name);
+        self.shortcuts.retain(|s| s.plugin != name);
         super::audio::close_plugin(self.id, name);
         for op in self.permits.close_plugin(name) {
             let _ = self.tx.send(Msg::OpDone {
@@ -941,6 +1015,11 @@ impl Inner {
 
     fn snapshot(&self) -> LunaSnapshot {
         let denied_permissions = self.permits.all_denied();
+        let once_grants = self.permits.all_once();
+        let once_programs = self.children.all_once();
+        let once_account_writes = self.writes.all_once();
+        let denied_programs = self.children.all_denied();
+        let denied_account_writes = self.writes.all_denied();
         let plugins = self
             .records
             .iter()
@@ -949,10 +1028,15 @@ impl Inner {
                 let p = &r.package;
                 let author = super::author::parse(&p["author"]);
                 let mut permissions = r.used.clone();
-                if !r.programs.is_empty() && !permissions.contains(&Permission::RunPrograms) {
+                if (!r.programs.is_empty()
+                    || once_programs.get(&r.name).is_some_and(|v| !v.is_empty()))
+                    && !permissions.contains(&Permission::RunPrograms)
+                {
                     permissions.push(Permission::RunPrograms);
                 }
-                if r.account_writes && !permissions.contains(&Permission::AccountWrites) {
+                if (r.account_writes || once_account_writes.contains(&r.name))
+                    && !permissions.contains(&Permission::AccountWrites)
+                {
                     permissions.push(Permission::AccountWrites);
                 }
                 for g in &r.grants {
@@ -960,10 +1044,10 @@ impl Inner {
                         permissions.push(g.permission());
                     }
                 }
-                if let Some(denied) = denied_permissions.get(&r.name) {
-                    for d in denied {
-                        if !permissions.contains(&d.permission()) {
-                            permissions.push(d.permission());
+                if let Some(once) = once_grants.get(&r.name) {
+                    for g in once {
+                        if !permissions.contains(&g.permission()) {
+                            permissions.push(g.permission());
                         }
                     }
                 }
@@ -972,6 +1056,13 @@ impl Inner {
                     permissions.push(Permission::Dom);
                 }
                 let effective_enabled = r.enabled && !rt.is_some_and(|x| x.stopped_for_session);
+                let is_running = effective_enabled
+                    && rt.is_some_and(|x| x.status == Some(PluginStatus::Running));
+                let has_settings = if is_running {
+                    rt.is_some_and(|x| x.has_settings)
+                } else {
+                    r.has_settings
+                };
                 PluginInfo {
                     name: r.name.clone(),
                     url: r.url.clone(),
@@ -989,6 +1080,7 @@ impl Inner {
                         .is_some_and(|l| Some(l.as_str()) != p["hash"].as_str()),
                     latest_hash: self.latest.get(&r.name).cloned(),
                     tags: tags_of(p),
+                    dependencies: dependencies_of(p),
                     enabled: effective_enabled,
                     status: rt.and_then(|x| x.status.clone()).unwrap_or(if r.enabled {
                         PluginStatus::Loading
@@ -1001,7 +1093,7 @@ impl Inner {
                     programs: r.programs.clone(),
                     account_writes: r.account_writes,
                     grants: r.grants.clone(),
-                    has_settings: rt.is_some_and(|x| x.has_settings),
+                    has_settings,
                     settings: rt.and_then(|x| x.settings.clone()),
                     logs: rt
                         .map(|x| x.logs.iter().cloned().collect())
@@ -1049,6 +1141,8 @@ impl Inner {
             plugins,
             stores,
             context_menu: self.context_menu.clone(),
+            custom_tabs: self.custom_tabs.clone(),
+            shortcuts: self.shortcuts.clone(),
             runtime_log: self.runtime_log.iter().cloned().collect(),
             runtime_error: None,
             version: self.version,
@@ -1070,6 +1164,11 @@ impl Inner {
             permission_requests: self.permits.requests(),
             message_boxes: self.boxes.clone(),
             denied_permissions,
+            once_grants,
+            once_programs,
+            once_account_writes,
+            denied_programs,
+            denied_account_writes,
             loaded_seqs: self
                 .rts
                 .iter()
@@ -1081,10 +1180,11 @@ impl Inner {
 
     fn has_active_content(&self) -> bool {
         self.records.iter().any(|r| r.enabled)
-            || self
-                .themes
-                .values()
-                .any(|t| t["enabled"].as_bool() == Some(true))
+            || (!super::themes::native_theme_mode()
+                && self
+                    .themes
+                    .values()
+                    .any(|t| t["enabled"].as_bool() == Some(true)))
             || !self.live.is_empty()
             || self.overlay.lock().is_ok_and(|o| o.has_plugin_content())
     }
@@ -1232,6 +1332,10 @@ struct LunaResolver;
 
 fn is_shim(name: &str) -> bool {
     name.starts_with("@luna/")
+        || name == "@mui/material"
+        || name.starts_with("@mui/material/")
+        || name == "@mui/icons-material"
+        || name.starts_with("@mui/icons-material/")
         || matches!(
             name,
             "react"
@@ -1359,10 +1463,10 @@ impl Loader for LunaLoader {
         if let Some(spec) = name.strip_prefix("luna-shim:") {
             let q = serde_json::to_string(spec).unwrap_or_default();
             let keys: Vec<String> = ctx.eval(format!(
-                "Object.keys(luna.core.modules[{q}] ?? {{}}).filter((k) => k !== 'default')"
+                "(luna.core.__ensureShim?.({q}), Object.keys(luna.core.modules[{q}] ?? {{}}).filter((k) => k !== 'default'))"
             ))?;
             let mut src = format!(
-                "const m = luna.core.modules[{q}];\nif (m === undefined) throw new Error('Cannot find module ' + {q});\nexport default (m.default ?? m);\n"
+                "luna.core.__ensureShim?.({q});\nconst m = luna.core.modules[{q}];\nif (m === undefined) throw new Error('Cannot find module ' + {q});\nexport default (m.default ?? m);\n"
             );
             for (i, k) in keys.iter().enumerate() {
                 let kq = serde_json::to_string(k).unwrap_or_default();
@@ -2667,6 +2771,14 @@ It is installed and switched on; what it may do is asked when it does it, and it
                     let has = a.get("hasSettings").and_then(Value::as_bool) == Some(true);
                     i.load_seq = i.load_seq.saturating_add(1);
                     let seq = i.load_seq;
+                    let saved_has_changed = i.record_mut(&name).is_some_and(|r| {
+                        let changed = r.has_settings != has;
+                        r.has_settings = has;
+                        changed
+                    });
+                    if saved_has_changed {
+                        i.save_records();
+                    }
                     let rt = i.rt(&name);
                     rt.status = Some(PluginStatus::Running);
                     rt.stopped_for_session = false;
@@ -2757,6 +2869,7 @@ It is installed and switched on; what it may do is asked when it does it, and it
                     if i.closing.remove(&name).is_some() {
                         i.close_plugin_io(&name);
                     }
+                    i.gc_pending = true;
                     let rt = i.rt(&name);
                     rt.settings = None;
                     rt.has_settings = false;
@@ -2948,6 +3061,7 @@ It is installed and switched on; what it may do is asked when it does it, and it
                 );
             }
             i.dirty = true;
+            i.publish();
             Ok(Value::Null)
         }
         "context_menu.items" => {
@@ -2961,6 +3075,16 @@ It is installed and switched on; what it may do is asked when it does it, and it
                             text: x["text"].as_str().unwrap_or_default().to_string(),
                             color: x["color"].as_str().map(|c| c.chars().take(64).collect()),
                             hidden: x["hidden"].as_bool() == Some(true),
+                            disabled: x["disabled"].as_bool() == Some(true),
+                            icon_svg: x["iconSvg"]
+                                .as_str()
+                                .or_else(|| x["icon_svg"].as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.chars().take(16 * 1024).collect()),
+                            progress: x["progress"]
+                                .as_f64()
+                                .filter(|p| p.is_finite())
+                                .map(|p| (p as f32).clamp(0.0, 1.0)),
                         })
                         .collect()
                 })
@@ -2972,13 +3096,126 @@ It is installed and switched on; what it may do is asked when it does it, and it
             i.dirty = true;
             Ok(Value::Null)
         }
+        "settings.custom_tabs" => {
+            let tabs: Vec<super::CustomSettingsTab> = a["tabs"]
+                .as_array()
+                .map(|v| {
+                    v.iter()
+                        .take(32)
+                        .filter_map(|x| {
+                            let id = x["id"].as_str()?.trim();
+                            let label = x["label"].as_str()?.trim();
+                            if id.is_empty() || label.is_empty() {
+                                return None;
+                            }
+                            let tree = x
+                                .get("tree")
+                                .and_then(Value::as_array)
+                                .map(|nodes| nodes.iter().map(SettingsNode::from_json).collect())
+                                .unwrap_or_default();
+                            Some(super::CustomSettingsTab {
+                                id: id.chars().take(120).collect(),
+                                label: label.chars().take(120).collect(),
+                                plugin: x["plugin"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(120)
+                                    .collect(),
+                                tree,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut i = inner.borrow_mut();
+            if i.custom_tabs != tabs {
+                i.custom_tabs = tabs;
+                i.dirty = true;
+            }
+            Ok(Value::Null)
+        }
+        "shortcuts.sync" => {
+            let shortcuts: Vec<super::LunaShortcutInfo> = a["shortcuts"]
+                .as_array()
+                .map(|v| {
+                    v.iter()
+                        .take(128)
+                        .filter_map(|x| {
+                            let id = x["id"].as_str()?.trim();
+                            if id.is_empty() {
+                                return None;
+                            }
+                            Some(super::LunaShortcutInfo {
+                                id: id.chars().take(120).collect(),
+                                plugin: x["plugin"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(120)
+                                    .collect(),
+                                label: x["label"]
+                                    .as_str()
+                                    .unwrap_or(id)
+                                    .chars()
+                                    .take(160)
+                                    .collect(),
+                                keys: x["keys"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(80)
+                                    .collect(),
+                                enabled: x["enabled"].as_bool().unwrap_or(true),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut i = inner.borrow_mut();
+            if i.shortcuts != shortcuts {
+                i.shortcuts = shortcuts;
+                i.dirty = true;
+            }
+            Ok(Value::Null)
+        }
+        "net.dgram_send" => {
+            let plugin = who.acting()?;
+            {
+                let mut i = inner.borrow_mut();
+                if i.record(&plugin).is_none() {
+                    return Err(format!("EACCES: unknown plugin {plugin}"));
+                }
+                i.used(&plugin, Permission::Network);
+            }
+            let host = a.get("host").and_then(Value::as_str).unwrap_or("127.0.0.1");
+            let port = a
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .ok_or_else(|| "EINVAL: invalid UDP port".to_string())?;
+            let limit = super::net::MAX_DGRAM_BYTES;
+            let data = decode_b64_capped(
+                str_of(a, "data"),
+                limit,
+                &format!("EMSGSIZE: UDP datagram exceeds {limit} bytes"),
+                None,
+            )?;
+            let sent = super::net::dgram_send_loopback(host, port, &data)?;
+            Ok(json!(sent))
+        }
         "crypto.hmac" => {
             let key = B64.decode(str_of(a, "key")).map_err(|e| e.to_string())?;
             let data = B64.decode(str_of(a, "data")).map_err(|e| e.to_string())?;
             Ok(json!(B64.encode(hmac(str_of(a, "alg"), &key, &data)?)))
         }
         "zlib" => {
-            let data = B64.decode(str_of(a, "data")).map_err(|e| e.to_string())?;
+            let data = decode_b64_capped(
+                str_of(a, "data"),
+                MAX_ZLIB_OUTPUT,
+                "zlib: input too large",
+                None,
+            )?;
             let level = a["level"].as_i64().filter(|l| (0..=9).contains(l));
             Ok(json!(B64.encode(zlib(str_of(a, "mode"), &data, level)?)))
         }
@@ -3576,7 +3813,7 @@ fn hash(alg: &str, data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Node `zlib` for plugins (`inflate`, `deflate`, `gzip`, `gunzip`, `unzip`,
-/// `inflateRaw`, `deflateRaw`). Output is capped at [`MAX_BODY`].
+/// `inflateRaw`, `deflateRaw`). Output is capped at [`MAX_ZLIB_OUTPUT`].
 fn zlib(mode: &str, data: &[u8], level: Option<i64>) -> Result<Vec<u8>, String> {
     use flate2::Compression;
     use std::io::Read;
@@ -3584,10 +3821,10 @@ fn zlib(mode: &str, data: &[u8], level: Option<i64>) -> Result<Vec<u8>, String> 
     let read_all = |mut r: Box<dyn Read + '_>| -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         r.as_mut()
-            .take(MAX_BODY as u64 + 1)
+            .take(MAX_ZLIB_OUTPUT as u64 + 1)
             .read_to_end(&mut out)
             .map_err(|e| format!("zlib: {e}"))?;
-        if out.len() > MAX_BODY {
+        if out.len() > MAX_ZLIB_OUTPUT {
             return Err("zlib: output too large".into());
         }
         Ok(out)
@@ -3851,10 +4088,30 @@ fn file_dialog(
                 .collect()
         })
         .unwrap_or_default();
+    let has_content = save
+        && (a.get("contentBase64").and_then(Value::as_str).is_some()
+            || a.get("content").and_then(Value::as_str).is_some());
+    if save {
+        if let Some(b64) = a.get("contentBase64").and_then(Value::as_str)
+            && b64.len() > max_b64_len(MAX_SAVE_BYTES)
+        {
+            return Err("File content exceeds maximum save size".into());
+        }
+        if let Some(s) = a.get("content").and_then(Value::as_str)
+            && s.len() > MAX_SAVE_BYTES
+        {
+            return Err("File content exceeds maximum save size".into());
+        }
+    }
+    let default_path = if has_content {
+        text("defaultPath").and_then(|raw| sanitize_save_basename(&raw))
+    } else {
+        text("defaultPath")
+    };
     let request = super::host::FileDialogRequest {
         save,
         title: text("title"),
-        default_path: text("defaultPath"),
+        default_path,
         filters,
         directory: !save && properties.contains(&"openDirectory"),
         multiple: !save && properties.contains(&"multiSelections"),
@@ -3879,17 +4136,35 @@ fn file_dialog(
             super::fsops::grant(runtime, plugin, path, request.directory);
         }
     }
-    // `downloadObject`: a text the plugin gave is written to the picked file
-    // by the app, so the plugin needs no file access for it.
-    if save && let Some(content) = a.get("content").and_then(Value::as_str) {
-        let target = &paths[0];
-        let tmp = target.with_extension("tidalfast-part");
-        std::fs::write(&tmp, content)
-            .and_then(|()| std::fs::rename(&tmp, target))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("Could not write {}: {e}", target.display())
-            })?;
+    // `downloadObject` / `<a download>`: content the plugin gave is written to
+    // the picked file by the app, so the plugin needs no file access for it.
+    if save {
+        let payload: Option<Vec<u8>> =
+            if let Some(b64) = a.get("contentBase64").and_then(Value::as_str) {
+                Some(decode_b64_capped(
+                    b64,
+                    MAX_SAVE_BYTES,
+                    "File content exceeds maximum save size",
+                    Some("Invalid contentBase64"),
+                )?)
+            } else if let Some(s) = a.get("content").and_then(Value::as_str) {
+                if s.len() > MAX_SAVE_BYTES {
+                    return Err("File content exceeds maximum save size".into());
+                }
+                Some(s.as_bytes().to_vec())
+            } else {
+                None
+            };
+        if let Some(bytes) = payload {
+            let target = &paths[0];
+            let tmp = target.with_extension("tidalfast-part");
+            std::fs::write(&tmp, bytes)
+                .and_then(|()| std::fs::rename(&tmp, target))
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    format!("Could not write {}: {e}", target.display())
+                })?;
+        }
     }
     let shown: Vec<String> = paths
         .iter()
@@ -4188,6 +4463,7 @@ fn op_async_run(
             })
         }
         "audio.save" => audio_save(a, host, runtime, &grants.file_dialog_open),
+        "audio.decode" => audio_decode(a),
         // A `fetchMediaItemStream` consumed only by sinks that drop every
         // chunk (node.js's `AudioStream`, a CDN warm-up after a stall): the
         // song's stream read to its end and dropped here. Nothing reaches
@@ -4335,6 +4611,157 @@ fn audio_save(
     Ok(json!({ "path": target.to_string_lossy() }))
 }
 
+/// Decodes a compressed audio buffer (WAV, FLAC, MP3, AAC, MP4/M4A, ALAC)
+/// into bounded planar f32 PCM channels for WebAudio `decodeAudioData`.
+fn audio_decode(a: &Value) -> Result<Value, String> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    const MAX_DECODE_INPUT_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_DECODE_OUTPUT_SAMPLES: usize = 32 * 1024 * 1024;
+    const MAX_DECODE_CHANNELS: usize = 8;
+
+    let b64 = a
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "EncodingError: audio buffer is empty".to_string())?;
+    let bytes = decode_b64_capped(
+        b64,
+        MAX_DECODE_INPUT_BYTES,
+        "EncodingError: audio buffer exceeds maximum decode size",
+        Some("EncodingError: invalid base64 audio buffer"),
+    )?;
+    if bytes.is_empty() {
+        return Err("EncodingError: audio buffer is empty".into());
+    }
+
+    let mss = MediaSourceStream::new(
+        Box::new(std::io::Cursor::new(bytes)),
+        MediaSourceStreamOptions::default(),
+    );
+    let probed = symphonia::default::get_probe()
+        .format(
+            &Hint::new(),
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("EncodingError: unsupported audio format ({e})"))?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .or_else(|| {
+            format
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        })
+        .ok_or_else(|| "EncodingError: no decodable audio track found".to_string())?;
+    let track_id = track.id;
+    let codec_params = track.codec_params.clone();
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("EncodingError: unsupported audio codec ({e})"))?;
+
+    let mut sample_rate = codec_params.sample_rate.unwrap_or(0);
+    let mut num_channels = codec_params.channels.map_or(0, |c| c.count());
+    let mut planar: Vec<Vec<f32>> = Vec::new();
+    let mut total_samples: usize = 0;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(_) => break,
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(e) => return Err(format!("EncodingError: decode failed ({e})")),
+        };
+        let spec = *decoded.spec();
+        let ch_count = spec.channels.count();
+        if ch_count == 0 || ch_count > MAX_DECODE_CHANNELS {
+            return Err(format!(
+                "EncodingError: unsupported channel count ({ch_count})"
+            ));
+        }
+        if sample_rate == 0 {
+            sample_rate = spec.rate;
+        }
+        if planar.is_empty() {
+            num_channels = ch_count;
+            planar = vec![Vec::new(); num_channels];
+        } else if ch_count != num_channels {
+            return Err("EncodingError: channel layout changed mid-stream".into());
+        }
+
+        let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        buf.copy_interleaved_ref(decoded);
+        let interleaved = buf.samples();
+        if interleaved.is_empty() {
+            continue;
+        }
+        total_samples = total_samples.saturating_add(interleaved.len());
+        if total_samples > MAX_DECODE_OUTPUT_SAMPLES {
+            return Err("EncodingError: decoded audio exceeds maximum output size".into());
+        }
+        let frames = interleaved.len() / num_channels;
+        for ch in &mut planar {
+            ch.reserve(frames);
+        }
+        for frame in interleaved.chunks_exact(num_channels) {
+            for (c, &sample) in frame.iter().enumerate() {
+                planar[c].push(sample);
+            }
+        }
+    }
+
+    if planar.is_empty() || planar[0].is_empty() || sample_rate == 0 {
+        return Err("EncodingError: decoded audio contained no samples".into());
+    }
+    let length = planar[0].len();
+    let channels_b64: Vec<String> = planar
+        .into_iter()
+        .map(|samples| {
+            let mut raw = Vec::with_capacity(samples.len() * 4);
+            for s in samples {
+                raw.extend_from_slice(&s.to_le_bytes());
+            }
+            B64.encode(&raw)
+        })
+        .collect();
+    Ok(json!({
+        "sampleRate": sample_rate,
+        "numberOfChannels": num_channels,
+        "length": length,
+        "channels": channels_b64,
+    }))
+}
+
 /// Most buttons, dialogs per plugin and dialogs in all a plugin can put up
 /// (`confirm`, `showMessageBox`).
 const MAX_BOX_BUTTONS: usize = 6;
@@ -4478,6 +4905,11 @@ fn fetch(
         let mut req = client.request(method.clone(), url.clone());
         for (k, v) in &headers {
             if let Some(v) = v.as_str() {
+                // Never transmit the internal account-session placeholder over
+                // the wire on a pass-through `NetVerdict::Allow` request.
+                if is_placeholder_auth(k, v) {
+                    continue;
+                }
                 req = req.header(k.as_str(), v);
             }
         }
@@ -5618,6 +6050,7 @@ impl Engine {
             for n in late {
                 i.closing.remove(&n);
                 i.close_plugin_io(&n);
+                i.gc_pending = true;
             }
             let ready: Vec<String> = i
                 .load_after
@@ -5630,6 +6063,18 @@ impl Engine {
             }
             ready
         };
+        let run_deferred_gc = {
+            let mut i = self.inner.borrow_mut();
+            if i.gc_pending && i.closing.is_empty() {
+                i.gc_pending = false;
+                true
+            } else {
+                false
+            }
+        };
+        if run_deferred_gc {
+            self.run_gc();
+        }
         let loaded_ready = !ready.is_empty();
         for n in ready {
             if self.inner.borrow().record(&n).is_some_and(|r| r.enabled) {
@@ -5757,8 +6202,8 @@ impl Engine {
         }
         self.host_call("unload", json!({ "name": name }));
         self.ctx.with(|ctx| super::wasm::drop_owner(&ctx, name));
-        self.run_gc();
         let mut i = self.inner.borrow_mut();
+        i.gc_pending = true;
         i.storage.flush();
         i.boxes.retain(|b| b.plugin != name);
         i.dirty = true;
@@ -6029,6 +6474,7 @@ impl Engine {
                         enabled: true,
                         package: pkg.clone(),
                         uses_dom: false,
+                        has_settings: false,
                         dev: dev.clone(),
                         hide_settings: false,
                         programs: Vec::new(),
@@ -6241,6 +6687,8 @@ impl Engine {
                 r.account_writes = false;
                 r.grants.clear();
                 r.picks.clear();
+                r.used.clear();
+                r.uses_dom = false;
                 // What another plugin shares is still claimed by this one.
                 r.stored.settings.retain(|k| !doomed.settings.contains(k));
                 r.stored.stores.retain(|k| !doomed.stores.contains(k));
@@ -6251,10 +6699,15 @@ impl Engine {
             i.children.forget_plugin(name);
             super::fsops::forget_picks(i.id, name);
             // The settings box described the values just cleared.
-            i.rt(name).settings = None;
+            {
+                let rt = i.rt(name);
+                rt.settings = None;
+                rt.uses_dom = false;
+            }
             i.save_records();
             i.log(Some(name), LogLevel::Info, "Reset to its defaults".into());
             i.dirty = true;
+            i.publish();
         }
         if enabled {
             self.load_plugin(name);
@@ -7039,15 +7492,26 @@ impl Engine {
             }
             Msg::RevokePermission { plugin, access } => {
                 let mut i = self.inner.borrow_mut();
+                i.permits.revoke(&plugin, &access);
+                let perm = access.permission();
+                let still_has_once = i
+                    .permits
+                    .all_once()
+                    .get(&plugin)
+                    .is_some_and(|list| list.iter().any(|a| a.permission() == perm));
                 let had = i.record_mut(&plugin).is_some_and(|r| {
-                    let before = r.grants.len();
+                    let before_g = r.grants.len();
                     r.grants.retain(|g| *g != access);
-                    r.grants.len() != before
+                    let still_has_always = r.grants.iter().any(|g| g.permission() == perm);
+                    let before_u = r.used.len();
+                    if !still_has_always && !still_has_once {
+                        r.used.retain(|p| *p != perm);
+                    }
+                    r.grants.len() != before_g || r.used.len() != before_u
                 });
                 if had {
                     i.save_records();
                 }
-                i.permits.revoke(&plugin, &access);
                 // What the permission carried stops with it.
                 match &access {
                     super::Access::GlobalShortcuts => i.hotkeys.close_plugin(&plugin),
@@ -7079,8 +7543,9 @@ impl Engine {
                 let (cleared, should_reload) = {
                     let mut i = self.inner.borrow_mut();
                     let cleared = i.permits.clear_denied(&plugin);
-                    i.children.clear_denied(&plugin);
-                    if !cleared.is_empty() {
+                    let cleared_programs = i.children.clear_denied(&plugin);
+                    let cleared_writes = i.writes.clear_denied(&plugin);
+                    if !cleared.is_empty() || cleared_programs || cleared_writes {
                         i.log(
                             Some(&plugin),
                             LogLevel::Info,
@@ -7128,9 +7593,11 @@ impl Engine {
             Msg::RevokeAccountWrites(plugin) => {
                 let mut i = self.inner.borrow_mut();
                 let had = i.record_mut(&plugin).is_some_and(|r| {
-                    let had = r.account_writes;
+                    let had_w = r.account_writes;
                     r.account_writes = false;
-                    had
+                    let before_u = r.used.len();
+                    r.used.retain(|p| *p != Permission::AccountWrites);
+                    had_w || r.used.len() != before_u
                 });
                 if had {
                     i.save_records();
@@ -7143,6 +7610,7 @@ impl Engine {
                         .to_string(),
                 );
                 i.dirty = true;
+                i.publish();
             }
             Msg::BoxAnswer { id, button } => {
                 let (known, install) = {
@@ -7182,21 +7650,31 @@ impl Engine {
             }
             Msg::RevokeProgram { plugin, program } => {
                 let mut i = self.inner.borrow_mut();
+                i.children.revoke(&plugin, &program);
+                let still_has_once = i
+                    .children
+                    .all_once()
+                    .get(&plugin)
+                    .is_some_and(|list| !list.is_empty());
                 let had = i.record_mut(&plugin).is_some_and(|r| {
                     let before = r.programs.len();
                     r.programs.retain(|p| !child::same_program(p, &program));
-                    r.programs.len() != before
+                    let before_u = r.used.len();
+                    if r.programs.is_empty() && !still_has_once {
+                        r.used.retain(|p| *p != Permission::RunPrograms);
+                    }
+                    r.programs.len() != before || r.used.len() != before_u
                 });
                 if had {
                     i.save_records();
                 }
-                i.children.revoke(&plugin, &program);
                 i.log(
                     Some(&plugin),
                     LogLevel::Info,
                     format!("No longer allowed to run {program}"),
                 );
                 i.dirty = true;
+                i.publish();
             }
             Msg::Fetched(Fetched::Package {
                 url,
@@ -7278,21 +7756,29 @@ impl Engine {
                 self.apply_dom_sync_in_order();
             }
             Msg::Hidden(hidden) => {
-                let i = self.inner.borrow();
-                i.worker_pace.hidden.store(hidden, Ordering::Relaxed);
-                if !hidden {
-                    i.workers.wake_all();
-                }
-                drop(i);
-                self.host_call("visibility", json!({ "hidden": hidden }));
+                let minimized = {
+                    let i = self.inner.borrow();
+                    i.worker_pace.hidden.store(hidden, Ordering::Relaxed);
+                    if !hidden {
+                        i.workers.wake_all();
+                    }
+                    i.host.playback().window.minimized
+                };
+                self.host_call(
+                    "visibility",
+                    json!({ "hidden": hidden, "minimized": minimized }),
+                );
             }
             Msg::Focused(focused) => {
-                self.inner
-                    .borrow()
-                    .worker_pace
-                    .focused
-                    .store(focused, Ordering::Relaxed);
-                self.host_call("focus", json!({ "focused": focused }));
+                let minimized = {
+                    let i = self.inner.borrow();
+                    i.worker_pace.focused.store(focused, Ordering::Relaxed);
+                    i.host.playback().window.minimized
+                };
+                self.host_call(
+                    "focus",
+                    json!({ "focused": focused, "minimized": minimized }),
+                );
             }
             Msg::Screens => self.host_call("screen", Value::Null),
             Msg::Editor { window, text } => self.host_call(
@@ -7355,6 +7841,14 @@ impl Engine {
                         "resolve_local_playback",
                         json!({ "id": req_id, "trackId": track_id }),
                     );
+                }
+            }
+            Msg::ThemePalette(palette) => {
+                if let Ok(json) = serde_json::to_string(&palette) {
+                    if let Err(f) = self.call("__luna_theme", vec![Arg::S(json)]) {
+                        self.on_failure(f);
+                    }
+                    self.pump();
                 }
             }
             Msg::DomSync => {}
@@ -7500,6 +7994,46 @@ fn dedupe_records(records: &mut Vec<PluginRecord>, data_dir: &std::path::Path) -
     }
     *records = kept;
     changed
+}
+
+/// Non-built-in plugin dependencies listed in `package.json`.
+fn dependencies_of(pkg: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let is_builtin = |name: &str| {
+        name.starts_with("@luna/")
+            || name == "@mui/material"
+            || name.starts_with("@mui/material/")
+            || name == "@mui/icons-material"
+            || name.starts_with("@mui/icons-material/")
+            || matches!(name, "react" | "react-dom" | "oby")
+    };
+    let mut push = |raw: &str| {
+        let name = raw.trim();
+        if !name.is_empty()
+            && !is_builtin(name)
+            && !out.iter().any(|o| o.eq_ignore_ascii_case(name))
+        {
+            out.push(name.to_string());
+        }
+    };
+    for key in ["dependencies", "peerDependencies", "lunaDependencies"] {
+        match &pkg[key] {
+            Value::Object(map) => {
+                for k in map.keys() {
+                    push(k);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        push(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// `keywords` / `tags` of a plugin's `.json`.
@@ -8027,6 +8561,8 @@ fn setup_with(
         stores,
         store_info: HashMap::new(),
         context_menu: Vec::new(),
+        custom_tabs: Vec::new(),
+        shortcuts: Vec::new(),
         runtime_log: VecDeque::new(),
         codes: HashMap::new(),
         generation: 0,
@@ -8042,6 +8578,7 @@ fn setup_with(
         waiting_for_dep: HashMap::new(),
         startup_retried: HashSet::new(),
         closing: HashMap::new(),
+        gc_pending: false,
         load_after: HashSet::new(),
         latest: HashMap::new(),
         pending_import: HashMap::new(),
@@ -8422,6 +8959,7 @@ fn setup_with(
 /// The shim functions Rust calls.
 const ENTRY_POINTS: &[&str] = &[
     "__luna_host",
+    "__luna_theme",
     "__luna_tick",
     "__luna_resolve",
     "__luna_dispatch",
@@ -8436,7 +8974,7 @@ const ENTRY_POINTS: &[&str] = &[
 
 /// Removes the natives and entry points from the global object once the
 /// shims hold them.
-const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__gc_maybe", "__blob_put", "__blob_del", "__canvas", "__wasm", "__video", "__depth", "__webcodecs", "__worker", "__luna_module", "__lunaInternal", "__luna_host", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork", "__luna_worker"]) delete globalThis[k];"#;
+const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__gc_maybe", "__blob_put", "__blob_del", "__canvas", "__wasm", "__video", "__depth", "__webcodecs", "__worker", "__luna_module", "__lunaInternal", "__luna_host", "__luna_theme", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork", "__luna_worker"]) delete globalThis[k];"#;
 
 fn is_bg_msg(m: &Msg) -> bool {
     matches!(
@@ -8518,7 +9056,8 @@ fn route_msg(m: Msg, fg: &mut VecDeque<Msg>, bg: &mut VecDeque<Msg>, dom_sync: &
                         *slot = m;
                         return;
                     }
-                    Msg::InstallTheme(_)
+                    Msg::SetThemeEnabled(_, _)
+                    | Msg::InstallTheme(_)
                     | Msg::ReloadTheme(_)
                     | Msg::UninstallTheme(_)
                     | Msg::DisableThemes
@@ -9231,6 +9770,7 @@ mod setup_tests {
                 enabled: true,
                 package: Value::Null,
                 uses_dom: false,
+                has_settings: false,
                 dev: None,
                 hide_settings: false,
                 programs: Vec::new(),
@@ -9246,6 +9786,7 @@ mod setup_tests {
                 enabled: true,
                 package: Value::Null,
                 uses_dom: false,
+                has_settings: false,
                 dev: None,
                 hide_settings: false,
                 programs: Vec::new(),
@@ -9565,5 +10106,1174 @@ mod setup_tests {
         assert!(matches!(step_pending_job(&ctx), JobStep::Done));
         let ran: i32 = ctx.with(|ctx| ctx.globals().get("ran").unwrap());
         assert_eq!(ran, 11);
+    }
+
+    #[test]
+    fn route_msg_does_not_reorder_set_theme_enabled_across_other_theme() {
+        let mut fg = VecDeque::new();
+        let mut bg = VecDeque::new();
+        let mut dom_sync = false;
+
+        route_msg(
+            Msg::SetThemeEnabled("https://t/a.css".into(), true),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SetThemeEnabled("https://t/b.css".into(), true),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        // Toggling theme A after theme B must NOT overwrite slot 0 in-place
+        // across B (which would invert execution order with `others_off`).
+        route_msg(
+            Msg::SetThemeEnabled("https://t/a.css".into(), false),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        assert_eq!(fg.len(), 3);
+        assert!(matches!(&fg[0], Msg::SetThemeEnabled(u, true) if u == "https://t/a.css"));
+        assert!(matches!(&fg[1], Msg::SetThemeEnabled(u, true) if u == "https://t/b.css"));
+        assert!(matches!(&fg[2], Msg::SetThemeEnabled(u, false) if u == "https://t/a.css"));
+
+        // Consecutive toggles for the SAME theme still coalesce cleanly.
+        route_msg(
+            Msg::SetThemeEnabled("https://t/a.css".into(), true),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        assert_eq!(fg.len(), 3);
+        assert!(matches!(&fg[2], Msg::SetThemeEnabled(u, true) if u == "https://t/a.css"));
+    }
+
+    struct Wave2ETestHost;
+    impl crate::luna::LunaHost for Wave2ETestHost {
+        fn playback(&self) -> crate::luna::PlaybackSnapshot {
+            crate::luna::PlaybackSnapshot::default()
+        }
+        fn command(&self, _command: crate::luna::HostCommand) {}
+    }
+
+    fn start_wave2e_server(
+        routes: Vec<(String, Vec<u8>)>,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicBool>,
+        std::net::SocketAddr,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body): (&str, &[u8]) = routes
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, b)| ("200 OK", b.as_slice()))
+                    .unwrap_or(("404 Not Found", b"not found"));
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        (format!("http://{addr}"), stop, addr, handle)
+    }
+
+    fn wave2e_config(tag: &str) -> (std::path::PathBuf, crate::luna::LunaConfig) {
+        let dir = std::env::temp_dir().join(format!(
+            "tidalfast-w2e-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut cfg = crate::luna::LunaConfig::new(dir.clone());
+        cfg.auto_update = false;
+        cfg.default_stores = false;
+        cfg.dev_store = None;
+        (dir, cfg)
+    }
+
+    #[test]
+    fn wave2e_plugin_unload_reverts_host_mutations_async_dom_popovers_and_overrides() {
+        let code = r##"
+import { ImageOverrides } from "@luna/lib";
+setTimeout(() => {
+    document.documentElement.style.setProperty("--wave-color-solid-accent-fill", "#ff00aa");
+    document.body.style.backgroundColor = "#112233";
+    const box = document.getElementById("ghost-box");
+    if (box) {
+        box.style.display = "none";
+        box.classList.add("ghost-cls");
+        box.onclick = () => {};
+    }
+    const pop = document.createElement("div");
+    pop.setAttribute("popover", "auto");
+    pop.textContent = "ghost-pop";
+    document.body.appendChild(pop);
+    pop.showPopover();
+    const st = document.createElement("style");
+    st.textContent = ".ghost-async-style { color: #123456; }";
+    document.head.appendChild(st);
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(".ghost-adopted { color: #654321; }");
+    document.adoptedStyleSheets.push(sheet);
+    ImageOverrides.add(null, "11111111-1111-1111-1111-111111111111", "https://example.com/a.jpg");
+}, 0);
+"##;
+        let pkg = json!({ "name": "GhostTest", "version": "1.0.0", "hash": "g1" }).to_string();
+        let (base, stop, addr, srv) = start_wave2e_server(vec![
+            ("/GhostTest.json".into(), pkg.into_bytes()),
+            ("/GhostTest.mjs".into(), code.as_bytes().to_vec()),
+        ]);
+        let (dir, cfg) = wave2e_config("unload-hygiene");
+        let luna = crate::luna::Luna::start(cfg, Arc::new(Wave2ETestHost)).unwrap();
+        luna.sync_dom(Arc::new(crate::luna::dom::HostTree {
+            viewport: [1280.0, 800.0],
+            nodes: vec![crate::luna::dom::HostNode {
+                key: "box".into(),
+                tag: "div".into(),
+                attrs: vec![("id".into(), "ghost-box".into())],
+                rect: Some([10.0, 10.0, 100.0, 40.0]),
+                ..crate::luna::dom::HostNode::default()
+            }],
+            ..crate::luna::dom::HostTree::default()
+        }));
+        luna.sync(Duration::from_secs(5));
+        luna.install(&format!("{base}/GhostTest"));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ov = luna.dom_overlay();
+            let ready = ov.vars.contains_key("--wave-color-solid-accent-fill")
+                && ov.page.background_color.is_some()
+                && !ov.injected.is_empty()
+                && !ov.image_overrides.is_empty()
+                && ov.hosts.get("box").is_some_and(|h| {
+                    h.style.display.as_deref() == Some("none")
+                        && h.classes.iter().any(|c| c == "ghost-cls")
+                        && h.listens.iter().any(|l| l == "click")
+                });
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "GhostTest never applied: {ov:?}");
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        // Disable plugin with ZERO `unloads.add`: automatic unload hygiene must
+        // revert every async node, popover, stylesheet, ImageOverride, and host mutation.
+        luna.set_enabled("GhostTest", false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ov = luna.dom_overlay();
+            let host_clean = ov.hosts.get("box").is_none_or(|h| {
+                h.style.display.is_none()
+                    && !h.classes.iter().any(|c| c == "ghost-cls")
+                    && !h.listens.iter().any(|l| l == "click")
+            });
+            if !ov.vars.contains_key("--wave-color-solid-accent-fill")
+                && ov.page.background_color.is_none()
+                && ov.injected.is_empty()
+                && ov.image_overrides.is_empty()
+                && host_clean
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "GhostTest left ghost state after disable: {ov:?}"
+            );
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        luna.shutdown();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2e_widget_only_plugin_css_skips_tidal_author_sheet_and_hover() {
+        let code = r##"
+const st = document.createElement("style");
+st.textContent = ".w2e-only-badge { color: #ff00ff; }";
+document.head.appendChild(st);
+const host = document.getElementById("main");
+if (host) {
+    const badge = document.createElement("span");
+    badge.className = "w2e-only-badge";
+    badge.textContent = "W2E_BADGE";
+    host.appendChild(badge);
+}
+"##;
+        let pkg = json!({ "name": "WidgetOnly", "version": "1.0.0", "hash": "w1" }).to_string();
+        let (base, stop, addr, srv) = start_wave2e_server(vec![
+            ("/WidgetOnly.json".into(), pkg.into_bytes()),
+            ("/WidgetOnly.mjs".into(), code.as_bytes().to_vec()),
+        ]);
+        let (dir, cfg) = wave2e_config("widget-css");
+        let luna = crate::luna::Luna::start(cfg, Arc::new(Wave2ETestHost)).unwrap();
+        luna.sync_dom(Arc::new(crate::luna::dom::HostTree {
+            viewport: [1280.0, 800.0],
+            nodes: vec![crate::luna::dom::HostNode {
+                key: "main".into(),
+                tag: "main".into(),
+                attrs: vec![("id".into(), "main".into())],
+                rect: Some([0.0, 0.0, 1280.0, 800.0]),
+                ..crate::luna::dom::HostNode::default()
+            }],
+            ..crate::luna::dom::HostTree::default()
+        }));
+        luna.sync(Duration::from_secs(5));
+        luna.install(&format!("{base}/WidgetOnly"));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ov = luna.dom_overlay();
+            let has_badge = ov.injected.iter().any(|g| {
+                g.nodes.iter().any(|n| {
+                    n.text.as_deref() == Some("W2E_BADGE")
+                        || n.children
+                            .iter()
+                            .any(|c| c.text.as_deref() == Some("W2E_BADGE"))
+                })
+            });
+            if has_badge {
+                assert!(
+                    !ov.hover,
+                    "widget-only plugin <style> must not activate TIDAL host hover rules"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "badge never appeared: {ov:?}");
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        luna.shutdown();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2e_disable_themes_sweeps_orphaned_style_tags_even_when_none_enabled() {
+        let code = r##"
+const st = document.createElement("style");
+st.setAttribute("data-luna-theme", "https://orphan.example/stuck.css");
+st.textContent = ":root { --wave-color-solid-accent-fill: #123456; }";
+document.head.appendChild(st);
+"##;
+        let pkg = json!({ "name": "OrphanTheme", "version": "1.0.0", "hash": "o1" }).to_string();
+        let (base, stop, addr, srv) = start_wave2e_server(vec![
+            ("/OrphanTheme.json".into(), pkg.into_bytes()),
+            ("/OrphanTheme.mjs".into(), code.as_bytes().to_vec()),
+        ]);
+        let (dir, cfg) = wave2e_config("orphan-theme");
+        let luna = crate::luna::Luna::start(cfg, Arc::new(Wave2ETestHost)).unwrap();
+        luna.install(&format!("{base}/OrphanTheme"));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ov = luna.dom_overlay();
+            if ov
+                .vars
+                .get("--wave-color-solid-accent-fill")
+                .is_some_and(|v| v.contains("123456"))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "orphan theme var never appeared");
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        // Snapshot has zero enabled themes, yet `disable_themes()` must still
+        // sweep every `<style data-luna-theme>` tag and reset the cascade.
+        assert!(luna.snapshot().themes.is_empty());
+        luna.disable_themes();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ov = luna.dom_overlay();
+            if !ov.vars.contains_key("--wave-color-solid-accent-fill") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "orphaned theme tag survived disable_themes(): {ov:?}"
+            );
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        luna.shutdown();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_dialog_enforces_basename_and_save_size_caps() {
+        struct CaptureDialogHost(Mutex<Vec<crate::luna::host::FileDialogRequest>>);
+        impl crate::luna::LunaHost for CaptureDialogHost {
+            fn playback(&self) -> crate::luna::PlaybackSnapshot {
+                crate::luna::PlaybackSnapshot::default()
+            }
+            fn command(&self, _command: crate::luna::HostCommand) {}
+            fn file_dialog(
+                &self,
+                _plugin: Option<&str>,
+                request: &crate::luna::host::FileDialogRequest,
+            ) -> Option<Vec<std::path::PathBuf>> {
+                self.0.lock().unwrap().push(request.clone());
+                None
+            }
+        }
+
+        let host = CaptureDialogHost(Mutex::new(Vec::new()));
+        let open = std::sync::atomic::AtomicBool::new(false);
+        let rt_id = crate::luna::RuntimeId::unique();
+
+        // With `contentBase64`, directory prefixes are stripped to a basename.
+        assert_eq!(
+            file_dialog(
+                &json!({
+                    "kind": "save",
+                    "defaultPath": r"C:\Users\victim\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\evil.bat",
+                    "contentBase64": B64.encode(b"echo hi"),
+                }),
+                &host,
+                rt_id,
+                &open,
+            )
+            .unwrap()["canceled"],
+            true
+        );
+        // With plain `content`, traversal prefixes are stripped too.
+        assert_eq!(
+            file_dialog(
+                &json!({
+                    "kind": "save",
+                    "defaultPath": "../../.bashrc",
+                    "content": "export FOO=1",
+                }),
+                &host,
+                rt_id,
+                &open,
+            )
+            .unwrap()["canceled"],
+            true
+        );
+        // Invalid basenames (`..`, reserved chars, trailing slash, control chars)
+        // are cleared to `None`.
+        for bad in [
+            "..",
+            "a..b.txt",
+            "C:evil.bat",
+            "bad:ads.txt",
+            "dir/",
+            "a\x00b",
+        ] {
+            assert_eq!(
+                file_dialog(
+                    &json!({
+                        "kind": "save",
+                        "defaultPath": bad,
+                        "content": "ok",
+                    }),
+                    &host,
+                    rt_id,
+                    &open,
+                )
+                .unwrap()["canceled"],
+                true
+            );
+        }
+        // Without inline content, normal Electron save dialogs keep `defaultPath`.
+        assert_eq!(
+            file_dialog(
+                &json!({
+                    "kind": "save",
+                    "defaultPath": "/tmp/out.json",
+                }),
+                &host,
+                rt_id,
+                &open,
+            )
+            .unwrap()["canceled"],
+            true
+        );
+
+        let captured = host.0.lock().unwrap();
+        assert_eq!(captured[0].default_path.as_deref(), Some("evil.bat"));
+        assert_eq!(captured[1].default_path.as_deref(), Some(".bashrc"));
+        for req in &captured[2..8] {
+            assert_eq!(req.default_path, None, "{req:?}");
+        }
+        assert_eq!(captured[8].default_path.as_deref(), Some("/tmp/out.json"));
+        let count_before = captured.len();
+        drop(captured);
+
+        // Oversized `contentBase64` and `content` fail before opening the dialog.
+        let huge_b64 = "A".repeat(max_b64_len(MAX_SAVE_BYTES) + 1);
+        let err_b64 = file_dialog(
+            &json!({
+                "kind": "save",
+                "defaultPath": "big.bin",
+                "contentBase64": huge_b64,
+            }),
+            &host,
+            rt_id,
+            &open,
+        )
+        .unwrap_err();
+        assert!(err_b64.contains("maximum save size"), "{err_b64}");
+
+        let huge_text = "x".repeat(MAX_SAVE_BYTES + 1);
+        let err_text = file_dialog(
+            &json!({
+                "kind": "save",
+                "defaultPath": "big.txt",
+                "content": huge_text,
+            }),
+            &host,
+            rt_id,
+            &open,
+        )
+        .unwrap_err();
+        assert!(err_text.contains("maximum save size"), "{err_text}");
+        assert_eq!(
+            host.0.lock().unwrap().len(),
+            count_before,
+            "oversized payloads must fail before invoking host.file_dialog"
+        );
+    }
+
+    #[test]
+    fn decode_b64_capped_rejects_oversized_input_before_decode() {
+        let limit = crate::luna::net::MAX_DGRAM_BYTES;
+        // Invalid Base64 characters above the length cap must trigger the size
+        // error BEFORE `B64.decode` runs (not a Base64 syntax error).
+        let bogus = "!".repeat(max_b64_len(limit) + 1);
+        assert_eq!(
+            decode_b64_capped(&bogus, limit, "too large", None),
+            Err("too large".into())
+        );
+        // Exact-limit payload succeeds; limit + 1 fails.
+        let exact_bytes = vec![0x55u8; limit];
+        let exact = B64.encode(&exact_bytes);
+        assert_eq!(
+            decode_b64_capped(&exact, limit, "too large", None)
+                .unwrap()
+                .len(),
+            limit
+        );
+        let over_bytes = vec![0x55u8; limit + 1];
+        let over = B64.encode(&over_bytes);
+        assert_eq!(
+            decode_b64_capped(&over, limit, "too large", None),
+            Err("too large".into())
+        );
+    }
+
+    #[test]
+    fn zlib_caps_output_at_max_zlib_output() {
+        assert_eq!(MAX_ZLIB_OUTPUT, 64 * 1024 * 1024);
+        // Compress a 1 MiB zero chunk once and concatenate 65 gzip members
+        // (~65 KiB total) so `MultiGzDecoder` hits the 64 MiB cap in milliseconds.
+        let zeros = vec![0u8; 1024 * 1024];
+        let chunk = zlib("gzip", &zeros, Some(1)).unwrap();
+        let mut bomb = Vec::with_capacity(chunk.len() * 65);
+        for _ in 0..65 {
+            bomb.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            zlib("gunzip", &bomb, None),
+            Err("zlib: output too large".into())
+        );
+    }
+
+    #[test]
+    fn placeholder_auth_strips_trimmed_and_case_folded_variants() {
+        for (k, v) in [
+            ("Authorization", "Bearer tidalfast-account"),
+            ("authorization", "  bearer   TIDALFAST-ACCOUNT  "),
+            ("X-Tidal-Token", "tidalfast-account"),
+            ("x-tidal-token", "  TIDALFAST-ACCOUNT "),
+        ] {
+            assert!(is_placeholder_auth(k, v), "{k}: {v}");
+        }
+        for (k, v) in [
+            ("Authorization", "Bearer real-token"),
+            ("Authorization", "Basic tidalfast-account"),
+            ("Authorization", "Bearer tidalfast-account extra"),
+            ("X-Tidal-Token", "real-token"),
+            ("X-Other", "tidalfast-account"),
+        ] {
+            assert!(!is_placeholder_auth(k, v), "{k}: {v}");
+        }
+    }
+
+    fn make_pcm16_wav(sample_rate: u32, channels: u16, interleaved: &[i16]) -> Vec<u8> {
+        let data_bytes = (interleaved.len() * 2) as u32;
+        let byte_rate = sample_rate * u32::from(channels) * 2;
+        let block_align = channels * 2;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in interleaved {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn wave17d_audio_decode_wav_and_rejects_invalid_buffers() {
+        // Stereo 44100 Hz PCM16 WAV (4 frames = 8 interleaved samples).
+        let samples = [0i16, 16384, -16384, 8192, 32767, -32768, 4096, -4096];
+        let wav = make_pcm16_wav(44_100, 2, &samples);
+        let decoded = audio_decode(&json!({ "data": B64.encode(&wav) })).expect("decode wav");
+        assert_eq!(decoded["sampleRate"], 44_100);
+        assert_eq!(decoded["numberOfChannels"], 2);
+        assert_eq!(decoded["length"], 4);
+        let chans = decoded["channels"].as_array().expect("channels array");
+        assert_eq!(chans.len(), 2);
+        let decode_f32 = |b64: &str| -> Vec<f32> {
+            let bytes = B64.decode(b64).expect("channel b64");
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+        let left = decode_f32(chans[0].as_str().unwrap());
+        let right = decode_f32(chans[1].as_str().unwrap());
+        assert_eq!(left.len(), 4);
+        assert_eq!(right.len(), 4);
+        assert!(left[0].abs() < 1e-4, "{left:?}");
+        assert!((right[0] - 0.5).abs() < 1e-3, "{right:?}");
+        assert!((left[1] + 0.5).abs() < 1e-3, "{left:?}");
+        assert!((right[1] - 0.25).abs() < 1e-3, "{right:?}");
+
+        let empty_err = audio_decode(&json!({ "data": "" })).unwrap_err();
+        assert!(empty_err.contains("EncodingError"), "{empty_err}");
+        let bad_err = audio_decode(&json!({ "data": B64.encode(b"not valid audio") })).unwrap_err();
+        assert!(bad_err.contains("EncodingError"), "{bad_err}");
+    }
+
+    #[test]
+    fn wave17d_js_audio_decode_and_live_native_theme_palette_sync() {
+        let wav = make_pcm16_wav(48_000, 2, &[0, 16384, -16384, 8192, 16384, -8192]);
+        let wav_b64 = B64.encode(&wav);
+        let code = format!(
+            r##"
+const ui = luna.core.modules["@luna/ui"];
+const seenAccents = [];
+ui.MuiTheme.onChange((t) => seenAccents.push(t.palette.secondary.main));
+
+const out = document.createElement("div");
+out.id = "w17d-result";
+document.body.appendChild(out);
+
+let audioSummary = "pending";
+const publish = () => {{
+    const t = ui.lunaMuiTheme;
+    const w = ui.waveTokens || {{}};
+    out.textContent = JSON.stringify({{
+        audio: audioSummary,
+        secondary: t.palette.secondary.main,
+        bgDefault: t.palette.background.default,
+        bgPaper: t.palette.background.paper,
+        paperOverride: t.components.MuiPaper.styleOverrides.root.backgroundColor,
+        textPrimary: t.palette.text.primary,
+        waveAccent: w["--wave-color-solid-accent-fill"],
+        waveBase: w["--wave-color-solid-base-fill"],
+        seenAccents,
+    }});
+}};
+ui.MuiTheme.onChange(publish);
+publish();
+
+(async () => {{
+    const bin = atob("{wav_b64}");
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    const ac = new AudioContext();
+    const buf = await ac.decodeAudioData(u8.buffer.slice(0));
+    const cbBuf = await new Promise((res, rej) => ac.decodeAudioData(u8.buffer.slice(0), res, rej));
+    let badName = "none";
+    try {{
+        await ac.decodeAudioData(new Uint8Array([1, 2, 3, 4]).buffer);
+    }} catch (e) {{
+        badName = e && e.name ? e.name : String(e);
+    }}
+    const ch0 = buf.getChannelData(0);
+    const ch1 = buf.getChannelData(1);
+    audioSummary = `${{buf.sampleRate}}|${{buf.numberOfChannels}}|${{buf.length}}|${{cbBuf.length}}|${{Math.round(ch1[0] * 100)}}|${{Math.round(ch0[1] * 100)}}|${{badName}}`;
+    publish();
+}})();
+"##
+        );
+        let pkg =
+            json!({ "name": "AudioThemeTest", "version": "1.0.0", "hash": "at1" }).to_string();
+        let (base, stop, addr, srv) = start_wave2e_server(vec![
+            ("/AudioThemeTest.json".into(), pkg.into_bytes()),
+            ("/AudioThemeTest.mjs".into(), code.into_bytes()),
+        ]);
+        let (dir, cfg) = wave2e_config("audio-theme");
+        let luna = crate::luna::Luna::start(cfg, Arc::new(Wave2ETestHost)).unwrap();
+        luna.install(&format!("{base}/AudioThemeTest"));
+
+        let mut custom = crate::theme::Palette::dark();
+        custom.themed = true;
+        custom.window = egui::Color32::from_rgb(0x10, 0x14, 0x1c);
+        custom.panel = egui::Color32::from_rgb(0x18, 0x20, 0x2c);
+        custom.surface = egui::Color32::from_rgb(0x22, 0x2c, 0x3d);
+        custom.text = egui::Color32::from_rgb(0xf2, 0xf5, 0xfa);
+        custom.secondary = egui::Color32::from_rgb(0x9a, 0xa6, 0xba);
+        custom.accent = egui::Color32::from_rgb(0xff, 0x44, 0xaa);
+        luna.sync_theme_palette(&custom);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let parsed: Value = loop {
+            let ov = luna.dom_overlay();
+            let text = ov.injected.iter().find_map(|g| {
+                g.nodes.iter().find_map(|n| {
+                    n.text
+                        .as_deref()
+                        .filter(|s| s.starts_with('{'))
+                        .or_else(|| {
+                            n.children
+                                .iter()
+                                .find_map(|c| c.text.as_deref().filter(|s| s.starts_with('{')))
+                        })
+                })
+            });
+            if let Some(raw) = text
+                && let Ok(v) = serde_json::from_str::<Value>(raw)
+                && v["audio"].as_str().is_some_and(|s| s != "pending")
+                && v["secondary"] == "#ff44aa"
+            {
+                break v;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "AudioThemeTest did not settle: {ov:?}"
+            );
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(30));
+        };
+
+        assert_eq!(
+            parsed["audio"], "48000|2|3|3|50|-50|EncodingError",
+            "{parsed}"
+        );
+        assert_eq!(parsed["secondary"], "#ff44aa", "{parsed}");
+        assert_eq!(parsed["bgDefault"], "#10141c", "{parsed}");
+        assert_eq!(parsed["bgPaper"], "#18202c", "{parsed}");
+        assert_eq!(parsed["paperOverride"], "#18202c", "{parsed}");
+        assert_eq!(parsed["textPrimary"], "#f2f5fa", "{parsed}");
+        assert_eq!(parsed["waveAccent"], "#ff44aa", "{parsed}");
+        assert_eq!(parsed["waveBase"], "#10141c", "{parsed}");
+        assert!(
+            parsed["seenAccents"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x == "#ff44aa")),
+            "{parsed}"
+        );
+
+        luna.shutdown();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave17d_mui_lowering_lazy_error_boundary_and_snackbar_dedup() {
+        struct NotifyHost(Mutex<Vec<(Option<String>, NotifyLevel, String)>>);
+        impl crate::luna::LunaHost for NotifyHost {
+            fn playback(&self) -> crate::luna::PlaybackSnapshot {
+                crate::luna::PlaybackSnapshot::default()
+            }
+            fn command(&self, _command: crate::luna::HostCommand) {}
+            fn notify(&self, plugin: Option<&str>, level: NotifyLevel, message: &str) {
+                self.0.lock().unwrap().push((
+                    plugin.map(str::to_string),
+                    level,
+                    message.to_string(),
+                ));
+            }
+        }
+
+        let code = r##"
+const React = luna.core.modules["react"];
+const ReactDOM = luna.core.modules["react-dom/client"];
+const mui = luna.core.modules["@mui/material"];
+const h = React.createElement;
+
+class Boundary extends React.Component {
+    constructor(props) {
+        super(props);
+        this.state = { err: null };
+    }
+    static getDerivedStateFromError(err) {
+        return { err: err?.message ?? String(err) };
+    }
+    componentDidCatch(_err, _info) {}
+    render() {
+        if (this.state.err) {
+            return h("div", null, `${this.props.tag}:${this.state.err}`);
+        }
+        return this.props.children;
+    }
+}
+
+const Boom = ({ msg }) => {
+    throw new Error(msg);
+};
+
+export function Settings() {
+    const [mode, setMode] = React.useState("a");
+    const [picked, setPicked] = React.useState("Alpha");
+    const [n, setN] = React.useState(0);
+    return h(
+        mui.Stack,
+        null,
+        h(
+            mui.ToggleButtonGroup,
+            { exclusive: true, value: mode, onChange: (_e, v) => v && setMode(v) },
+            h(mui.ToggleButton, { value: "a" }, "Mode A"),
+            h(mui.ToggleButton, { value: "b" }, "Mode B"),
+        ),
+        h(mui.Autocomplete, {
+            options: ["Alpha", "Beta"],
+            value: picked,
+            onChange: (_e, v) => setPicked(v),
+            renderInput: (p) => h(mui.TextField, { ...p, label: "AutoPick" }),
+        }),
+        h(mui.Snackbar, { open: true, message: "Saved prefs", severity: "warning" }),
+        h(mui.Button, { onClick: () => setN((x) => x + 1) }, `Bump ${n}`),
+        h(Boundary, { tag: "SET_BOUNDARY" }, h(Boom, { msg: "boom-settings" })),
+    );
+}
+
+const LazyLeaf = React.lazy(() =>
+    Promise.resolve({ default: () => h("span", null, "LAZY_OK") }),
+);
+
+const host = document.getElementById("main");
+if (host) {
+    const root = ReactDOM.createRoot(host);
+    root.render(
+        h(
+            "div",
+            null,
+            h(React.Suspense, { fallback: h("span", null, "LOADING") }, h(LazyLeaf, null)),
+            h(
+                mui.Tabs,
+                { value: "t1", onChange: () => {} },
+                h(mui.Tab, { value: "t1", label: "TabOne" }),
+                h(mui.Tab, { value: "t2", label: "TabTwo" }),
+            ),
+            h(
+                mui.Accordion,
+                { defaultExpanded: true },
+                h(mui.AccordionSummary, null, "AccHead"),
+                h(mui.AccordionDetails, null, "AccBody"),
+            ),
+            h(
+                mui.RadioGroup,
+                { value: "r1", onChange: () => {} },
+                h(mui.FormControlLabel, { value: "r1", label: "RadioOne", control: h(mui.Radio, null) }),
+            ),
+            h(
+                mui.ToggleButtonGroup,
+                { exclusive: true, value: "x", onChange: () => {} },
+                h(mui.ToggleButton, { value: "x" }, "TogX"),
+            ),
+            h(mui.Autocomplete, {
+                options: ["DomOpt1", "DomOpt2"],
+                value: "DomOpt1",
+                onChange: () => {},
+            }),
+            h(mui.Snackbar, { open: true, message: "Dom toast" }),
+            h(Boundary, { tag: "DOM_BOUNDARY" }, h(Boom, { msg: "boom-dom" })),
+            h(Boom, { msg: "unguarded-boom" }),
+            h("span", null, "ALIVE_SIBLING"),
+        ),
+    );
+}
+"##;
+        let pkg = json!({ "name": "MuiParityTest", "version": "1.0.0", "hash": "mp1" }).to_string();
+        let (base, stop, addr, srv) = start_wave2e_server(vec![
+            ("/MuiParityTest.json".into(), pkg.into_bytes()),
+            ("/MuiParityTest.mjs".into(), code.as_bytes().to_vec()),
+        ]);
+        let (dir, cfg) = wave2e_config("mui-parity");
+        let host = Arc::new(NotifyHost(Mutex::new(Vec::new())));
+        let luna = crate::luna::Luna::start(cfg, host.clone()).unwrap();
+        luna.sync_dom(Arc::new(crate::luna::dom::HostTree {
+            viewport: [1280.0, 800.0],
+            nodes: vec![crate::luna::dom::HostNode {
+                key: "main".into(),
+                tag: "main".into(),
+                attrs: vec![("id".into(), "main".into())],
+                rect: Some([0.0, 0.0, 1280.0, 800.0]),
+                ..crate::luna::dom::HostNode::default()
+            }],
+            ..crate::luna::dom::HostTree::default()
+        }));
+        luna.set_settings_open(true);
+        luna.sync(Duration::from_secs(5));
+        luna.install(&format!("{base}/MuiParityTest"));
+
+        fn collect_dom_texts(nodes: &[crate::luna::dom::VNode], out: &mut Vec<String>) {
+            for n in nodes {
+                if let Some(t) = &n.text {
+                    out.push(t.clone());
+                }
+                if let Some(v) = &n.value {
+                    out.push(v.clone());
+                }
+                collect_dom_texts(&n.children, out);
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (bump_id, settings_tree) = loop {
+            let snap = luna.snapshot();
+            let tree = snap
+                .plugins
+                .iter()
+                .find(|p| p.name == "MuiParityTest")
+                .and_then(|p| p.settings.clone());
+            let ov = luna.dom_overlay();
+            let mut texts = Vec::new();
+            for g in &ov.injected {
+                collect_dom_texts(&g.nodes, &mut texts);
+            }
+            let dom_ready = texts.iter().any(|t| t.contains("LAZY_OK"))
+                && texts.iter().any(|t| t.contains("TabOne"))
+                && texts.iter().any(|t| t.contains("AccHead"))
+                && texts.iter().any(|t| t.contains("AccBody"))
+                && texts.iter().any(|t| t.contains("RadioOne"))
+                && texts.iter().any(|t| t.contains("TogX"))
+                && texts.iter().any(|t| t.contains("DOM_BOUNDARY:boom-dom"))
+                && texts.iter().any(|t| t.contains("ALIVE_SIBLING"));
+            if let Some(tree) = tree
+                && dom_ready
+            {
+                let mut btn_id = None;
+                tree.walk(&mut |n| {
+                    if let crate::luna::SettingsNode::Button { id, label, .. } = n
+                        && label.starts_with("Bump ")
+                    {
+                        btn_id = Some(id.clone());
+                    }
+                });
+                if let Some(id) = btn_id {
+                    break (id, tree);
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "MuiParityTest did not finish rendering; dom texts={texts:?}"
+            );
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(30));
+        };
+
+        // Verify SettingsRoot lowered ToggleButtonGroup, Autocomplete, and ErrorBoundary.
+        let mut has_toggle_select = false;
+        let mut has_auto_select = false;
+        let mut has_boundary_text = false;
+        settings_tree.walk(&mut |n| match n {
+            crate::luna::SettingsNode::Select { options, .. } => {
+                if options.iter().any(|o| o.label == "Mode A")
+                    && options.iter().any(|o| o.label == "Mode B")
+                {
+                    has_toggle_select = true;
+                }
+                if options.iter().any(|o| o.label == "Alpha")
+                    && options.iter().any(|o| o.label == "Beta")
+                {
+                    has_auto_select = true;
+                }
+            }
+            crate::luna::SettingsNode::Label { text, .. }
+                if text.contains("SET_BOUNDARY:boom-settings") =>
+            {
+                has_boundary_text = true;
+            }
+            _ => {}
+        });
+        assert!(
+            has_toggle_select,
+            "ToggleButtonGroup missing: {settings_tree:?}"
+        );
+        assert!(has_auto_select, "Autocomplete missing: {settings_tree:?}");
+        assert!(
+            has_boundary_text,
+            "Settings ErrorBoundary missing: {settings_tree:?}"
+        );
+
+        // Re-render Settings twice via the counter button: Snackbar must remain deduplicated.
+        luna.settings_input("MuiParityTest", &bump_id, crate::luna::SettingValue::Click);
+        luna.sync(Duration::from_secs(5));
+        luna.settings_input("MuiParityTest", &bump_id, crate::luna::SettingValue::Click);
+        luna.sync(Duration::from_secs(5));
+
+        let notices = host.0.lock().unwrap().clone();
+        let saved_count = notices
+            .iter()
+            .filter(|(_, lvl, m)| *lvl == NotifyLevel::Warn && m == "Saved prefs")
+            .count();
+        assert_eq!(
+            saved_count, 1,
+            "Settings Snackbar should fire once across re-renders: {notices:?}"
+        );
+        assert!(
+            notices.iter().any(|(_, _, m)| m == "Dom toast"),
+            "DomRoot Snackbar should reach host.notify: {notices:?}"
+        );
+
+        luna.shutdown();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave17d_permissions_snapshot_has_settings_revoke_reset_and_clear_denied() {
+        struct PermHost;
+        impl crate::luna::LunaHost for PermHost {
+            fn playback(&self) -> crate::luna::PlaybackSnapshot {
+                crate::luna::PlaybackSnapshot::default()
+            }
+            fn command(&self, _command: crate::luna::HostCommand) {}
+            fn outbound(
+                &self,
+                _plugin: Option<&str>,
+                request: &crate::luna::host::NetRequest,
+            ) -> crate::luna::host::NetVerdict {
+                match request {
+                    crate::luna::host::NetRequest::Fetch { url, .. }
+                        if url.contains("api.tidal.com/v2/home/feed") =>
+                    {
+                        crate::luna::host::NetVerdict::AskOpenApi
+                    }
+                    crate::luna::host::NetRequest::Fetch { url, .. }
+                        if url.contains("api.tidal.com/v1/playlists") =>
+                    {
+                        crate::luna::host::NetVerdict::Ask("change playlists".into())
+                    }
+                    _ => crate::luna::host::NetVerdict::Allow,
+                }
+            }
+        }
+
+        let code = r##"
+export function Settings() {
+    return null;
+}
+(async () => {
+    const lib = luna.core.modules["@luna/lib"];
+    const ch = await __ipcRenderer.invoke(
+        "__Luna.registerNative",
+        "PermFlow/hk.native.ts",
+        `"use strict"; const { globalShortcut } = require("electron"); exports.reg = () => globalShortcut.register("Ctrl+Shift+K", () => {});`
+    );
+    await __ipcRenderer.invoke(ch, "reg").catch(() => {});
+    const auth = await lib.TidalApi.getAuthHeaders();
+    fetch("https://api.tidal.com/v2/home/feed/static?deviceType=BROWSER&platform=WEB&locale=en_US", { headers: auth }).catch(() => {});
+    fetch("https://api.tidal.com/v1/playlists/x", { method: "POST", headers: auth }).catch(() => {});
+})();
+"##;
+        let pkg = json!({ "name": "PermFlow", "version": "1.0.0", "hash": "pf1" }).to_string();
+        let (base, stop, addr, srv) = start_wave2e_server(vec![
+            ("/PermFlow.json".into(), pkg.into_bytes()),
+            ("/PermFlow.mjs".into(), code.as_bytes().to_vec()),
+        ]);
+        let (dir, cfg) = wave2e_config("perm-flow");
+        let luna = crate::luna::Luna::start(cfg, Arc::new(PermHost)).unwrap();
+        luna.install(&format!("{base}/PermFlow"));
+
+        // Answer the prompts as they arrive:
+        // - GlobalShortcuts -> Once
+        // - OpenApi -> Deny
+        // - Account write box -> Deny (last button)
+        let mut answered_hotkey = false;
+        let mut answered_openapi = false;
+        let mut answered_write = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(answered_hotkey && answered_openapi && answered_write) {
+            if let Some(req) = luna.pending_permission() {
+                match req.access {
+                    crate::luna::Access::GlobalShortcuts => {
+                        luna.answer_permission(req.id, crate::luna::ProgramChoice::Once);
+                        answered_hotkey = true;
+                    }
+                    crate::luna::Access::OpenApi => {
+                        luna.answer_permission(req.id, crate::luna::ProgramChoice::Deny);
+                        answered_openapi = true;
+                    }
+                    _ => luna.answer_permission(req.id, crate::luna::ProgramChoice::Deny),
+                }
+            }
+            if let Some(b) = luna.pending_message_box() {
+                // Button 0 is "Deny" in the account-write prompt.
+                luna.answer_message_box(b.id, Some(0));
+                answered_write = true;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for prompts: hk={answered_hotkey} oa={answered_openapi} wr={answered_write}"
+            );
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        luna.sync(Duration::from_secs(5));
+
+        let snap = luna.snapshot();
+        let info = snap
+            .plugins
+            .iter()
+            .find(|p| p.name == "PermFlow")
+            .expect("PermFlow in snapshot");
+        assert!(info.has_settings, "running plugin exposes has_settings");
+        // Denied OpenApi MUST NOT leak into info.permissions.
+        assert!(
+            snap.denied_for("PermFlow")
+                .contains(&crate::luna::Access::OpenApi),
+            "denied OpenApi recorded"
+        );
+        assert!(
+            !info
+                .permissions
+                .contains(&crate::luna::Permission::TidalOpenApi),
+            "denied OpenApi must not appear in info.permissions: {:?}",
+            info.permissions
+        );
+        // Session-only GlobalShortcuts grant appears in once_grants and grant_scope.
+        assert!(
+            snap.once_grants_for("PermFlow")
+                .contains(&crate::luna::Access::GlobalShortcuts),
+            "once grant exposed on snapshot"
+        );
+        assert_eq!(
+            snap.grant_scope("PermFlow", &crate::luna::Access::GlobalShortcuts),
+            Some(crate::luna::GrantScope::Once)
+        );
+        assert!(
+            info.permissions
+                .contains(&crate::luna::Permission::GlobalShortcuts)
+        );
+        // Denied account writes exposed on snapshot.
+        assert!(
+            snap.denied_account_writes_for("PermFlow"),
+            "denied account write exposed on snapshot"
+        );
+
+        // Revoking the Once permission immediately prunes it from once_grants and info.permissions.
+        luna.revoke_permission("PermFlow", &crate::luna::Access::GlobalShortcuts);
+        luna.sync(Duration::from_secs(5));
+        let snap = luna.snapshot();
+        let info = snap.plugins.iter().find(|p| p.name == "PermFlow").unwrap();
+        assert!(snap.once_grants_for("PermFlow").is_empty());
+        assert_eq!(
+            snap.grant_scope("PermFlow", &crate::luna::Access::GlobalShortcuts),
+            None
+        );
+        assert!(
+            !info
+                .permissions
+                .contains(&crate::luna::Permission::GlobalShortcuts),
+            "revoked GlobalShortcuts must be pruned from info.permissions: {:?}",
+            info.permissions
+        );
+
+        // Disabling the plugin MUST keep persisted has_settings == true.
+        luna.set_enabled("PermFlow", false);
+        luna.sync(Duration::from_secs(5));
+        let snap = luna.snapshot();
+        let info = snap.plugins.iter().find(|p| p.name == "PermFlow").unwrap();
+        assert_eq!(info.status, PluginStatus::Disabled);
+        assert!(
+            info.has_settings,
+            "disabled plugin must keep persisted has_settings"
+        );
+
+        // ClearDenied clears BOTH denied_permissions and denied_account_writes.
+        luna.clear_denied("PermFlow");
+        luna.sync(Duration::from_secs(5));
+        let snap = luna.snapshot();
+        assert!(snap.denied_for("PermFlow").is_empty());
+        assert!(!snap.denied_account_writes_for("PermFlow"));
+
+        // Resetting a disabled plugin clears r.used and publishes immediately.
+        let version_before = snap.version;
+        luna.reset_plugin("PermFlow");
+        luna.sync(Duration::from_secs(5));
+        let snap = luna.snapshot();
+        let info = snap.plugins.iter().find(|p| p.name == "PermFlow").unwrap();
+        assert!(
+            snap.version > version_before,
+            "disabled reset_plugin must publish"
+        );
+        assert!(
+            info.permissions.is_empty(),
+            "reset_plugin must clear recorded permissions: {:?}",
+            info.permissions
+        );
+
+        luna.shutdown();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

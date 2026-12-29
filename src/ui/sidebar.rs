@@ -814,15 +814,16 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                         crate::motion::tidal::HOVER,
                     );
                     let _ = super::plugin_dom::library_row(rect, active, playing);
+                    let row_radius = native_nav_radius(12);
                     if drop_hover {
                         ui.painter().rect_filled(
                             rect,
-                            CornerRadius::same(12),
+                            row_radius,
                             palette.accent.gamma_multiply(0.18),
                         );
                         ui.painter().rect_stroke(
                             rect,
-                            CornerRadius::same(12),
+                            row_radius,
                             egui::Stroke::new(1.5, palette.accent),
                             egui::StrokeKind::Inside,
                         );
@@ -835,12 +836,7 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                         } else {
                             egui::Color32::TRANSPARENT
                         };
-                        super::plugin_dom::paint_library_row(
-                            ui,
-                            rect,
-                            CornerRadius::same(12),
-                            fill,
-                        );
+                        super::plugin_dom::paint_library_row(ui, rect, row_radius, fill);
                     }
                     let cover = Rect::from_center_size(rect.center(), Vec2::splat(ROW_ART));
                     super::widgets::paint_thumbnail(
@@ -855,7 +851,7 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                     if playing {
                         ui.painter().rect_filled(
                             cover,
-                            CornerRadius::same(2),
+                            native_card_radius(2),
                             egui::Color32::from_black_alpha(150),
                         );
                         Icon::Volume2
@@ -903,11 +899,12 @@ fn collection_active(page: &Page) -> bool {
 /// the rail. `collapse` is how far along it is, 0 (full) to 1 (rail).
 fn collapsing(app: &mut App, ui: &mut egui::Ui, collapse: f32) -> Placed {
     let palette = app.palette;
+    let native = crate::native_theme::active();
     let top =
         theme::titlebar_inset(ui.ctx()) as i8 + super::linux_left_controls_inset(ui.ctx()) as i8;
     let full = app.settings.sidebar_width.max(super::SIDEBAR_MIN_WIDTH);
     let width = full + (RAIL_WIDTH - full) * collapse;
-    let floating = floating(ui.ctx());
+    let floating = floating(ui.ctx()).map(|f| f.fitted(ui.available_height()));
     let shift = slide(ui.ctx(), width);
     let margin = Margin {
         left: 0,
@@ -916,23 +913,45 @@ fn collapsing(app: &mut App, ui: &mut egui::Ui, collapse: f32) -> Placed {
         bottom: 8,
     };
     let shadow = floating.map(|_| ui.painter().add(egui::Shape::Noop));
-    let glass_slot = glass(ui.ctx()).map(|_| ui.painter().add(egui::Shape::Noop));
+    let glass_slot = if native.is_some() {
+        None
+    } else {
+        glass(ui.ctx()).map(|_| ui.painter().add(egui::Shape::Noop))
+    };
+    let frame_fill = if let Some(nt) = native.as_deref() {
+        let reg = nt.region(crate::native_theme::RegionKind::Sidebar);
+        if reg.has_glass() || reg.has_fill {
+            egui::Color32::TRANSPARENT
+        } else {
+            palette.window
+        }
+    } else if shift.is_some() {
+        egui::Color32::TRANSPARENT
+    } else {
+        panel_fill(ui.ctx(), &palette)
+    };
+    let mut native_painted = false;
     let response = egui::Panel::left("sidebar-rail")
         .resizable(false)
         .exact_size(width)
         .show_separator_line(false)
         .frame(float(
-            Frame::new()
-                .fill(if shift.is_some() {
-                    egui::Color32::TRANSPARENT
-                } else {
-                    panel_fill(ui.ctx(), &palette)
-                })
-                .inner_margin(margin),
+            Frame::new().fill(frame_fill).inner_margin(margin),
             floating.as_ref(),
         ))
         .show(ui, |ui| {
-            ui.set_clip_rect((ui.max_rect() + margin).intersect(ui.clip_rect()));
+            let full_box = ui.max_rect() + margin;
+            ui.set_clip_rect(full_box.intersect(ui.clip_rect()));
+            if let Some(nt) = native.as_deref() {
+                let corners = floating.map_or(CornerRadius::ZERO, |f| f.radius);
+                native_painted = crate::native_theme::paint::paint_region_bg(
+                    ui,
+                    full_box,
+                    corners,
+                    crate::native_theme::RegionKind::Sidebar,
+                    nt,
+                );
+            }
             slid(ui, shift, &palette, floating.as_ref(), margin, |ui| {
                 if collapse >= 0.5 {
                     rail(app, ui);
@@ -951,7 +970,7 @@ fn collapsing(app: &mut App, ui: &mut egui::Ui, collapse: f32) -> Placed {
     });
     card_shadow(ui, shadow, edge, floating.as_ref(), shift);
     glass_backdrop(ui, glass_slot, edge, floating.as_ref(), shift);
-    edge_line(ui, &palette, edge, floating.is_some(), shift);
+    edge_line(ui, &palette, edge, floating.as_ref(), shift, native_painted);
     Placed {
         slot: edge.width(),
         visible: shown(edge, shift),
@@ -971,6 +990,9 @@ pub(super) struct Placed {
 /// rule), eased over 0.4 s as it writes. `None` without such a theme:
 /// nothing is laid out differently.
 fn slide(ctx: &egui::Context, width: f32) -> Option<f32> {
+    if crate::native_theme::is_active() {
+        return None;
+    }
     let layout = super::plugin_dom::theme_layout(ctx)?;
     let id = egui::Id::new("theme-sidebar-slide");
     // A strip stays out, or a sidebar narrower than the theme's shift (it is
@@ -985,6 +1007,14 @@ fn slide(ctx: &egui::Context, width: f32) -> Option<f32> {
 /// the page's text under the glass cannot be read. Where it is drawn
 /// ([`glass`]) the fill is the theme's own, over the blurred page.
 fn panel_fill(ctx: &egui::Context, palette: &theme::Palette) -> egui::Color32 {
+    if let Some(nt) = crate::native_theme::active() {
+        let reg = nt.region(crate::native_theme::RegionKind::Sidebar);
+        return if reg.has_fill || reg.has_glass() {
+            reg.fill
+        } else {
+            palette.window
+        };
+    }
     let key = crate::luna::dom_anchors::keys::SIDEBAR;
     let fill = super::plugin_dom::surface(key, palette.window);
     if let Some(look) = glass(ctx) {
@@ -1040,6 +1070,9 @@ fn glass_backdrop(
 
 /// Whether a theme lays the page under the sidebar (it is drawn over it).
 fn over_page(ctx: &egui::Context) -> bool {
+    if crate::native_theme::is_active() {
+        return false;
+    }
     super::plugin_dom::theme_layout(ctx).is_some_and(|l| l.main_reach > 0.0)
 }
 
@@ -1130,6 +1163,9 @@ fn slid(
 /// The sidebar card a theme the user applied floats off the window's top
 /// and bottom.
 fn floating(ctx: &egui::Context) -> Option<crate::ui::theme_layout::Floating> {
+    if let Some(nt) = crate::native_theme::active() {
+        return nt.sidebar_floating();
+    }
     super::plugin_dom::theme_layout(ctx).and_then(|l| l.sidebar)
 }
 
@@ -1166,7 +1202,42 @@ fn card_shadow(
 /// TIDAL's 1-point divider along the sidebar's right edge. Floating sidebar
 /// cards sit over the page background/gradient without opaque gap fills and
 /// without a vertical divider.
-fn edge_line(ui: &egui::Ui, palette: &theme::Palette, edge: Rect, card: bool, shift: Option<f32>) {
+fn edge_line(
+    ui: &egui::Ui,
+    palette: &theme::Palette,
+    edge: Rect,
+    floating: Option<&crate::ui::theme_layout::Floating>,
+    shift: Option<f32>,
+    native_painted: bool,
+) {
+    let card = floating.is_some();
+    if let Some(nt) = crate::native_theme::active() {
+        let stroke = crate::native_theme::paint::region_stroke(&nt);
+        if card {
+            if !native_painted
+                && let Some(stroke) = stroke
+                && let Some(f) = floating
+            {
+                let box_rect = edge - f.gaps;
+                ui.painter()
+                    .rect_stroke(box_rect, f.radius, stroke, egui::StrokeKind::Inside);
+            }
+            return;
+        }
+        if edge.width() <= 0.0 {
+            return;
+        }
+        if native_painted && stroke.is_some() {
+            return;
+        }
+        let divider_stroke = stroke.unwrap_or_else(|| egui::Stroke::new(1.0, palette.hairline()));
+        ui.painter().vline(
+            edge.right() - divider_stroke.width * 0.5,
+            edge.y_range(),
+            divider_stroke,
+        );
+        return;
+    }
     if card {
         // A floating card over the page has no opaque gap fill and no divider.
         return;
@@ -1260,11 +1331,31 @@ pub fn run_on_under(ui: &egui::Ui, palette: &theme::Palette, under: Rect) {
         return;
     };
     let strip = Rect::from_x_y_ranges(edge.x_range(), under.y_range());
+    if let Some(nt) = crate::native_theme::active() {
+        if nt.sidebar_floating().is_some() {
+            return;
+        }
+        let painted = crate::native_theme::paint::paint_region_bg(
+            ui,
+            strip,
+            CornerRadius::ZERO,
+            crate::native_theme::RegionKind::Sidebar,
+            &nt,
+        );
+        if !painted {
+            ui.painter()
+                .rect_filled(strip, 0.0, panel_fill(ui.ctx(), palette));
+        }
+        return;
+    }
     ui.painter()
         .rect_filled(strip, 0.0, panel_fill(ui.ctx(), palette));
 }
 
 pub(super) fn place(app: &mut App, ui: &mut egui::Ui) -> Placed {
+    if crate::native_theme::is_active() {
+        return place_panel(app, ui);
+    }
     // Under a theme the sidebar's words are TIDAL's own colours (white on
     // its dark panel unless the theme's root tokens say otherwise), not the
     // page's.
@@ -1288,15 +1379,20 @@ fn place_panel(app: &mut App, ui: &mut egui::Ui) -> Placed {
         return collapsing(app, ui, collapse);
     }
     let palette = app.palette;
+    let native = crate::native_theme::active();
     let expanded_art = has_expanded_art(app);
     let floating_art = app.settings.sidebar_grid && expanded_art;
     // The traffic lights float over the top-left of the sidebar now, so the
     // first nav row has to start below them.
     // A theme's top padding on TIDAL's sidebar boxes keeps the rows that
     // much further down in the box.
-    let padded = super::plugin_dom::theme_layout(ui.ctx())
-        .map_or(0.0, |l| l.flow.sidebar)
-        .round();
+    let padded = if native.is_some() {
+        0.0
+    } else {
+        super::plugin_dom::theme_layout(ui.ctx())
+            .map_or(0.0, |l| l.flow.sidebar)
+            .round()
+    };
     let top =
         (theme::titlebar_inset(ui.ctx()) + super::linux_left_controls_inset(ui.ctx()) + padded)
             .clamp(0.0, 127.0) as i8;
@@ -1324,23 +1420,45 @@ fn place_panel(app: &mut App, ui: &mut egui::Ui) -> Placed {
         app.settings.sidebar_width.max(super::SIDEBAR_MIN_WIDTH),
     );
     let shadow = floating.map(|_| ui.painter().add(egui::Shape::Noop));
-    let glass_slot = glass(ui.ctx()).map(|_| ui.painter().add(egui::Shape::Noop));
+    let glass_slot = if native.is_some() {
+        None
+    } else {
+        glass(ui.ctx()).map(|_| ui.painter().add(egui::Shape::Noop))
+    };
+    let frame_fill = if let Some(nt) = native.as_deref() {
+        let reg = nt.region(crate::native_theme::RegionKind::Sidebar);
+        if reg.has_glass() || reg.has_fill {
+            egui::Color32::TRANSPARENT
+        } else {
+            palette.window
+        }
+    } else if shift.is_some() {
+        egui::Color32::TRANSPARENT
+    } else {
+        panel_fill(ui.ctx(), &palette)
+    };
     let panel = egui::Panel::left("sidebar")
         .resizable(true)
         .default_size(app.settings.sidebar_width)
         .size_range(fit.range.clone())
         .show_separator_line(false)
         .frame(float(
-            Frame::new()
-                .fill(if shift.is_some() {
-                    egui::Color32::TRANSPARENT
-                } else {
-                    panel_fill(ui.ctx(), &palette)
-                })
-                .inner_margin(margin),
+            Frame::new().fill(frame_fill).inner_margin(margin),
             floating.as_ref(),
         ));
+    let mut native_painted = false;
     let response = panel.show(ui, |ui| {
+        if let Some(nt) = native.as_deref() {
+            let full = ui.max_rect() + margin;
+            let corners = floating.map_or(CornerRadius::ZERO, |f| f.radius);
+            native_painted = crate::native_theme::paint::paint_region_bg(
+                ui,
+                full,
+                corners,
+                crate::native_theme::RegionKind::Sidebar,
+                nt,
+            );
+        }
         slid(ui, shift, &palette, floating.as_ref(), margin, |ui| {
             let art_rect = expanded_art.then(|| expanded_art_rect(ui));
             if let Some(rect) = art_rect.filter(|_| !floating_art) {
@@ -1366,7 +1484,7 @@ fn place_panel(app: &mut App, ui: &mut egui::Ui) -> Placed {
     });
     card_shadow(ui, shadow, edge, floating.as_ref(), shift);
     glass_backdrop(ui, glass_slot, edge, floating.as_ref(), shift);
-    edge_line(ui, &palette, edge, floating.is_some(), shift);
+    edge_line(ui, &palette, edge, floating.as_ref(), shift, native_painted);
     let width = edge.width();
     if (width - app.settings.sidebar_width).abs() > 1.0
         && super::panel_width_chosen(ui.ctx(), "sidebar", &fit)
@@ -2062,7 +2180,7 @@ fn studio_row(
             let fill =
                 crate::motion::blend(hover_fill.gamma_multiply(hover), selected_fill, selected);
             if fill.a() > 0 {
-                ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
+                ui.painter().rect_filled(rect, native_nav_radius(12), fill);
             }
             let avatar_rect = Rect::from_center_size(rect.center(), Vec2::splat(24.0));
             super::widgets::paint_cover(
@@ -2128,11 +2246,15 @@ fn studio_row(
         );
         let (hover_fill, selected_fill) = row_fills(palette);
         let fill = crate::motion::blend(hover_fill.gamma_multiply(hover), selected_fill, selected);
-        let dark_root = ui.ctx().theme() == egui::Theme::Dark;
-        let color = crate::motion::blend(idle_nav_ink(palette, dark_root), palette.text, hover);
+        let dark_root = sidebar_is_dark(ui.ctx(), palette);
+        let color = crate::motion::blend(
+            idle_nav_ink(palette, dark_root),
+            hover_nav_ink(palette),
+            hover,
+        );
         let color = crate::motion::blend(color, selected_nav_ink(palette, dark_root), selected);
         super::plugin_dom::scaled(ui, &key, rect, |ui| {
-            let look = super::plugin_dom::paint_part(ui, &key, rect, CornerRadius::same(12), fill);
+            let look = super::plugin_dom::paint_part(ui, &key, rect, native_nav_radius(12), fill);
             let color = super::plugin_dom::look_text(&key, look.as_deref(), color);
             let avatar_rect = Rect::from_center_size(
                 pos2(rect.left() + 20.0, rect.center().y),
@@ -2251,8 +2373,12 @@ fn nav_row(
         );
         let (hover_fill, selected_fill) = row_fills(palette);
         let fill = crate::motion::blend(hover_fill.gamma_multiply(hover), selected_fill, selected);
-        let dark_root = ui.ctx().theme() == egui::Theme::Dark;
-        let color = crate::motion::blend(idle_nav_ink(palette, dark_root), palette.text, hover);
+        let dark_root = sidebar_is_dark(ui.ctx(), palette);
+        let color = crate::motion::blend(
+            idle_nav_ink(palette, dark_root),
+            hover_nav_ink(palette),
+            hover,
+        );
         let color = crate::motion::blend(color, selected_nav_ink(palette, dark_root), selected);
         // The row, its icon, words and chevron as the theme scales the
         // row (the cotton candy family's `scale(.98)`).
@@ -2260,7 +2386,7 @@ fn nav_row(
             // The theme's whole box for the row (`._navigationItem_`: fill,
             // gradients, corners, borders, shadows and the inset glow, in its
             // `:hover` and `_selected_` states), else TIDAL's pill.
-            let look = super::plugin_dom::paint_part(ui, &key, rect, CornerRadius::same(12), fill);
+            let look = super::plugin_dom::paint_part(ui, &key, rect, native_nav_radius(12), fill);
             let color = super::plugin_dom::look_text(&key, look.as_deref(), color);
             let icon_rect = Rect::from_center_size(
                 pos2(rect.left() + 20.0, rect.center().y),
@@ -2296,8 +2422,12 @@ fn nav_row(
                 // A theme's colour for TIDAL's `svg._arrowRight_` (Tidal
                 // Light's black): its `fill`, else its `color`, as for the
                 // row's icon.
-                let ink = super::plugin_dom::sidebar_icon(&arrow_key)
-                    .unwrap_or_else(|| palette.tertiary());
+                let ink = super::plugin_dom::sidebar_icon(&arrow_key).unwrap_or_else(|| {
+                    native_sidebar_bg(palette).map_or_else(
+                        || palette.tertiary(),
+                        |bg| crate::native_theme::ensure_contrast(palette.tertiary(), bg, 3.0),
+                    )
+                });
                 super::plugin_dom::paint_themed_icon(
                     ui,
                     &arrow_key,
@@ -2319,6 +2449,64 @@ fn nav_row(
     response
 }
 
+/// Effective opaque sidebar background color under an active `NativeTheme`,
+/// compositing the sidebar region fill over the window canvas.
+fn native_sidebar_bg(palette: &Palette) -> Option<egui::Color32> {
+    let nt = crate::native_theme::active()?;
+    let reg = nt.region(crate::native_theme::RegionKind::Sidebar);
+    Some(if reg.has_fill || reg.has_glass() {
+        crate::native_theme::resolve::composite_over(reg.fill, palette.window)
+    } else {
+        palette.window
+    })
+}
+
+/// Whether the sidebar chrome uses dark polarity. Under an active
+/// `NativeTheme`, derives polarity from high-opacity sidebar fill luminance
+/// (falling back to `palette.dark`) instead of the host `egui::Context` theme,
+/// preventing white-on-white nav labels on light-only themes in Dark mode.
+fn sidebar_is_dark(ctx: &egui::Context, palette: &Palette) -> bool {
+    if let Some(nt) = crate::native_theme::active() {
+        let reg = nt.region(crate::native_theme::RegionKind::Sidebar);
+        if reg.has_fill && reg.fill.a() >= 180 {
+            let bg = crate::native_theme::resolve::composite_over(reg.fill, palette.window);
+            return crate::native_theme::relative_luminance(bg) < 0.35;
+        }
+        return palette.dark;
+    }
+    ctx.theme() == egui::Theme::Dark
+}
+
+/// Nav pill corner radius respecting active `NativeTheme` button corners
+/// (including `CornerStyle::Sharp` -> `0`).
+fn native_nav_radius(fallback: u8) -> CornerRadius {
+    crate::native_theme::active().map_or(CornerRadius::same(fallback), |nt| {
+        if nt.corners.button <= 0.5 {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(nt.corners.button.clamp(0.0, f32::from(fallback)).round() as u8)
+        }
+    })
+}
+
+/// Card/tile corner radius respecting active `NativeTheme` card corners
+/// (including `CornerStyle::Sharp` -> `0`).
+fn native_card_radius(fallback: u8) -> CornerRadius {
+    crate::native_theme::active().map_or(CornerRadius::same(fallback), |nt| {
+        if nt.corners.card <= 0.5 {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(nt.corners.card.clamp(0.0, f32::from(fallback)).round() as u8)
+        }
+    })
+}
+
+fn hover_nav_ink(palette: &Palette) -> egui::Color32 {
+    native_sidebar_bg(palette).map_or(palette.text, |bg| {
+        crate::native_theme::ensure_contrast(palette.text, bg, 4.5)
+    })
+}
+
 /// The words of an idle navigation row. Under a theme they are TIDAL's own
 /// `--market-core-text-20-color` (`._navigationItem_ { color }`), `#ffffff8c`
 /// on its dark root unless the theme sets that token: not the panel's
@@ -2328,6 +2516,14 @@ fn nav_row(
 /// unless the theme's rules colour the row. `dark_root`: TIDAL's root is in
 /// its dark mode (a light one keeps 55 % of the panel's words).
 pub(crate) fn idle_nav_ink(palette: &Palette, dark_root: bool) -> egui::Color32 {
+    if let Some(bg) = native_sidebar_bg(palette) {
+        let base_idle = if palette.secondary == palette.text {
+            crate::motion::blend(palette.text, bg, 0.28)
+        } else {
+            palette.secondary
+        };
+        return crate::native_theme::ensure_contrast(base_idle, bg, 4.5);
+    }
     if !palette.themed {
         return palette.secondary;
     }
@@ -2344,6 +2540,10 @@ pub(crate) fn idle_nav_ink(palette: &Palette, dark_root: bool) -> egui::Color32 
 /// a theme on its dark root, unless the theme sets that token; else the
 /// panel's words.
 fn selected_nav_ink(palette: &Palette, dark_root: bool) -> egui::Color32 {
+    if let Some(bg) = native_sidebar_bg(palette) {
+        let pill_bg = crate::native_theme::resolve::composite_over(palette.nav_selected(), bg);
+        return crate::native_theme::ensure_contrast(palette.text, pill_bg, 4.5);
+    }
     if !(palette.themed && dark_root) {
         return palette.text;
     }
@@ -2396,11 +2596,15 @@ fn rail_button(
         );
         let (hover_fill, selected_fill) = row_fills(palette);
         let fill = crate::motion::blend(hover_fill.gamma_multiply(hover), selected_fill, selected);
-        let dark_root = ui.ctx().theme() == egui::Theme::Dark;
-        let color = crate::motion::blend(idle_nav_ink(palette, dark_root), palette.text, hover);
+        let dark_root = sidebar_is_dark(ui.ctx(), palette);
+        let color = crate::motion::blend(
+            idle_nav_ink(palette, dark_root),
+            hover_nav_ink(palette),
+            hover,
+        );
         let color = crate::motion::blend(color, selected_nav_ink(palette, dark_root), selected);
         super::plugin_dom::scaled(ui, &key, rect, |ui| {
-            let look = super::plugin_dom::paint_part(ui, &key, rect, CornerRadius::same(12), fill);
+            let look = super::plugin_dom::paint_part(ui, &key, rect, native_nav_radius(12), fill);
             let color = super::plugin_dom::look_text(&key, look.as_deref(), color);
             let icon_key = crate::luna::dom_anchors::keys::sidebar_item_icon(test);
             if super::plugin_dom::shown(&icon_key) == super::plugin_dom::Shown::Drawn {
@@ -2728,7 +2932,7 @@ fn collection_flyout(
                     if hover > 0.0 {
                         ui.painter().rect_filled(
                             rect,
-                            CornerRadius::same(12),
+                            native_nav_radius(12),
                             hover_fill.gamma_multiply(hover),
                         );
                     }
@@ -2959,6 +3163,9 @@ fn library_line(left: f32, right: f32, y: f32, height: f32) -> Rect {
 /// a theme TIDAL's own, which the theme's colours do not change (with none,
 /// the app's own, as with Luna off).
 fn row_fills(palette: &Palette) -> (egui::Color32, egui::Color32) {
+    if crate::native_theme::is_active() {
+        return (palette.nav_hover(), palette.nav_selected());
+    }
     super::plugin_dom::library_row_fills()
         .filter(|_| palette.themed)
         .unwrap_or((palette.nav_hover(), palette.nav_selected()))
@@ -2973,10 +3180,14 @@ fn heading_box(ui: &egui::Ui, palette: &Palette, header: Rect) {
     );
     let noted = super::plugin_dom::rect(r);
     super::plugin_dom::note(|f| f.sidebar.heading_box = noted);
-    // A heading a plugin hides draws no box.
+    // A heading a plugin hides draws no box; native themes own the sidebar's
+    // background/glass surface directly.
     let hidden = super::plugin_dom::on()
         && super::plugin_dom::hidden(crate::luna::dom_anchors::keys::LIB_HEADING);
-    if !hidden && let Some(fill) = super::plugin_dom::library_heading_box(palette.dark) {
+    if !hidden
+        && !crate::native_theme::is_active()
+        && let Some(fill) = super::plugin_dom::library_heading_box(palette.dark)
+    {
         ui.painter().rect_filled(r, 0.0, fill);
     }
 }
@@ -3415,16 +3626,17 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                         egui::Color32::TRANSPARENT
                     };
                     // The theme's whole box for the row, else TIDAL's.
-                    super::plugin_dom::paint_library_row(ui, rect, CornerRadius::same(12), fill);
+                    super::plugin_dom::paint_library_row(ui, rect, native_nav_radius(12), fill);
+                    let card_radius = native_card_radius(6);
                     if drop_hover {
                         ui.painter().rect_filled(
                             rect,
-                            CornerRadius::same(6),
+                            card_radius,
                             palette.accent.gamma_multiply(0.18),
                         );
                         ui.painter().rect_stroke(
                             rect,
-                            CornerRadius::same(6),
+                            card_radius,
                             egui::Stroke::new(1.5, palette.accent),
                             egui::StrokeKind::Inside,
                         );
@@ -3468,14 +3680,16 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                             Vec2::splat(ROW_ART),
                         );
                         let (fill, ink) = folder_plate(&palette);
-                        ui.painter().rect_filled(plate, CornerRadius::same(2), fill);
+                        ui.painter().rect_filled(plate, native_card_radius(2), fill);
                         let (glyph, size) = folder_glyph(*collapsed);
                         glyph.image(ink, size).paint_at(
                             ui,
                             Rect::from_center_size(plate.center(), Vec2::splat(size)),
                         );
                         let text_left = plate.right() + 12.0;
-                        let text_right = rect.right() - LIBRARY_ITEM_PADDING;
+                        let text_right = (rect.right() - LIBRARY_ITEM_PADDING)
+                            .min(ui.clip_rect().right() - LIBRARY_ITEM_PADDING)
+                            .max(text_left);
                         let painter = ui.painter().with_clip_rect(Rect::from_min_max(
                             pos2(text_left, rect.top()),
                             pos2(text_right, rect.bottom()),
@@ -3484,7 +3698,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                             library_line(text_left, text_right, rect.center().y - 9.0, 20.0),
                             library_line(text_left, text_right, rect.center().y + 10.0, 16.0),
                         );
-                        crate::bidi::paint_line(
+                        paint_ellipsized_line(
                             &painter,
                             text_left,
                             text_right,
@@ -3493,7 +3707,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                             name_font(theme::medium(14.0), 500),
                             name_color,
                         );
-                        crate::bidi::paint_line(
+                        paint_ellipsized_line(
                             &painter,
                             text_left,
                             text_right,
@@ -3511,7 +3725,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                             Vec2::splat(ROW_ART),
                         );
                         if entry.liked {
-                            liked_cover(ui, cover_rect, 2.0);
+                            liked_cover(ui, cover_rect, f32::from(native_card_radius(2).nw));
                         } else {
                             super::widgets::paint_thumbnail(
                                 ui,
@@ -3524,12 +3738,14 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                             );
                         }
                         let text_left = cover_rect.right() + 12.0;
-                        let text_right = rect.right()
+                        let text_right = (rect.right()
                             - if playing || pinned {
                                 28.0
                             } else {
                                 LIBRARY_ITEM_PADDING
-                            };
+                            })
+                        .min(ui.clip_rect().right() - LIBRARY_ITEM_PADDING)
+                        .max(text_left);
                         let painter = ui.painter().with_clip_rect(Rect::from_min_max(
                             pos2(text_left, rect.top()),
                             pos2(text_right, rect.bottom()),
@@ -3540,7 +3756,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                             library_line(text_left, text_right, rect.center().y - 8.0, 20.0),
                             library_line(text_left, text_right, rect.center().y + 10.0, 16.0),
                         );
-                        crate::bidi::paint_line(
+                        paint_ellipsized_line(
                             &painter,
                             text_left,
                             text_right,
@@ -3549,7 +3765,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                             name_font(theme::semibold(14.0), 600),
                             name_color,
                         );
-                        crate::bidi::paint_line(
+                        paint_ellipsized_line(
                             &painter,
                             text_left,
                             text_right,
@@ -3587,7 +3803,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                     {
                         ui.painter().rect_stroke(
                             rect,
-                            CornerRadius::same(6),
+                            card_radius,
                             egui::Stroke::new(2.0, palette.accent),
                             egui::StrokeKind::Inside,
                         );
@@ -3596,7 +3812,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                     if dragging_song && !droppable {
                         ui.painter().rect_filled(
                             rect,
-                            CornerRadius::same(6),
+                            card_radius,
                             palette.panel.gamma_multiply(0.5),
                         );
                     }
@@ -3689,6 +3905,36 @@ fn grid_layout(width: f32) -> GridLayout {
         card_height,
         row_height: card_height,
     }
+}
+
+/// Paints one line of text vertically centered on `y` within `left..=right`,
+/// truncating cleanly with an ellipsis when wider than the column instead of
+/// hard-clipping the final glyph (e.g. inside narrowed floating sidebars).
+fn paint_ellipsized_line(
+    painter: &egui::Painter,
+    left: f32,
+    right: f32,
+    y: f32,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+) {
+    let width = (right - left).max(0.0);
+    if width <= 1.0 || text.is_empty() {
+        return;
+    }
+    let galley = crate::bidi::layout(
+        painter,
+        text,
+        font,
+        color,
+        width,
+        1,
+        Some(crate::bidi::ELLIPSIS),
+    );
+    let top = y - galley.size().y * 0.5;
+    let rect = Rect::from_min_max(pos2(left, top), pos2(right, top + galley.size().y));
+    painter.galley(crate::bidi::galley_pos(rect, &galley), galley, color);
 }
 
 fn paint_grid_text(
@@ -3804,24 +4050,21 @@ fn library_grid(
                     );
                     let mut cover_took_click = false;
                     if ui.is_rect_visible(rect) {
+                        let grid_radius = native_card_radius(6);
                         if active {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(6), palette.surface);
+                            ui.painter().rect_filled(rect, grid_radius, palette.surface);
                         } else if response.hovered() {
                             ui.painter().rect_filled(
                                 rect,
-                                CornerRadius::same(6),
+                                grid_radius,
                                 palette.surface_hover.gamma_multiply(0.6),
                             );
                         }
                         if entry.liked {
-                            liked_cover(ui, cover_rect, 6.0);
+                            liked_cover(ui, cover_rect, f32::from(grid_radius.nw));
                         } else if entry.folder.is_some() {
-                            ui.painter().rect_filled(
-                                cover_rect,
-                                CornerRadius::same(6),
-                                palette.surface,
-                            );
+                            ui.painter()
+                                .rect_filled(cover_rect, grid_radius, palette.surface);
                             Icon::Library
                                 .image(palette.secondary, layout.card_width * 0.3)
                                 .paint_at(
@@ -3888,7 +4131,7 @@ fn library_grid(
                         if dragging_song && !droppable {
                             ui.painter().rect_filled(
                                 rect,
-                                CornerRadius::same(6),
+                                grid_radius,
                                 palette.panel.gamma_multiply(0.5),
                             );
                         } else if dragging_song
@@ -3897,7 +4140,7 @@ fn library_grid(
                         {
                             ui.painter().rect_stroke(
                                 cover_rect,
-                                CornerRadius::same(6),
+                                grid_radius,
                                 egui::Stroke::new(2.0, palette.accent),
                                 egui::StrokeKind::Inside,
                             );
@@ -4956,6 +5199,56 @@ mod rail_tests {
         assert_eq!((RAIL_WIDTH - RAIL_BUTTON_WIDTH) / 2.0, 16.0);
         assert_eq!(RAIL_ROW_BOX, 52.0);
         assert_eq!((RAIL_WIDTH - RAIL_ROW_BOX) / 2.0, 10.0);
+    }
+
+    struct NativeGuard;
+    impl Drop for NativeGuard {
+        fn drop(&mut self) {
+            crate::native_theme::clear();
+        }
+    }
+
+    #[test]
+    fn native_light_theme_nav_ink_stays_high_contrast_even_on_dark_host() {
+        let _guard = NativeGuard;
+        let light_theme = crate::native_theme::presets::by_id("builtin:cotton-candy").unwrap();
+        let resolved = crate::native_theme::resolve(light_theme, false, 1).unwrap();
+        let palette = resolved.palette;
+        let sidebar_bg = crate::native_theme::resolve::composite_over(
+            resolved
+                .region(crate::native_theme::RegionKind::Sidebar)
+                .fill,
+            palette.window,
+        );
+        crate::native_theme::set(Some(std::sync::Arc::new(resolved)));
+
+        // Even if the host context is Dark (`dark_root == true`), nav inks on
+        // a Light native theme must contrast >= 4.5:1 against the light sidebar.
+        let idle = idle_nav_ink(&palette, true);
+        let selected = selected_nav_ink(&palette, true);
+        assert!(
+            crate::native_theme::contrast_ratio(idle, sidebar_bg) >= 4.5,
+            "idle ink {idle:?} must contrast against light sidebar {sidebar_bg:?}"
+        );
+        assert!(
+            crate::native_theme::contrast_ratio(selected, sidebar_bg) >= 4.5,
+            "selected ink {selected:?} must contrast against light sidebar {sidebar_bg:?}"
+        );
+        assert_eq!(
+            row_fills(&palette),
+            (palette.nav_hover(), palette.nav_selected())
+        );
+    }
+
+    #[test]
+    fn native_sharp_corners_yield_zero_nav_radius() {
+        let _guard = NativeGuard;
+        assert_eq!(native_nav_radius(12), CornerRadius::same(12));
+        let mono = crate::native_theme::presets::by_id("builtin:monospace-terminal").unwrap();
+        let resolved = crate::native_theme::resolve(mono, true, 1).unwrap();
+        crate::native_theme::set(Some(std::sync::Arc::new(resolved)));
+        assert_eq!(native_nav_radius(12), CornerRadius::ZERO);
+        assert_eq!(native_card_radius(6), CornerRadius::ZERO);
     }
 }
 

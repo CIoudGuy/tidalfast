@@ -392,6 +392,58 @@ pub fn action_outcome(kind: &str, payload: &Value, snap: &PlaybackSnapshot) -> A
         }
         "view/REQUEST_FULLSCREEN" => one(C::SetFullscreen(true)),
         "view/EXIT_FULLSCREEN" => one(C::SetFullscreen(false)),
+        "view/TOGGLE_PLAY_QUEUE_VISIBILITY" => one(C::ToggleQueue),
+        "view/TOGGLE_NOW_PLAYING_FULLSCREEN" => one(C::ToggleNowPlayingFullscreen),
+        "contextMenu/CLOSE" => one(C::CloseContextMenu),
+        "player/SET_FORCE_VOLUME" => {
+            match payload
+                .get("on")
+                .and_then(Value::as_bool)
+                .or_else(|| payload.as_bool())
+                .or_else(|| payload.get("enabled").and_then(Value::as_bool))
+            {
+                Some(on) => one(C::SetForceVolume(on)),
+                None => Ignored,
+            }
+        }
+        "settings/TOGGLE_AUTOPLAY" | "settings/SET_AUTOPLAY" => {
+            match payload
+                .as_bool()
+                .or_else(|| payload.get("isEnabled").and_then(Value::as_bool))
+                .or_else(|| payload.get("enabled").and_then(Value::as_bool))
+                .or_else(|| payload.get("autoPlay").and_then(Value::as_bool))
+            {
+                Some(on) => one(C::SetAutoplay(on)),
+                None => Ignored,
+            }
+        }
+        "settings/TOGGLE_NORMALIZATION" | "settings/SET_AUDIO_NORMALIZATION" => {
+            match payload
+                .as_bool()
+                .or_else(|| payload.get("isEnabled").and_then(Value::as_bool))
+                .or_else(|| payload.get("enabled").and_then(Value::as_bool))
+                .or_else(|| payload.as_str().map(|s| !s.eq_ignore_ascii_case("NONE")))
+                .or_else(|| {
+                    payload
+                        .get("audioNormalization")
+                        .and_then(Value::as_str)
+                        .map(|s| !s.eq_ignore_ascii_case("NONE"))
+                }) {
+                Some(on) => one(C::SetNormalization(on)),
+                None => Ignored,
+            }
+        }
+        "settings/SET_EXPLICIT_CONTENT_TOGGLE" => {
+            match payload
+                .as_bool()
+                .or_else(|| payload.get("isEnabled").and_then(Value::as_bool))
+                .or_else(|| payload.get("enabled").and_then(Value::as_bool))
+                .or_else(|| payload.get("explicitContent").and_then(Value::as_bool))
+            {
+                Some(on) => one(C::SetExplicit(on)),
+                None => Ignored,
+            }
+        }
         "playQueue/RESET" => {
             let elements: Vec<String> = payload["elements"]
                 .as_array()
@@ -412,6 +464,36 @@ pub fn action_outcome(kind: &str, payload: &Value, snap: &PlaybackSnapshot) -> A
                 if let (Some(playing), Some(at)) = (playing, at)
                     && elements.get(at).map(String::as_str) == Some(playing)
                 {
+                    // Same length & same playing index: support arbitrary-index
+                    // swaps and replacements without restarting playback.
+                    if elements.len() == current.len() && Some(at) == snap.current_index {
+                        let changed: Vec<usize> = (0..elements.len())
+                            .filter(|&i| i != at && elements[i] != current[i])
+                            .collect();
+                        if !changed.is_empty() {
+                            let contiguous_next = changed
+                                .iter()
+                                .enumerate()
+                                .all(|(k, &idx)| idx == at + 1 + k);
+                            if contiguous_next {
+                                for &idx in &changed {
+                                    cmds.push(C::RemoveUid(snap.queue[idx].uid.clone()));
+                                }
+                                cmds.push(C::PlayNext(
+                                    changed.iter().map(|&idx| elements[idx].clone()).collect(),
+                                ));
+                            } else {
+                                for &idx in &changed {
+                                    cmds.push(C::RemoveUid(snap.queue[idx].uid.clone()));
+                                    cmds.push(C::AddAt {
+                                        ids: vec![elements[idx].clone()],
+                                        index: idx,
+                                    });
+                                }
+                            }
+                            return Commands(cmds);
+                        }
+                    }
                     // The playing track stays: change what comes after it
                     // (a better version swapped in for the next one) without
                     // restarting anything.
@@ -1742,5 +1824,123 @@ mod parity_tests {
         let s3 = redux_state_parts(&snap, &tags2, &mut parts);
         assert!(s3["content"].get("mediaItems").is_none());
         assert!(s3.get("tidalfastCurrentMediaItem").is_none());
+    }
+
+    #[test]
+    fn settings_and_view_toggle_actions_map_to_host_commands() {
+        let snap = PlaybackSnapshot::default();
+        assert_eq!(
+            action_outcome("contextMenu/CLOSE", &Value::Null, &snap),
+            ActionOutcome::Commands(vec![HostCommand::CloseContextMenu])
+        );
+        assert_eq!(
+            action_outcome("view/TOGGLE_PLAY_QUEUE_VISIBILITY", &Value::Null, &snap),
+            ActionOutcome::Commands(vec![HostCommand::ToggleQueue])
+        );
+        assert_eq!(
+            action_outcome("view/TOGGLE_NOW_PLAYING_FULLSCREEN", &Value::Null, &snap),
+            ActionOutcome::Commands(vec![HostCommand::ToggleNowPlayingFullscreen])
+        );
+        assert_eq!(
+            action_outcome(
+                "player/SET_FORCE_VOLUME",
+                &json!({ "deviceId": "default", "on": true }),
+                &snap
+            ),
+            ActionOutcome::Commands(vec![HostCommand::SetForceVolume(true)])
+        );
+        assert_eq!(
+            action_outcome("settings/TOGGLE_AUTOPLAY", &json!(false), &snap),
+            ActionOutcome::Commands(vec![HostCommand::SetAutoplay(false)])
+        );
+        assert_eq!(
+            action_outcome(
+                "settings/TOGGLE_NORMALIZATION",
+                &json!({ "audioNormalization": "ALBUM" }),
+                &snap
+            ),
+            ActionOutcome::Commands(vec![HostCommand::SetNormalization(true)])
+        );
+        assert_eq!(
+            action_outcome(
+                "settings/TOGGLE_NORMALIZATION",
+                &json!({ "audioNormalization": "NONE" }),
+                &snap
+            ),
+            ActionOutcome::Commands(vec![HostCommand::SetNormalization(false)])
+        );
+        assert_eq!(
+            action_outcome(
+                "settings/SET_EXPLICIT_CONTENT_TOGGLE",
+                &json!({ "isEnabled": true }),
+                &snap
+            ),
+            ActionOutcome::Commands(vec![HostCommand::SetExplicit(true)])
+        );
+    }
+
+    #[test]
+    fn play_queue_reset_supports_arbitrary_index_swaps_without_restarting() {
+        let snap = PlaybackSnapshot {
+            queue: Arc::new(vec![
+                QueueEntry {
+                    uid: "1:0".into(),
+                    id: "1".into(),
+                    kind: "track".into(),
+                },
+                QueueEntry {
+                    uid: "2:0".into(),
+                    id: "2".into(),
+                    kind: "track".into(),
+                },
+                QueueEntry {
+                    uid: "3:0".into(),
+                    id: "3".into(),
+                    kind: "track".into(),
+                },
+                QueueEntry {
+                    uid: "4:0".into(),
+                    id: "4".into(),
+                    kind: "track".into(),
+                },
+            ]),
+            current_index: Some(0),
+            ..Default::default()
+        };
+        let reset = |ids: &[&str], at: usize| {
+            let elements: Vec<Value> = ids.iter().map(|i| json!({ "mediaItemId": i })).collect();
+            action_outcome(
+                "playQueue/RESET",
+                &json!({ "elements": elements, "currentIndex": at }),
+                &snap,
+            )
+        };
+        // Non-adjacent single replacement at index 2 preserves index 2 via AddAt.
+        assert_eq!(
+            reset(&["1", "2", "9", "4"], 0),
+            ActionOutcome::Commands(vec![
+                HostCommand::RemoveUid("3:0".into()),
+                HostCommand::AddAt {
+                    ids: vec!["9".into()],
+                    index: 2,
+                },
+            ])
+        );
+        // Arbitrary swap of indices 1 and 3 uses exact per-index RemoveUid + AddAt.
+        assert_eq!(
+            reset(&["1", "4", "3", "2"], 0),
+            ActionOutcome::Commands(vec![
+                HostCommand::RemoveUid("2:0".into()),
+                HostCommand::AddAt {
+                    ids: vec!["4".into()],
+                    index: 1,
+                },
+                HostCommand::RemoveUid("4:0".into()),
+                HostCommand::AddAt {
+                    ids: vec!["2".into()],
+                    index: 3,
+                },
+            ])
+        );
     }
 }

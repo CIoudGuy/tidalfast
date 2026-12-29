@@ -53,7 +53,7 @@ R.done = true;
     );
     assert_eq!(
         r["seen"],
-        "info|shown {\"a\":1}|OTHER|INFO;info|hidden|OTHER|INFO;warn|careful|MESSAGE_WARN;error|boom|ERROR",
+        "info|shown {\"a\":1}|OTHER|INFO;info|hidden|OTHER|INFO;warn|careful|WARN;error|boom|ERROR",
         "{r}"
     );
     assert_eq!(r["boxReturn"], "true undefined", "{r}");

@@ -15,7 +15,7 @@
 	// Flags the plugin changing the document (once); returns it.
 	const touch = () => {
 		if (reconciling) return undefined;
-		const plugin = L.pluginFromStack();
+		const plugin = L.currentPlugin();
 		if (plugin === undefined || flagged.has(plugin)) return plugin;
 		flagged.add(plugin);
 		try {
@@ -36,6 +36,163 @@
 	// Bumped by every change: cached cascades hold until it moves.
 	let domGen = 0;
 	D.domGen = () => domGen;
+	D.bumpDomGen = () => {
+		domGen++;
+	};
+	const hostIds = new Set(["wimp"]);
+	const hostClasses = new Set();
+	let hostVocabVer = 0;
+	D.hostIds = hostIds;
+	D.hostClasses = hostClasses;
+	D.hostVocabVer = () => hostVocabVer;
+	const noteHostVocab = (attrs) => {
+		const id = attrs.get("id");
+		if (id && !hostIds.has(id)) {
+			hostIds.add(id);
+			hostVocabVer++;
+		}
+		const cls = attrs.get("class");
+		if (cls) {
+			for (const raw of cls.split(/\s+/)) {
+				if (!raw) continue;
+				const c = canonClass(raw);
+				if (c && !hostClasses.has(c)) {
+					hostClasses.add(c);
+					hostVocabVer++;
+				}
+			}
+		}
+	};
+	const isHostTracked = (el) => !!el && (el._hostKey !== undefined || el === html || el === body || el === wimp);
+	const runAs = (plugin, fn) => {
+		if (plugin === undefined) return fn();
+		const prev = L.running;
+		L.running = plugin;
+		try {
+			return fn();
+		} finally {
+			L.running = prev;
+		}
+	};
+	const pushStackEntry = (stack, plugin, val) => {
+		const i = stack.findIndex((e) => e.plugin === plugin);
+		if (i >= 0) stack.splice(i, 1);
+		stack.push({ plugin, val });
+	};
+	const dropStackPlugin = (stack, plugin) => {
+		let removed = false;
+		for (let i = stack.length - 1; i >= 0; i--) {
+			if (stack[i].plugin === plugin) {
+				stack.splice(i, 1);
+				removed = true;
+			}
+		}
+		return removed;
+	};
+	const cloneDecl = (d) => (d ? { value: d.value, important: !!d.important } : null);
+	const noteHostStyleProp = (el, prop, prev, next) => {
+		if (reconciling || !isHostTracked(el)) return;
+		const by = L.currentPlugin();
+		if (by === undefined) return;
+		const m = (el._styleBy ??= new Map());
+		let rec = m.get(prop);
+		if (!rec) {
+			rec = { base: cloneDecl(prev), stack: [] };
+			m.set(prop, rec);
+		}
+		pushStackEntry(rec.stack, by, cloneDecl(next));
+	};
+	const noteHostAttr = (el, attr, prev, next, by) => {
+		if (reconciling || !isHostTracked(el) || by === undefined) return;
+		const m = (el._attrBy ??= new Map());
+		let rec = m.get(attr);
+		if (!rec) {
+			const base = el._hostAttrs?.has(attr) ? el._hostAttrs.get(attr) : prev;
+			rec = { base: base ?? null, stack: [] };
+			m.set(attr, rec);
+		}
+		pushStackEntry(rec.stack, by, next ?? null);
+	};
+	const noteHostClass = (el, cls, wasPresent, nowPresent, by) => {
+		if (reconciling || !isHostTracked(el) || by === undefined) return;
+		const m = (el._classBy ??= new Map());
+		let rec = m.get(cls);
+		if (!rec) {
+			const hostCls = el._hostAttrs ? (el._hostAttrs.get("class") ?? "").split(/\s+/).filter(Boolean) : null;
+			rec = { base: hostCls ? hostCls.includes(cls) : !!wasPresent, stack: [] };
+			m.set(cls, rec);
+		}
+		pushStackEntry(rec.stack, by, !!nowPresent);
+	};
+	const noteHostText = (el, val, by) => {
+		if (reconciling || !isHostTracked(el) || by === undefined) return;
+		const rec = (el._textBy ??= { base: el._hostTextVal ?? null, stack: [] });
+		pushStackEntry(rec.stack, by, String(val ?? ""));
+	};
+	const noteHostRemoved = (el, by) => {
+		if (reconciling || el._hostKey === undefined || by === undefined) return;
+		const arr = (el._removedBy ??= []);
+		if (!arr.includes(by)) arr.push(by);
+	};
+	const noteHostMoved = (el, parent, by) => {
+		if (reconciling || el._hostKey === undefined || by === undefined) return;
+		const arr = (el._movedBy ??= []);
+		pushStackEntry(arr, by, parent);
+	};
+	const wrapAdopted = (owner, list) => {
+		const arr = [...(list ?? [])];
+		const stamp = (items) => {
+			const by = L.currentPlugin?.();
+			if (by === undefined) return;
+			for (const s of items) if (s && s._by === undefined) s._by = by;
+		};
+		stamp(arr);
+		return new Proxy(arr, {
+			get(t, k, r) {
+				if (k === "push" || k === "unshift") {
+					return (...items) => {
+						touch();
+						stamp(items);
+						const n = Array.prototype[k].apply(t, items);
+						if (owner.isConnected) cssChanged();
+						return n;
+					};
+				}
+				if (k === "splice") {
+					return (start, del, ...items) => {
+						touch();
+						stamp(items);
+						const out = Array.prototype.splice.call(t, start, del, ...items);
+						if (owner.isConnected) cssChanged();
+						return out;
+					};
+				}
+				if (k === "pop" || k === "shift") {
+					return () => {
+						touch();
+						const out = Array.prototype[k].call(t);
+						if (owner.isConnected) cssChanged();
+						return out;
+					};
+				}
+				return Reflect.get(t, k, t);
+			},
+			set(t, k, v) {
+				const ok = Reflect.set(t, k, v, t);
+				if (typeof k === "string" && /^\d+$/.test(k)) {
+					touch();
+					if (v && v._by === undefined) {
+						const by = L.currentPlugin?.();
+						if (by !== undefined) v._by = by;
+					}
+					if (owner.isConnected) cssChanged();
+				} else if (k === "length") {
+					if (owner.isConnected) cssChanged();
+				}
+				return ok;
+			},
+		});
+	};
 	// Bumped by every change to the document a script can see (each
 	// mutation record, made or not) and every restyle: what `qsa` keeps
 	// holds until it moves. `nonStyleTreeVer` ignores pure inline `style`
@@ -68,6 +225,7 @@
 	const markDirty = () => {
 		// TIDALFAST_LUNA_STATS: who makes every cascade start over.
 		if (L.stat) L.stat(`restyle by ${L.pluginFromStack?.() ?? "host"}`, Date.now());
+		flushFailures = 0;
 		hostMutGen++;
 		domGen++;
 		treeVer++;
@@ -96,12 +254,14 @@
 		contentDirty();
 	};
 	const contentDirty = () => {
+		flushFailures = 0;
 		treeVer++;
 		nonStyleTreeVer++;
 		wholeDue = true;
 		flushDue();
 	};
 	const flushDue = () => {
+		flushFailures = 0;
 		frameWork++;
 		dirty = true;
 		if (flushQueued) return;
@@ -596,7 +756,7 @@
 			let arr = ls.get(type);
 			if (!arr) ls.set(type, (arr = []));
 			if (arr.some((l) => l.cb === cb && l.capture === capture)) return;
-			const l = { cb, capture, once: typeof opts === "object" && !!opts?.once, passive: typeof opts === "object" && !!opts?.passive, plugin: L.pluginFromStack() };
+			const l = { cb, capture, once: typeof opts === "object" && !!opts?.once, passive: typeof opts === "object" && !!opts?.passive, plugin: L.currentPlugin() };
 			arr.push(l);
 			const signal = typeof opts === "object" ? opts?.signal : null;
 			if (signal) {
@@ -649,7 +809,7 @@
 				if (l.once) node.removeEventListener(ev.type, l.cb, { capture: l.capture });
 				ev._inPassive = l.passive;
 				try {
-					typeof l.cb === "function" ? l.cb.call(self, ev) : l.cb.handleEvent(ev);
+					runAs(l.plugin, () => (typeof l.cb === "function" ? l.cb.call(self, ev) : l.cb.handleEvent(ev)));
 				} catch (err) {
 					L.reportError(err);
 				}
@@ -758,6 +918,83 @@
 			return ok;
 		}
 		if (!ok || typeof el?.closest !== "function") return ok;
+		// Clicking [data-test="context-menu-close-button"] closes the native menu.
+		const closeMenuBtn = el.closest('[data-test="context-menu-close-button"]');
+		if (closeMenuBtn) {
+			try {
+				L.reduxStore?.dispatch({ type: "contextMenu/CLOSE" });
+			} catch {}
+			return ok;
+		}
+		// Native <details>/<summary> click toggle + non-bubbling "toggle" event.
+		const summary = el.closest("summary");
+		if (summary && summary.parentElement?.localName === "details") {
+			const details = summary.parentElement;
+			const firstSummary = details.children.find((c) => c.localName === "summary");
+			if (firstSummary === summary) {
+				const innerCtrl = el.closest("a, button, input, select, textarea");
+				if (!innerCtrl || !summary.contains(innerCtrl)) {
+					details.toggleAttribute("open");
+					dispatch(details, new g.Event("toggle", { bubbles: false }));
+					return ok;
+				}
+			}
+		}
+		// <a download href="..."> triggers the native save dialog (data:/blob:/http).
+		const anchor = el.closest("a");
+		if (anchor && anchor.hasAttribute("download")) {
+			const href = anchor.getAttribute("href");
+			if (href) {
+				const rawName = String(anchor.getAttribute("download") ?? "");
+				const sepIdx = Math.max(rawName.lastIndexOf("/"), rawName.lastIndexOf("\\"));
+				const baseName = (sepIdx >= 0 ? rawName.slice(sepIdx + 1) : rawName).trim();
+				const filename =
+					!baseName ||
+					baseName === "." ||
+					baseName === ".." ||
+					baseName.includes("..") ||
+					/[\x00-\x1f\x7f<>:"|?*]/.test(baseName)
+						? "download"
+						: baseName;
+				const plugin = L.pluginFromStack?.() ?? L.running ?? null;
+				const saveBytes = (bytes) =>
+					L.callOpAsync("file_dialog", {
+						plugin,
+						kind: "save",
+						defaultPath: filename,
+						contentBase64: L.b64enc(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)),
+					}).catch((err) => L.reportError?.(err));
+				if (href.startsWith("data:")) {
+					const comma = href.indexOf(",");
+					if (comma >= 0) {
+						const meta = href.slice(5, comma);
+						const payload = href.slice(comma + 1);
+						try {
+							const bytes = /;base64/i.test(meta) ? L.b64dec(decodeURIComponent(payload)) : L.utf8enc(decodeURIComponent(payload));
+							saveBytes(bytes);
+						} catch (err) {
+							L.reportError?.(err);
+						}
+					}
+				} else if (href.startsWith("blob:")) {
+					const blob = L.blobUrls?.get(href);
+					if (blob && typeof blob.arrayBuffer === "function") {
+						blob.arrayBuffer().then(saveBytes).catch((err) => L.reportError?.(err));
+					} else if (typeof g.fetch === "function") {
+						g.fetch(href)
+							.then((r) => r.arrayBuffer())
+							.then(saveBytes)
+							.catch((err) => L.reportError?.(err));
+					}
+				} else if (/^https?:/i.test(href) && typeof g.fetch === "function") {
+					g.fetch(href)
+						.then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
+						.then(saveBytes)
+						.catch((err) => L.reportError?.(err));
+				}
+				return ok;
+			}
+		}
 		const label = el.closest("label");
 		if (!label) return ok;
 		const inner = el.closest("a, button, input, select, textarea");
@@ -780,24 +1017,35 @@
 				set(v) {
 					const h = holder(this);
 					const fn = typeof v === "function" ? v : null;
+					const by = L.currentPlugin();
+					const prevFn = h._on?.[t] ?? null;
 					(h._on ??= {})[t] = fn;
+					h._onBy ??= {};
 					h._onRec ??= {};
+					if (by !== undefined) {
+						const rec = (h._onBy[t] ??= { base: prevFn, stack: [] });
+						pushStackEntry(rec.stack, by, fn);
+					}
 					const ls = (h._ls ??= new Map());
-					if (fn && !h._onRec[t]) {
-						const rec = {
-							cb(ev) {
-								const f = h._on?.[t];
-								if (typeof f === "function" && f.call(this, ev) === false) ev.preventDefault();
-							},
-							capture: false,
-							once: false,
-							passive: false,
-							plugin: L.pluginFromStack(),
-						};
-						h._onRec[t] = rec;
-						if (!ls.has(t)) ls.set(t, []);
-						ls.get(t).push(rec);
-					} else if (!fn && h._onRec[t]) {
+					if (fn) {
+						if (!h._onRec[t]) {
+							const rec = {
+								cb(ev) {
+									const f = h._on?.[t];
+									if (typeof f === "function" && f.call(this, ev) === false) ev.preventDefault();
+								},
+								capture: false,
+								once: false,
+								passive: false,
+								plugin: by,
+							};
+							h._onRec[t] = rec;
+							if (!ls.has(t)) ls.set(t, []);
+							ls.get(t).push(rec);
+						} else {
+							h._onRec[t].plugin = by;
+						}
+					} else if (h._onRec[t]) {
 						const arr = ls.get(t);
 						const i = arr ? arr.indexOf(h._onRec[t]) : -1;
 						if (i >= 0) {
@@ -830,7 +1078,7 @@
 			const recs = o._queue;
 			o._queue = [];
 			try {
-				o._cb.call(o, recs, o);
+				runAs(o._plugin, () => o._cb.call(o, recs, o));
 			} catch (err) {
 				L.reportError(err);
 			}
@@ -867,7 +1115,7 @@
 			this._cb = cb;
 			this._regs = [];
 			this._queue = [];
-			this._plugin = L.pluginFromStack();
+			this._plugin = L.currentPlugin();
 		}
 		observe(target, options = {}) {
 			touch();
@@ -1016,8 +1264,10 @@
 			else if (c._hostKey === undefined) bumpInjVer(this);
 			if (c._hostKey !== undefined && !reconciling) {
 				c._pluginRemoved = false;
+				c._removedBy = null;
 				if (this !== c._hostParent) {
 					c._pluginMoved = true;
+					noteHostMoved(c, this, L.currentPlugin());
 					hasMovedHost = true;
 				}
 			}
@@ -1035,8 +1285,7 @@
 			if (i < 0) return c;
 			const prev = this.childNodes[i - 1] ?? null;
 			const next = this.childNodes[i + 1] ?? null;
-			unhover(c);
-			unpress(c);
+			purgeDetachedState(c);
 			if (!(this instanceof Element && (SKIP.has(this.localName) || this._sprite))) {
 				const w = (c._inInjSelf ?? 0) + (c._injCount ?? 0);
 				if (w) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) - w;
@@ -1046,8 +1295,16 @@
 			c.parentNode = null;
 			if (!reconciling && (c._hostKey !== undefined || (c instanceof Text && this._hostKey !== undefined && this._textTouched))) bumpHost();
 			else if (c._hostKey === undefined) bumpInjVer(this);
-			if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
-			if (c === this._hostText && !reconciling) this._textTouched = true;
+			if (c._hostKey !== undefined && !reconciling) {
+				c._pluginRemoved = true;
+				noteHostRemoved(c, L.currentPlugin());
+			}
+			if (c === this._hostText && !reconciling) {
+				this._textTouched = true;
+				let own = "";
+				for (const k of this.childNodes) if (k instanceof Text) own += k._data;
+				noteHostText(this, own, L.currentPlugin());
+			}
 			record("childList", this, { removedNodes: [c], previousSibling: prev, nextSibling: next });
 			if (this.isConnected && (isStyleish(c) || holdsSheets(c))) cssChanged();
 			else if (c instanceof CharacterData) textChangedIn(this);
@@ -1110,17 +1367,22 @@
 			// no restyle, so observers reacting to each other settle.
 			const same = v === null || v === undefined ? "" : String(v);
 			const only = this.childNodes;
-			if (!(isStyleish(this) && this._sheet?._cssom) && ((only.length === 0 && same === "") || (only.length === 1 && only[0] instanceof Text && only[0]._data === same))) return;
+			if (!(isStyleish(this) && this._sheet?._cssom) && ((only.length === 0 && same === "") || (only.length === 1 && only[0] instanceof Text && only[0]._data === same))) {
+				if (this._hostKey !== undefined && !reconciling && this._textBy) noteHostText(this, same, L.currentPlugin());
+				return;
+			}
 			const removed = [...this.childNodes];
 			let deltaW = 0;
 			const skipC = this instanceof Element && (SKIP.has(this.localName) || this._sprite);
 			for (const c of removed) {
 				if (!skipC) deltaW -= (c._inInjSelf ?? 0) + (c._injCount ?? 0);
 				c._inInjSelf = 0;
-				unhover(c);
-				unpress(c);
+				purgeDetachedState(c);
 				c.parentNode = null;
-				if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
+				if (c._hostKey !== undefined && !reconciling) {
+					c._pluginRemoved = true;
+					noteHostRemoved(c, L.currentPlugin());
+				}
 			}
 			this.childNodes = [];
 			const s = v === null || v === undefined ? "" : String(v);
@@ -1135,6 +1397,7 @@
 			if (deltaW) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) + deltaW;
 			if (this._hostKey !== undefined && !reconciling) {
 				this._textTouched = true;
+				noteHostText(this, s, L.currentPlugin());
 				bumpHost();
 			} else if (!reconciling) bumpInjVer(this);
 			if (removed.length || s) record("childList", this, { removedNodes: removed, addedNodes: [...this.childNodes] });
@@ -1199,7 +1462,10 @@
 			v = v === null || v === undefined ? "" : String(v);
 			if (v === old) return;
 			this._data = v;
-			if (!reconciling && this.parentNode?._hostText === this) this.parentNode._textTouched = true;
+			if (!reconciling && this.parentNode?._hostText === this) {
+				this.parentNode._textTouched = true;
+				noteHostText(this.parentNode, v, L.currentPlugin());
+			}
 			if (!reconciling) {
 				if (this.parentNode?._hostKey !== undefined && this.parentNode._textTouched) bumpHost();
 				else bumpInjVer(this.parentNode ?? this);
@@ -1501,6 +1767,7 @@
 				for (const ak of ANIM_LONG_INLINE) {
 					const prev = this._m.get(ak);
 					if (prev && (important || !prev.important)) {
+						if (this._owner instanceof Element && !this._owner._styleSync) noteHostStyleProp(this._owner, ak, prev, null);
 						if (!changed) {
 							this._own();
 							changed = true;
@@ -1509,7 +1776,13 @@
 					}
 				}
 			}
-			if (!changed) return;
+			if (!changed) {
+				if (this._owner instanceof Element && !this._owner._styleSync && this._owner._styleBy?.has(k)) {
+					noteHostStyleProp(this._owner, k, cur ?? null, { value, important });
+				}
+				return;
+			}
+			if (this._owner instanceof Element && !this._owner._styleSync) noteHostStyleProp(this._owner, k, cur ?? null, { value, important });
 			this._own();
 			this._m.set(k, { value, important });
 			this._changed();
@@ -1519,6 +1792,7 @@
 			if (!k.startsWith("--")) k = canonical(k.toLowerCase()) ?? k;
 			const cur = this._m.get(k);
 			if (!cur) return "";
+			if (this._owner instanceof Element && !this._owner._styleSync) noteHostStyleProp(this._owner, k, cur, null);
 			this._own();
 			this._m.delete(k);
 			this._changed();
@@ -1528,9 +1802,14 @@
 			return [...this._m].map(([k, d]) => `${k}: ${d.value}${d.important ? " !important" : ""};`).join(" ");
 		}
 		set cssText(v) {
+			const prevMap = this._owner instanceof Element && !this._owner._styleSync && isHostTracked(this._owner) ? this._m : null;
 			this._m = new Map();
 			if (this._shared) this._shared = false;
 			for (const d of parseDecls(v)) this._m.set(d.name, { value: d.value, important: d.important });
+			if (prevMap) {
+				for (const [k, old] of prevMap) noteHostStyleProp(this._owner, k, old, this._m.get(k) ?? null);
+				for (const [k, next] of this._m) if (!prevMap.has(k)) noteHostStyleProp(this._owner, k, null, next);
+			}
 			this._changed();
 		}
 		_setSilently(text) {
@@ -1819,19 +2098,28 @@
 			this._el.setAttribute(this._attr, list.join(" "));
 		}
 		add(...cs) {
-			touch();
+			const by = touch();
 			const l = this._get();
 			let changed = false;
-			for (const c of cs.map(String))
+			for (const c of cs.map(String)) {
+				if (!c) continue;
 				if (!l.includes(c)) {
 					l.push(c);
 					changed = true;
+				} else if (this._attr === "class" && !reconciling && isHostTracked(this._el) && by !== undefined && this._el._classBy?.has(c)) {
+					noteHostClass(this._el, c, true, true, by);
 				}
+			}
 			if (changed || !this._el.hasAttribute(this._attr)) this._set(l);
 		}
 		remove(...cs) {
+			const by = !reconciling ? L.currentPlugin() : undefined;
 			const l = this._get();
-			const n = l.filter((c) => !cs.map(String).includes(c));
+			const drop = cs.map(String);
+			const n = l.filter((c) => !drop.includes(c));
+			if (this._attr === "class" && !reconciling && isHostTracked(this._el) && by !== undefined) {
+				for (const c of drop) if (c && !l.includes(c) && this._el._classBy?.has(c)) noteHostClass(this._el, c, false, false, by);
+			}
 			if (n.length !== l.length) this._set(n);
 		}
 		toggle(c, force) {
@@ -2045,14 +2333,34 @@
 			return [...this._attrs.keys()];
 		}
 		setAttribute(k, v) {
-			touch();
+			const by = touch();
 			k = this._name(k);
 			v = String(v);
+			let prevStyle = null;
+			let prevCls = null;
+			const oldAttr = !reconciling && k !== "style" && k !== "class" ? (this._attrs.get(k) ?? null) : null;
 			if (!reconciling) {
-				if (k === "style") this._pluginStyle = true;
-				else if (this._hostKey !== undefined && k !== "class") (this._pluginAttrs ??= new Set()).add(k);
+				if (k === "style") {
+					this._pluginStyle = true;
+					if (isHostTracked(this) && by !== undefined) prevStyle = new Map(this._style?._m ?? declsOf(this._attrs.get("style") ?? null));
+				} else if (k === "class") {
+					if (isHostTracked(this) && by !== undefined) prevCls = (this._attrs.get("class") ?? "").split(/\s+/).filter(Boolean);
+				} else if (isHostTracked(this)) {
+					if (this._hostKey !== undefined) (this._pluginAttrs ??= new Set()).add(k);
+					noteHostAttr(this, k, oldAttr, v, by);
+				}
 			}
 			this._setAttr(k, v);
+			if (prevStyle) {
+				const nextStyle = this._style?._m ?? NO_DECLS;
+				for (const [pk, old] of prevStyle) noteHostStyleProp(this, pk, old, nextStyle.get(pk) ?? null);
+				for (const [pk, next] of nextStyle) if (!prevStyle.has(pk)) noteHostStyleProp(this, pk, null, next);
+			}
+			if (prevCls) {
+				const nextCls = v.split(/\s+/).filter(Boolean);
+				for (const c of nextCls) if (!prevCls.includes(c)) noteHostClass(this, c, false, true, by);
+				for (const c of prevCls) if (!nextCls.includes(c)) noteHostClass(this, c, true, false, by);
+			}
 		}
 		_setAttr(k, v) {
 			const old = this._attrs.get(k) ?? null;
@@ -2062,6 +2370,7 @@
 			if (k === "class") {
 				this._clsList = null;
 				this._canon = null;
+				syncFullscreenClass(this, old, v);
 			}
 			let before = NO_DECLS;
 			if (k === "style") {
@@ -2083,8 +2392,20 @@
 			if (k === "href" || k === "src" || k === "rel") D.connected?.(this);
 		}
 		removeAttribute(k) {
+			const by = !reconciling ? L.currentPlugin() : undefined;
 			k = this._name(k);
-			if (!reconciling && k === "style") this._pluginStyle = true;
+			if (!reconciling && k === "style") {
+				this._pluginStyle = true;
+				if (isHostTracked(this) && by !== undefined) {
+					const prevStyle = this._style?._m ?? declsOf(this._attrs.get("style") ?? null);
+					for (const [pk, old] of prevStyle) noteHostStyleProp(this, pk, old, null);
+				}
+			} else if (!reconciling && k === "class" && isHostTracked(this) && by !== undefined) {
+				const prevCls = (this._attrs.get("class") ?? "").split(/\s+/).filter(Boolean);
+				for (const c of prevCls) noteHostClass(this, c, true, false, by);
+			} else if (!reconciling && isHostTracked(this) && by !== undefined) {
+				noteHostAttr(this, k, this._attrs.get(k) ?? null, null, by);
+			}
 			this._pluginAttrs?.delete(k);
 			this._removeAttr(k);
 		}
@@ -2243,10 +2564,12 @@
 			for (const c of removed) {
 				if (!skipC) deltaW -= (c._inInjSelf ?? 0) + (c._injCount ?? 0);
 				c._inInjSelf = 0;
-				unhover(c);
-				unpress(c);
+				purgeDetachedState(c);
 				c.parentNode = null;
-				if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
+				if (c._hostKey !== undefined && !reconciling) {
+					c._pluginRemoved = true;
+					noteHostRemoved(c, L.currentPlugin());
+				}
 			}
 			this.childNodes = [];
 			for (const n of nodes) {
@@ -2260,6 +2583,9 @@
 			if (deltaW) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) + deltaW;
 			if (this._hostKey !== undefined && !reconciling) {
 				this._textTouched = true;
+				let own = "";
+				for (const c of this.childNodes) if (c instanceof Text) own += c._data;
+				noteHostText(this, own, by);
 				bumpHost();
 			} else if (!reconciling) bumpInjVer(this);
 			record("childList", this, { removedNodes: removed, addedNodes: [...nodes] });
@@ -2512,10 +2838,26 @@
 		webkitRequestFullscreen() {
 			return D.requestFullscreen(this);
 		}
-		setPointerCapture() {}
-		releasePointerCapture() {}
-		hasPointerCapture() {
-			return false;
+		setPointerCapture(pointerId) {
+			if (!this.isConnected) throw new g.DOMException("Failed to execute 'setPointerCapture' on 'Element': InvalidStateError", "InvalidStateError");
+			const id = Number(pointerId ?? 1);
+			const prev = pointerCaptures.get(id);
+			if (prev === this) return;
+			if (prev) {
+				pointerCaptures.delete(id);
+				dispatch(prev, new PointerEvent("lostpointercapture", { pointerId: id, bubbles: true }));
+			}
+			pointerCaptures.set(id, this);
+			dispatch(this, new PointerEvent("gotpointercapture", { pointerId: id, bubbles: true }));
+		}
+		releasePointerCapture(pointerId) {
+			const id = Number(pointerId ?? 1);
+			if (pointerCaptures.get(id) !== this) return;
+			pointerCaptures.delete(id);
+			dispatch(this, new PointerEvent("lostpointercapture", { pointerId: id, bubbles: true }));
+		}
+		hasPointerCapture(pointerId) {
+			return pointerCaptures.get(Number(pointerId ?? 1)) === this;
 		}
 		select() {
 			selection._ranges = [];
@@ -2599,7 +2941,7 @@
 		}
 	}
 	// Reflected string attributes.
-	for (const [prop, attr] of Object.entries({ title: "title", lang: "lang", dir: "dir", name: "name", type: "type", placeholder: "placeholder", alt: "alt", rel: "rel", target: "target", htmlFor: "for", role: "role", min: "min", max: "max", step: "step", draggable: "draggable", ariaLabel: "aria-label", ariaHidden: "aria-hidden", ariaPressed: "aria-pressed", slot: "slot", width: "width", height: "height" }))
+	for (const [prop, attr] of Object.entries({ title: "title", lang: "lang", dir: "dir", name: "name", type: "type", placeholder: "placeholder", alt: "alt", rel: "rel", target: "target", htmlFor: "for", role: "role", min: "min", max: "max", step: "step", draggable: "draggable", ariaLabel: "aria-label", ariaHidden: "aria-hidden", ariaPressed: "aria-pressed", slot: "slot", width: "width", height: "height", download: "download" }))
 		Object.defineProperty(Element.prototype, prop, {
 			get() {
 				return this.getAttribute(attr) ?? "";
@@ -2609,6 +2951,15 @@
 			},
 			configurable: true,
 		});
+	Object.defineProperty(Element.prototype, "open", {
+		get() {
+			return this._attrs.has("open");
+		},
+		set(v) {
+			this.toggleAttribute("open", !!v);
+		},
+		configurable: true,
+	});
 	for (const prop of ["src", "href"])
 		Object.defineProperty(Element.prototype, prop, {
 			get() {
@@ -2633,6 +2984,26 @@
 		getBBox() {
 			const r = this.getBoundingClientRect();
 			return { x: 0, y: 0, width: r.width, height: r.height };
+		}
+		getScreenCTM() {
+			const svg = this.localName === "svg" ? this : this.ownerSVGElement;
+			const r = (svg ?? this).getBoundingClientRect();
+			let sx = 1, sy = 1, ox = 0, oy = 0;
+			const vb = svg?.getAttribute("viewBox");
+			if (vb) {
+				const parts = vb.trim().split(/[\s,]+/).map(Number);
+				if (parts.length === 4 && parts[2] > 0 && parts[3] > 0 && r.width > 0 && r.height > 0) {
+					sx = r.width / parts[2];
+					sy = r.height / parts[3];
+					ox = -parts[0] * sx;
+					oy = -parts[1] * sy;
+				}
+			}
+			const M = g.DOMMatrix;
+			return M ? new M([sx, 0, 0, sy, r.left + ox, r.top + oy]) : { a: sx, b: 0, c: 0, d: sy, e: r.left + ox, f: r.top + oy };
+		}
+		getCTM() {
+			return this.getScreenCTM();
 		}
 	}
 	class DocumentFragment extends Node {
@@ -2667,15 +3038,14 @@
 			this.slotAssignment = init?.slotAssignment === "manual" ? "manual" : "named";
 			this.clonable = !!init?.clonable;
 			this.serializable = !!init?.serializable;
-			this._adopted = [];
+			this._adopted = wrapAdopted(this, []);
 		}
 		get adoptedStyleSheets() {
 			return this._adopted;
 		}
 		set adoptedStyleSheets(v) {
-			const by = touch();
-			this._adopted = [...(v ?? [])];
-			if (by !== undefined) for (const s of this._adopted) if (s && s._by === undefined) s._by = by;
+			touch();
+			this._adopted = wrapAdopted(this, v);
 			if (this.isConnected) cssChanged();
 		}
 		get styleSheets() {
@@ -2829,7 +3199,7 @@
 	// ---------------------------------------------------------------- element classes
 	const tagClass = {};
 	const elementClasses = {
-		HTMLDivElement: ["div"], HTMLSpanElement: ["span"], HTMLButtonElement: ["button"], HTMLInputElement: ["input"], HTMLStyleElement: ["style"], HTMLImageElement: ["img"], HTMLAnchorElement: ["a"], HTMLVideoElement: ["video"], HTMLAudioElement: ["audio"], HTMLCanvasElement: ["canvas"], HTMLSelectElement: ["select"], HTMLTextAreaElement: ["textarea"], HTMLLIElement: ["li"], HTMLUListElement: ["ul"], HTMLOListElement: ["ol"], HTMLParagraphElement: ["p"], HTMLLinkElement: ["link"], HTMLScriptElement: ["script"], HTMLIFrameElement: ["iframe"], HTMLHeadingElement: ["h1", "h2", "h3", "h4", "h5", "h6"], HTMLTableElement: ["table"], HTMLTableRowElement: ["tr"], HTMLTableCellElement: ["td", "th"], HTMLLabelElement: ["label"], HTMLFormElement: ["form"], HTMLOptionElement: ["option"], HTMLPreElement: ["pre"], HTMLBRElement: ["br"], HTMLHRElement: ["hr"], HTMLSourceElement: ["source"], HTMLMetaElement: ["meta"], HTMLTemplateElement: ["template"], HTMLDialogElement: ["dialog"], HTMLProgressElement: ["progress"], HTMLSlotElement: ["slot"], HTMLBodyElement: ["body"], HTMLHeadElement: ["head"], HTMLHtmlElement: ["html"], HTMLUnknownElement: [], HTMLMediaElement: [],
+		HTMLDivElement: ["div"], HTMLSpanElement: ["span"], HTMLButtonElement: ["button"], HTMLInputElement: ["input"], HTMLStyleElement: ["style"], HTMLImageElement: ["img"], HTMLAnchorElement: ["a"], HTMLVideoElement: ["video"], HTMLAudioElement: ["audio"], HTMLCanvasElement: ["canvas"], HTMLSelectElement: ["select"], HTMLTextAreaElement: ["textarea"], HTMLLIElement: ["li"], HTMLUListElement: ["ul"], HTMLOListElement: ["ol"], HTMLParagraphElement: ["p"], HTMLLinkElement: ["link"], HTMLScriptElement: ["script"], HTMLIFrameElement: ["iframe"], HTMLHeadingElement: ["h1", "h2", "h3", "h4", "h5", "h6"], HTMLTableElement: ["table"], HTMLTableRowElement: ["tr"], HTMLTableCellElement: ["td", "th"], HTMLLabelElement: ["label"], HTMLFormElement: ["form"], HTMLOptionElement: ["option"], HTMLPreElement: ["pre"], HTMLBRElement: ["br"], HTMLHRElement: ["hr"], HTMLSourceElement: ["source"], HTMLMetaElement: ["meta"], 		HTMLTemplateElement: ["template"], HTMLDialogElement: ["dialog"], HTMLDetailsElement: ["details"], HTMLProgressElement: ["progress"], HTMLSlotElement: ["slot"], HTMLBodyElement: ["body"], HTMLHeadElement: ["head"], HTMLHtmlElement: ["html"], HTMLUnknownElement: [], HTMLMediaElement: [],
 	};
 	for (const [n, tags] of Object.entries(elementClasses)) {
 		g[n] = n === "HTMLVideoElement" || n === "HTMLAudioElement" ? class extends (g.HTMLMediaElement ?? HTMLElement) {} : class extends HTMLElement {};
@@ -4114,17 +4484,39 @@
 		}
 		return hit.slice();
 	};
-	const qsaRun = (root, sel, list, first) => {
+	const rewriteLegacySelector = (sel) => {
+		const s = String(sel);
+		let next = s;
+		if (next.includes("new-media-table-row")) {
+			next = next.replace(/\[data-test\s*=\s*["']?new-media-table-row["']?\]/g, '[data-test="tracklist-row"]');
+		}
+		if (next.includes('data-test="notification"') || next.includes("data-test='notification'") || next.includes("data-test=notification")) {
+			next = next.replace(/\[data-test\s*=\s*["']?notification["']?\]/g, '[role="alert"]');
+		}
+		return next === s ? null : next;
+	};
+	const qsaRun = (root, sel, list, first, isFallback = false) => {
 		const scope = root instanceof Element ? root : null;
 		// `:host` in a shadow tree's own query is its host, above the root:
 		// matched upwards.
-		if (downward(list) && !(String(sel).includes(":host") && treeOf(root))) return qsaDown(root, list, scope, first);
-		const out = [];
-		someDescendant(root, (e) => {
-			if (!matchesList(e, list, scope)) return false;
-			out.push(e);
-			return !!first;
-		});
+		let out;
+		if (downward(list) && !(String(sel).includes(":host") && treeOf(root))) out = qsaDown(root, list, scope, first);
+		else {
+			out = [];
+			someDescendant(root, (e) => {
+				if (!matchesList(e, list, scope)) return false;
+				out.push(e);
+				return !!first;
+			});
+		}
+		if (out.length === 0 && !isFallback) {
+			const alt = rewriteLegacySelector(sel);
+			if (alt) {
+				try {
+					out = qsaRun(root, alt, compileList(alt), first, true);
+				} catch {}
+			}
+		}
 		return out;
 	};
 	// A selector list whose combinators are all descendant and child ones
@@ -4395,7 +4787,7 @@
 			this.characterSet = "UTF-8";
 			this.contentType = "text/html";
 			this.compatMode = "CSS1Compat";
-			this._adopted = [];
+			this._adopted = wrapAdopted(this, []);
 		}
 		get nodeType() {
 			return 9;
@@ -4446,9 +4838,8 @@
 			return this._adopted;
 		}
 		set adoptedStyleSheets(v) {
-			const by = touch();
-			this._adopted = [...(v ?? [])];
-			if (by !== undefined) for (const s of this._adopted) if (s && s._by === undefined) s._by = by;
+			touch();
+			this._adopted = wrapAdopted(this, v);
 			if (this.isConnected) cssChanged();
 		}
 		get fullscreenElement() {
@@ -4584,6 +4975,30 @@
 	const body = createEl("body");
 	const wimp = createEl("div");
 	wimp._attrs.set("id", "wimp");
+	wimp._attrs.set("data-version", "2026.8.3");
+	const pointerCaptures = new Map();
+	let mirroringFullscreen = false;
+	const syncFullscreenClass = (el, oldVal, newVal) => {
+		if (mirroringFullscreen || L.page) return;
+		const had = /\bis-fullscreen\b/.test(oldVal ?? "");
+		const has = /\bis-fullscreen\b/.test(newVal ?? "");
+		if (had === has) return;
+		const shell = hosts.get("shell");
+		const firstDiv = wimp.children.find((c) => c.localName === "div") ?? null;
+		if (el !== shell && el !== firstDiv && el !== wimp) return;
+		mirroringFullscreen = true;
+		try {
+			for (const peer of [shell, firstDiv]) {
+				if (!peer || peer === el) continue;
+				const cls = (peer._attrs.get("class") ?? "").split(/\s+/).filter(Boolean);
+				const peerHas = cls.includes("is-fullscreen");
+				if (has && !peerHas) peer._setAttr("class", [...cls, "is-fullscreen"].join(" "));
+				else if (!has && peerHas) peer._setAttr("class", cls.filter((c) => c !== "is-fullscreen").join(" "));
+			}
+		} finally {
+			mirroringFullscreen = false;
+		}
+	};
 	// A plugin window's page (`L.page`, src/luna/page.rs) is a plain HTML
 	// document: its body holds the page, with no app shell in it.
 	for (const [p, c] of [
@@ -4597,6 +5012,7 @@
 	}
 	g.document = doc;
 	D.wimp = wimp;
+	if (!L.page) g.wimp = wimp;
 	// TIDAL's sprite: `<use href="#player__shuffle">` finds its symbol here.
 	// The sprite is hidden (never drawn as a plugin element); the UI gets the
 	// symbols inlined where an svg uses them.
@@ -4766,6 +5182,22 @@
 
 	// ---------------------------------------------------------------- fullscreen
 	let fsElement = null;
+	const purgeDetachedState = (root) => {
+		if (!root) return;
+		const visit = (n) => {
+			unhover(n);
+			unpress(n);
+			if (n instanceof Element) {
+				if (D.openPopovers?.delete(n)) n._popoverOpen = false;
+				if (D.openModals?.delete(n)) n._modal = false;
+				if (focused === n) focused = null;
+				if (fsElement === n) D.exitFullscreen();
+				for (const c of n.childNodes) visit(c);
+				if (n._shadow) for (const c of n._shadow.childNodes) visit(c);
+			}
+		};
+		visit(root);
+	};
 	const fireFullscreen = (target) => {
 		Promise.resolve().then(() => dispatch(target ?? doc, new g.Event("fullscreenchange", { bubbles: true })));
 	};
@@ -4936,13 +5368,14 @@
 		const work = frameWork;
 		inFrame = true;
 		for (const { cb, plugin } of q.values()) {
+			const prev = L.running;
 			L.running = plugin;
 			try {
 				cb(t);
 			} catch (err) {
 				L.reportError(err);
 			} finally {
-				L.running = undefined;
+				L.running = prev;
 			}
 		}
 		inFrame = false;
@@ -4962,7 +5395,7 @@
 	let inFrame = false;
 	g.requestAnimationFrame = (cb) => {
 		const id = rafSeq++;
-		rafQ.set(id, { cb, plugin: L.running ?? L.pluginFromStack() });
+		rafQ.set(id, { cb, plugin: L.currentPlugin() });
 		if (!inFrame) armFrame();
 		return id;
 	};
@@ -4995,7 +5428,7 @@
 		constructor(cb) {
 			this._cb = cb;
 			this._t = new Map();
-			this._plugin = L.pluginFromStack();
+			this._plugin = L.currentPlugin();
 		}
 		observe(el) {
 			touch();
@@ -5026,7 +5459,7 @@
 			}
 			if (entries.length)
 				try {
-					this._cb.call(this, entries, this);
+					runAs(this._plugin, () => this._cb.call(this, entries, this));
 				} catch (err) {
 					L.reportError(err);
 				}
@@ -5059,7 +5492,7 @@
 			this._margin = parseRootMargin(this.rootMargin);
 			const th = opts.threshold ?? 0;
 			this.thresholds = Array.isArray(th) ? th : [th];
-			this._plugin = L.pluginFromStack();
+			this._plugin = L.currentPlugin();
 		}
 		observe(el) {
 			touch();
@@ -5106,7 +5539,7 @@
 			}
 			if (entries.length)
 				try {
-					this._cb.call(this, entries, this);
+					runAs(this._plugin, () => this._cb.call(this, entries, this));
 				} catch (err) {
 					L.reportError(err);
 				}
@@ -5201,6 +5634,66 @@
 		for (const o of [...sizeObservers]) if (o._plugin === plugin) o.disconnect();
 		for (const [id, r] of rafQ) if (r.plugin === plugin) rafQ.delete(id);
 		const strip = (t) => {
+			if (t._onBy) {
+				for (const type of Object.keys(t._onBy)) {
+					const rec = t._onBy[type];
+					if (!rec?.stack || !dropStackPlugin(rec.stack, plugin)) continue;
+					const top = rec.stack.length ? rec.stack[rec.stack.length - 1] : null;
+					const nextFn = top ? top.val : rec.base;
+					const nextPlugin = top ? top.plugin : undefined;
+					if (!rec.stack.length) delete t._onBy[type];
+					(t._on ??= {})[type] = nextFn;
+					const ls = (t._ls ??= new Map());
+					if (nextFn) {
+						if (!t._onRec?.[type]) {
+							t._onRec ??= {};
+							const entry = {
+								cb(ev) {
+									const f = t._on?.[type];
+									if (typeof f === "function" && f.call(this, ev) === false) ev.preventDefault();
+								},
+								capture: false,
+								once: false,
+								passive: false,
+								plugin: nextPlugin,
+							};
+							t._onRec[type] = entry;
+							if (!ls.has(type)) ls.set(type, []);
+							ls.get(type).push(entry);
+						} else {
+							t._onRec[type].plugin = nextPlugin;
+						}
+						listensChanged();
+					} else if (t._onRec?.[type]) {
+						const arr = ls.get(type);
+						const idx = arr ? arr.indexOf(t._onRec[type]) : -1;
+						if (idx >= 0) {
+							arr[idx].removed = true;
+							arr.splice(idx, 1);
+							if (!arr.length) ls.delete(type);
+						}
+						delete t._onRec[type];
+						listensChanged();
+					}
+				}
+			}
+			if (t._on) {
+				for (const type of Object.keys(t._on)) {
+					if (t._onRec?.[type]?.plugin === plugin) {
+						t._on[type] = null;
+						const rec = t._onRec[type];
+						const arr = t._ls?.get(type);
+						const idx = arr ? arr.indexOf(rec) : -1;
+						if (idx >= 0) {
+							arr[idx].removed = true;
+							arr.splice(idx, 1);
+							if (!arr.length) t._ls.delete(type);
+						}
+						delete t._onRec[type];
+						listensChanged();
+					}
+				}
+			}
 			if (!t._ls) return;
 			for (const [type, arr] of t._ls) {
 				const keep = arr.filter((l) => l.plugin !== plugin);
@@ -5224,6 +5717,184 @@
 			strip(sr);
 			dropInTree(sr);
 		}
+		// Revert host-element mutations (inline styles, classes, attributes,
+		// text overrides, removed/moved host anchors) made by this plugin,
+		// preserving any remaining active plugin's entry underneath on the stack.
+		let hostReverted = false;
+		let movedDirty = false;
+		const revertHost = (el) => {
+			if (!el) return;
+			if (el._styleBy?.size) {
+				let styleReverted = false;
+				for (const [prop, rec] of [...el._styleBy]) {
+					if (!dropStackPlugin(rec.stack, plugin)) continue;
+					const nextVal = rec.stack.length ? rec.stack[rec.stack.length - 1].val : rec.base;
+					if (!rec.stack.length) el._styleBy.delete(prop);
+					if (nextVal && !el._style) el._style = new CSSStyleDeclaration(el);
+					if (el._style) {
+						el._style._own();
+						if (nextVal) el._style._m.set(prop, { value: nextVal.value, important: nextVal.important });
+						else el._style._m.delete(prop);
+					}
+					styleReverted = true;
+				}
+				if (styleReverted) {
+					el._styleSync = true;
+					const text = el._style?.cssText ?? "";
+					if (text) el._attrs.set("style", text);
+					else el._attrs.delete("style");
+					el._styleSync = false;
+					if (!el._styleBy.size) el._pluginStyle = false;
+					restyled.add(el);
+					styleGen++;
+					el._ovMemo = null;
+					hostReverted = true;
+				}
+			}
+			if (el._classBy?.size) {
+				const cur = (el._attrs.get("class") ?? "").split(/\s+/).filter(Boolean);
+				const hostCls = (el._hostAttrs?.get("class") ?? "").split(/\s+/).filter(Boolean);
+				let next = cur;
+				let clsReverted = false;
+				for (const [c, rec] of [...el._classBy]) {
+					if (!dropStackPlugin(rec.stack, plugin)) continue;
+					const want = rec.stack.length ? rec.stack[rec.stack.length - 1].val : (el._hostAttrs ? hostCls.includes(c) : rec.base);
+					if (!rec.stack.length) el._classBy.delete(c);
+					const has = next.includes(c);
+					if (want && !has) {
+						next.push(c);
+						clsReverted = true;
+					} else if (!want && has) {
+						next = next.filter((x) => x !== c);
+						clsReverted = true;
+					}
+				}
+				if (clsReverted) {
+					const joined = next.join(" ");
+					if (joined || el._hostAttrs?.has("class")) el._setAttr("class", joined);
+					else el._removeAttr("class");
+					el._ovMemo = null;
+					hostReverted = true;
+				}
+			}
+			if (el._attrBy?.size) {
+				for (const [k, rec] of [...el._attrBy]) {
+					if (!dropStackPlugin(rec.stack, plugin)) continue;
+					if (rec.stack.length) {
+						const top = rec.stack[rec.stack.length - 1].val;
+						if (top !== null) {
+							if (el._hostKey !== undefined) (el._pluginAttrs ??= new Set()).add(k);
+							el._setAttr(k, top);
+						} else {
+							el._pluginAttrs?.delete(k);
+							el._removeAttr(k);
+						}
+					} else {
+						el._attrBy.delete(k);
+						el._pluginAttrs?.delete(k);
+						if (el._hostAttrs?.has(k)) el._setAttr(k, el._hostAttrs.get(k));
+						else if (rec.base !== null) el._setAttr(k, rec.base);
+						else el._removeAttr(k);
+					}
+					el._ovMemo = null;
+					hostReverted = true;
+				}
+			}
+			if (el._textBy && dropStackPlugin(el._textBy.stack, plugin)) {
+				const prevRec = reconciling;
+				reconciling = true;
+				try {
+					if (el._textBy.stack.length) {
+						const top = el._textBy.stack[el._textBy.stack.length - 1].val;
+						for (const c of [...el.childNodes]) if (c instanceof Text && c !== el._hostText) el._detach(c);
+						if (el._hostText) {
+							el._hostText._data = top;
+							if (el._hostText.parentNode !== el) el.insertBefore(el._hostText, el.firstChild);
+						} else {
+							const t = new Text(top);
+							el.insertBefore(t, el.firstChild);
+						}
+						el._textTouched = true;
+					} else {
+						const baseText = el._hostTextVal ?? el._textBy.base ?? null;
+						el._textTouched = false;
+						el._textBy = undefined;
+						for (const c of [...el.childNodes]) if (c instanceof Text && c !== el._hostText) el._detach(c);
+						if (baseText !== null) {
+							if (!el._hostText) el._hostText = new Text(baseText);
+							else el._hostText._data = baseText;
+							if (el._hostText.parentNode !== el) el.insertBefore(el._hostText, el.firstChild);
+						}
+					}
+				} finally {
+					reconciling = prevRec;
+				}
+				el._ovMemo = null;
+				hostReverted = true;
+			}
+			if (el._removedBy?.length) {
+				const idx = el._removedBy.indexOf(plugin);
+				if (idx >= 0) {
+					el._removedBy.splice(idx, 1);
+					if (!el._removedBy.length) {
+						el._removedBy = null;
+						if (el._pluginRemoved) {
+							el._pluginRemoved = false;
+							if (!el.parentNode && el._hostParent?.isConnected) {
+								const prevRec = reconciling;
+								reconciling = true;
+								try {
+									el._hostParent.appendChild(el);
+								} finally {
+									reconciling = prevRec;
+								}
+							}
+							el._ovMemo = null;
+							hostReverted = true;
+						}
+					}
+				}
+			}
+			if (el._movedBy?.length && dropStackPlugin(el._movedBy, plugin)) {
+				movedDirty = true;
+				const prevRec = reconciling;
+				reconciling = true;
+				try {
+					const top = el._movedBy.length ? el._movedBy[el._movedBy.length - 1].val : null;
+					if (top && top.isConnected) {
+						if (el.parentNode !== top) top.appendChild(el);
+					} else {
+						el._pluginMoved = false;
+						el._movedBy = null;
+						if (el._hostParent?.isConnected && el.parentNode !== el._hostParent) {
+							el._hostParent.appendChild(el);
+						}
+					}
+				} finally {
+					reconciling = prevRec;
+				}
+				el._ovMemo = null;
+				hostReverted = true;
+			}
+		};
+		revertHost(html);
+		revertHost(body);
+		revertHost(wimp);
+		for (const el of hosts.values()) revertHost(el);
+		if (movedDirty) {
+			hasMovedHost = false;
+			for (const el of hosts.values()) {
+				if (el._pluginMoved) {
+					hasMovedHost = true;
+					break;
+				}
+			}
+		}
+		if (hostReverted) {
+			domGen++;
+			bumpHost();
+			cssChanged();
+		}
 		// Fonts and adoptedStyleSheets added by this plugin.
 		let fontsGone = false;
 		for (const f of [...fontSet])
@@ -5236,7 +5907,7 @@
 		if (doc._adopted?.length) {
 			const keep = doc._adopted.filter((s) => s?._by !== plugin);
 			if (keep.length !== doc._adopted.length) {
-				doc._adopted = keep;
+				doc._adopted = wrapAdopted(doc, keep);
 				sheetsGone = true;
 			}
 		}
@@ -5244,7 +5915,7 @@
 			if (!sr._adopted?.length) continue;
 			const keep = sr._adopted.filter((s) => s?._by !== plugin);
 			if (keep.length !== sr._adopted.length) {
-				sr._adopted = keep;
+				sr._adopted = wrapAdopted(sr, keep);
 				if (sr.isConnected) sheetsGone = true;
 			}
 		}
@@ -5318,6 +5989,7 @@
 			const scheme = tree.light ? "light" : "dark";
 			if (scheme !== D.colorScheme) {
 				D.colorScheme = scheme;
+				L.syncMuiThemePolarity?.(!!tree.light);
 				resized = true;
 			}
 			// `prefers-reduced-motion` follows the desktop, as the app does.
@@ -5383,6 +6055,7 @@
 					}
 					for (const [k] of prev) if (!next.has(k)) k === "class" ? classDiff(el, prev.get(k), "") : el._removeAttr(k);
 					el._hostAttrs = next;
+					noteHostVocab(next);
 					el._hostRaw = raw;
 					el._hostPid = pid;
 				}
@@ -5637,6 +6310,12 @@
 			return;
 		}
 		if (!el) el = /^key/.test(type) ? (focused ?? body) : body;
+		if (type === "pointermove" || type === "pointerup" || type === "pointercancel") {
+			const pid = Number(d.pointerId ?? 1);
+			const cap = pointerCaptures.get(pid);
+			if (cap && cap.isConnected) el = cap;
+			else if (cap) pointerCaptures.delete(pid);
+		}
 		if ((type === "input" || type === "change") && d.value !== undefined) {
 			const was = [el.checked, el.value];
 			if (d.checked !== undefined) el._checked = !!d.checked;
@@ -5694,6 +6373,14 @@
 		} else {
 			const ev = eventFor(type, d);
 			dispatch(el, ev);
+			if (type === "pointerup" || type === "pointercancel") {
+				const pid = Number(d.pointerId ?? 1);
+				const cap = pointerCaptures.get(pid);
+				if (cap) {
+					pointerCaptures.delete(pid);
+					dispatch(cap, new PointerEvent("lostpointercapture", { pointerId: pid, bubbles: true }));
+				}
+			}
 			// A right-click a listener cancelled, or stopped before TIDAL's
 			// root heard it: TIDAL's own menu does not open.
 			if (type === "contextmenu") return { cancelled: ev.defaultPrevented || (wimp.contains(el) && !ev._root) };
@@ -6395,11 +7082,11 @@
 		if (css.hover || crossings) ov.hover = true;
 		// A press held is wanted for `:active` rules.
 		if (css.active) ov.active = true;
-		// A `keydown` listener that hears a key before TIDAL's shortcuts do
-		// (on the document, bubbling) may stop it: one that captures on the
-		// window or the document, or any on `html` or `body`.
+		// Any `keydown` listener on window, document, html or body (capture or
+		// bubbling) requests key-first delivery so plugins like PlayerKeyScroller
+		// and NativeFullscreen receive keys before host shortcuts consume them.
 		const keyFirst = (n, any) => !!n._ls?.get("keydown")?.some((l) => any || l.capture) || (any && typeof n._on?.keydown === "function");
-		if (keyFirst(winTarget, false) || keyFirst(doc, false) || keyFirst(html, true) || keyFirst(body, true)) ov.keys_first = true;
+		if (keyFirst(winTarget, true) || keyFirst(doc, true) || keyFirst(html, true) || keyFirst(body, true)) ov.keys_first = true;
 		const measure = [];
 		if (askedRects) {
 			askedRects = false;
@@ -6530,6 +7217,23 @@
 		D.overlayPatches = (D.overlayPatches ?? 0) + 1;
 		return true;
 	};
+	const MAX_FLUSH_RETRIES = 5;
+	let flushFailures = 0;
+	const scheduleFlushRetry = () => {
+		flushFailures++;
+		if (flushFailures > MAX_FLUSH_RETRIES) {
+			dirty = false;
+			return;
+		}
+		dirty = true;
+		wholeDue = true;
+		if (!flushQueued) {
+			flushQueued = true;
+			const delay = 250 << Math.min(flushFailures - 1, 4);
+			L.internalTimeout(() => D.flush(), delay);
+		}
+	};
+	D.flushRetryState = () => ({ failures: flushFailures, max: MAX_FLUSH_RETRIES, queued: flushQueued, dirty });
 	D.flush = () => {
 		flushQueued = false;
 		if (!dirty) return;
@@ -6564,6 +7268,7 @@
 				if (sent) {
 					L.clearInternal(retry);
 					stylePatch.clear();
+					flushFailures = 0;
 					return;
 				}
 			}
@@ -6574,32 +7279,46 @@
 			try {
 				ov = build();
 			} catch (err) {
-				wholeDue = true;
 				L.clearInternal(retry);
 				L.reportError(err);
+				scheduleFlushRetry();
 				return;
 			}
 			L.clearInternal(retry);
 			try {
-				if (sendChanges(ov)) return;
+				if (sendChanges(ov)) {
+					flushFailures = 0;
+					return;
+				}
 			} catch (err) {
 				went = null;
 				L.reportError(err);
 			}
 			const t0 = L.stat ? Date.now() : 0;
-			const json = L.stringify(ov);
+			let json;
+			try {
+				json = L.stringify(ov);
+			} catch (err) {
+				L.reportError(err);
+				scheduleFlushRetry();
+				return;
+			}
 			if (L.stat) L.stat("overlay json", t0);
-			if (json === lastJson) return;
-			lastJson = json;
+			if (json === lastJson) {
+				flushFailures = 0;
+				return;
+			}
 			const t1 = L.stat ? Date.now() : 0;
 			went = null;
 			try {
 				// The JSON just made is what goes, not a second one of the same.
 				if (L.callOpJson("dom.overlay", json) === true) boxesPending = true;
+				lastJson = json;
 				went = wentOf(ov);
+				flushFailures = 0;
 			} catch (err) {
-				wholeDue = true;
 				L.reportError(err);
+				scheduleFlushRetry();
 			}
 			if (L.stat) L.stat(`overlay sent (~${Math.round(json.length / 1000)} kB)`, t1);
 		} finally {
@@ -6618,6 +7337,12 @@
 			if (was) L.stat("overlay build", t0);
 		};
 	}
+	D.flushNow = () => {
+		flushFailures = 0;
+		dirty = true;
+		wholeDue = true;
+		D.flush();
+	};
 	g.__luna_dom = (kind, json) => {
 		if (L.stat) {
 			const t0 = Date.now();
@@ -6638,6 +7363,7 @@
 				D.wakeFrames();
 				return handleEvent(arg) ?? null;
 			case "flush":
+				flushFailures = 0;
 				dirty = true;
 				wholeDue = true;
 				return void D.flush();
@@ -7637,7 +8363,7 @@
 		constructor(family, source, desc = {}) {
 			Object.assign(this, { family: String(family), source, status: "loaded", style: "normal", weight: "normal", display: "auto", ...desc });
 			this.loaded = Promise.resolve(this);
-			this._by = L.pluginFromStack?.();
+			this._by = L.currentPlugin?.();
 		}
 		load() {
 			return Promise.resolve(this);
@@ -7661,7 +8387,7 @@
 	const fonts = {
 		status: "loaded",
 		add: (f) => {
-			if (f && f._by === undefined) f._by = L.pluginFromStack?.();
+			if (f && f._by === undefined) f._by = L.currentPlugin?.();
 			fontSet.add(f);
 			markDirty();
 			return fonts;

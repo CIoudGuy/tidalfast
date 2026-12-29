@@ -1,28 +1,142 @@
-use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke};
+use egui::{
+    Align, Color32, CornerRadius, Frame, Id, Layout, Margin, RichText, Sense, Stroke, Vec2,
+};
 
 use crate::app::App;
 use crate::i18n::gettext;
 use crate::model::Action;
-use crate::theme;
-use crate::updates::DownloadState;
+use crate::theme::{self, Icon, Palette};
+use crate::updates::{DownloadStage, DownloadState};
 
-/// The releases the dialog lists for the offered `version`, newest first,
-/// from the last check's manifest.
-fn entries(version: &str) -> Vec<crate::whats_new::Entry> {
-    let Some((latest, notes)) = crate::updates::latest_notes() else {
-        return Vec::new();
-    };
-    if latest != version {
-        return Vec::new();
-    }
-    entries_for(
-        version,
-        &notes,
-        &crate::updates::latest_history(),
-        &crate::updates::running_version(),
-    )
+/// Formats a byte count cleanly in megabytes (e.g. `17.3 MB`).
+fn format_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
+/// Formats bytes/sec as `8.4 MB/s` or `420 KB/s`.
+fn format_speed(bps: f64) -> Option<String> {
+    if !bps.is_finite() || bps < 1024.0 {
+        return None;
+    }
+    if bps >= 1_000_000.0 {
+        Some(format!("{:.1} MB/s", bps / 1_000_000.0))
+    } else {
+        Some(format!("{:.0} KB/s", bps / 1_000.0))
+    }
+}
+
+/// Formats remaining seconds as `1s left`, `42s left`, or `2m 10s left`.
+fn format_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s left")
+    } else {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m left")
+        } else {
+            format!("{mins}m {rem}s left")
+        }
+    }
+}
+
+/// Secondary tonal button for footer actions (`Later`, `Cancel`).
+fn secondary_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    widget_type: egui::WidgetType,
+) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), theme::semibold(13.5), palette.text);
+    let pad = Vec2::new(16.0, 8.0);
+    let size = Vec2::new(galley.size().x + pad.x * 2.0, 36.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(widget_type, ui.is_enabled(), label));
+    if ui.is_rect_visible(rect) {
+        let fill = if response.hovered() {
+            super::release_notes::tonal_fill(palette, if palette.dark { 0.12 } else { 0.10 })
+        } else {
+            super::release_notes::tonal_fill(palette, if palette.dark { 0.07 } else { 0.06 })
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(18), fill);
+        ui.painter().galley(
+            egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            palette.text,
+        );
+    }
+    theme::focus_ring_radius(ui, &response, 20.0);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Muted verified-state green (never neon Tailwind green).
+fn verified_ink(palette: &Palette) -> Color32 {
+    if palette.dark {
+        Color32::from_rgb(104, 185, 132)
+    } else {
+        Color32::from_rgb(35, 122, 75)
+    }
+}
+
+/// Trust badge line with a verified checkmark icon.
+fn trust_line(ui: &mut egui::Ui, palette: &Palette, label: &str, sha_short: Option<&str>) {
+    let green = verified_ink(palette);
+    let resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            theme::paint_icon(ui, Icon::BadgeCheck, icon_rect, 14.0, green);
+            theme::text(ui, label, theme::medium(12.0), palette.secondary);
+        })
+        .response;
+    if let Some(sha) = sha_short {
+        resp.on_hover_text(format!("SHA-256: {sha}..."));
+    }
+}
+
+/// Custom sleek 6px rounded progress track with optional indeterminate pulse.
+fn progress_bar(ui: &mut egui::Ui, palette: &Palette, fraction: Option<f32>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let radius = CornerRadius::same(3);
+    let accent = super::release_notes::ui_accent(palette);
+    ui.painter().rect_filled(rect, radius, palette.surface);
+    match fraction {
+        Some(f) => {
+            let f = f.clamp(0.0, 1.0);
+            let fill_w = (rect.width() * f).max(if f > 0.0 { 6.0 } else { 0.0 });
+            if fill_w > 0.0 {
+                let fill_rect =
+                    egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+                ui.painter().rect_filled(fill_rect, radius, accent);
+            }
+        }
+        None => {
+            let t = (ui.input(|i| i.time) as f32 * 0.9) % 1.0;
+            let seg_w = (rect.width() * 0.28).max(36.0);
+            let travel = rect.width() + seg_w;
+            let left = (rect.left() - seg_w + travel * t).max(rect.left());
+            let right = (rect.left() - seg_w + travel * t + seg_w).min(rect.right());
+            if right > left {
+                let fill_rect = egui::Rect::from_min_max(
+                    egui::pos2(left, rect.top()),
+                    egui::pos2(right, rect.bottom()),
+                );
+                ui.painter().rect_filled(fill_rect, radius, accent);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
 fn entries_for(
     offered: &str,
     notes: &str,
@@ -41,211 +155,647 @@ fn entries_for(
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
+    let backdrop_id = Id::new("update-modal-backdrop");
+    let open_guard_id = Id::new("update-modal-open-frame");
+    let show_now = app.show_update && app.update.is_some();
+    let dim = crate::motion::progress(ctx, backdrop_id, show_now, crate::motion::tidal::BACKDROP);
+    let modal_order = egui::Order::Tooltip;
+
+    if dim > 0.0 {
+        egui::Area::new(backdrop_id)
+            .order(modal_order)
+            .fixed_pos(ctx.content_rect().min)
+            .fade_in(false)
+            .interactable(false)
+            .show(ctx, |ui| {
+                let alpha = if app.palette.dark { 204.0 } else { 80.0 };
+                ui.painter().rect_filled(
+                    ctx.content_rect(),
+                    0.0,
+                    Color32::from_black_alpha((alpha * dim).round() as u8),
+                );
+            });
+    }
+
     if !app.show_update {
+        ctx.data_mut(|d| {
+            d.remove::<u64>(open_guard_id);
+        });
         return;
     }
     let Some(release) = app.update.clone() else {
         app.show_update = false;
         return;
     };
-    let fill = app.palette.overlay;
-    let palette = super::dialogs::overlay_palette(&app.palette, fill);
+
+    let frame_nr = ctx.cumulative_frame_nr();
+    let newly_opened = ctx.data_mut(|d| match d.get_temp::<u64>(open_guard_id) {
+        Some(prev) if frame_nr <= prev.saturating_add(1) => {
+            d.insert_temp(open_guard_id, frame_nr);
+            false
+        }
+        _ => {
+            d.insert_temp(open_guard_id, frame_nr);
+            true
+        }
+    });
+
+    let shown = crate::motion::appear(
+        ctx,
+        Id::new("update-modal-open"),
+        crate::motion::tidal::DIALOG,
+    );
+    let scale = egui::lerp(crate::motion::tidal::DIALOG_SCALE..=1.0, shown);
+    let modal_id = Id::new("tidalfast-update");
+    let area = egui::Modal::default_area(modal_id)
+        .order(modal_order)
+        .fade_in(false);
+    let centre = ctx.content_rect().center().to_vec2();
+    ctx.set_transform_layer(
+        area.layer(),
+        egui::emath::TSTransform::new(centre * (1.0 - scale), scale),
+    );
+
+    let native = crate::native_theme::active();
+    let fill = if let Some(nt) = native.as_deref() {
+        let reg = nt.region(crate::native_theme::RegionKind::Menu);
+        if reg.has_fill {
+            crate::native_theme::resolve::composite_over(reg.fill, nt.palette.window)
+        } else {
+            nt.palette.overlay
+        }
+    } else {
+        app.palette.overlay
+    };
+    let modal_key = crate::luna::dom_anchors::keys::MODAL;
+    let effective_fill = if native.is_some() {
+        fill
+    } else {
+        super::plugin_dom::card_surface_fill(modal_key, fill, app.palette.window)
+    };
+    let palette = super::dialogs::overlay_palette(&app.palette, effective_fill);
+    let native_stroke = Stroke::new(1.0, palette.outline);
+    let native_corners = native.as_deref().map_or_else(
+        || CornerRadius::same(theme::RADIUS + 6),
+        |nt| CornerRadius::same(nt.corners.panel.clamp(0.0, 255.0).round() as u8),
+    );
+    let native_shadow = egui::epaint::Shadow {
+        offset: [0, 10],
+        blur: 40,
+        spread: 0,
+        color: palette.shadow,
+    };
+
     let locale = app.locale;
     let title = gettext(locale, "Update Tidalfast");
-    let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
-    let frame = Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, palette.outline))
-        .corner_radius(CornerRadius::same(theme::RADIUS + 4))
-        .inner_margin(Margin::same(24))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 10],
-            blur: 40,
-            spread: 0,
-            color: palette.shadow,
-        });
-    egui::Window::new(title.as_ref())
-        .id(egui::Id::new("tidalfast-update"))
-        .title_bar(false)
-        .resizable(false)
-        .auto_sized()
-        .frame(frame)
-        .default_width(560.0)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+    let installing = matches!(app.update_download, DownloadState::Installing);
+    let mut close = !installing && ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    let mut skip_requested = false;
+    let mut cancel_requested = false;
+
+    let offer = app
+        .update_offer
+        .as_ref()
+        .filter(|o| o.release.version == release.version)
+        .cloned();
+    let offer_channel = offer
+        .as_ref()
+        .map(|o| o.channel)
+        .unwrap_or_else(|| crate::whats_new::release_channel(&release.version));
+    let offer_date = offer
+        .as_ref()
+        .and_then(|o| crate::whats_new::display_date_long(&o.published_at));
+    let offer_size = offer.as_ref().and_then(|o| o.asset_size);
+    let offer_sha = offer.as_ref().and_then(|o| o.sha256_short.clone());
+    let has_part = app.has_resumable_update_part(&release.version);
+    let cached_notes = app.cached_update_notes(&release.version).to_vec();
+    let highlight_items = cached_notes
+        .first()
+        .map(|entry| crate::whats_new::highlights(&entry.blocks, 3))
+        .unwrap_or_default();
+
+    let card_width = 560.0_f32.min((ctx.content_rect().width() - 64.0).max(280.0));
+    let expand_id = Id::new(("update-changelog-open", &release.version));
+    let mut expanded = ctx.data(|d| d.get_temp::<bool>(expand_id)).unwrap_or(false);
+
+    let response = egui::Modal::new(modal_id)
+        .area(area)
+        .frame(Frame::NONE)
+        .backdrop_color(Color32::TRANSPARENT)
         .show(ctx, |ui| {
-            theme::apply_local(ui, &palette);
-            super::cursor::keep_arrow_around(ui);
-            super::cursor::keep_arrow(ctx, egui::Id::new("tidalfast-update").with("move"));
-            ui.set_width(560.0_f32.min((ctx.content_rect().width() - 64.0).max(240.0)));
-            theme::text(ui, title.as_ref(), theme::bold(24.0), palette.text);
-            ui.add_space(4.0);
-            theme::text(
-                ui,
-                format!(
-                    "{} → {}",
-                    crate::updates::running_version(),
-                    release.version
-                ),
-                theme::regular(14.0),
-                palette.secondary,
-            );
-            // The notes of every release from the running one up to the
-            // offered one, when this session's check read them.
-            let notes = entries(&release.version);
-            if !notes.is_empty() {
-                ui.add_space(12.0);
-                egui::ScrollArea::vertical()
-                    .max_height((ctx.content_rect().height() * 0.6).max(140.0))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        super::release_notes::show_entries(ui, &palette, &notes, true)
-                    });
-            }
-            ui.add_space(16.0);
-            let mut action = None;
-            let mut release_link = gettext(locale, "Release notes");
-            match &app.update_download {
-                DownloadState::Downloading { received, total } => {
-                    let checking = *total > 0 && received == total;
-                    theme::text(
+            let bg_slot = ui.painter().add(egui::Shape::Noop);
+            let card = Frame::new().inner_margin(Margin::same(22)).show(ui, |ui| {
+                theme::apply_local(ui, &palette);
+                super::cursor::keep_arrow_around(ui);
+                if shown < 1.0 {
+                    ui.multiply_opacity(shown);
+                }
+                ui.set_width(card_width);
+
+                // Header: Title + X close button
+                ui.horizontal(|ui| {
+                    theme::text(ui, title.as_ref(), theme::bold(20.0), palette.text);
+                    if !installing {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                            if resp.hovered() {
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(8), palette.surface);
+                            }
+                            theme::paint_icon(
+                                ui,
+                                Icon::X,
+                                rect,
+                                15.0,
+                                if resp.hovered() {
+                                    palette.text
+                                } else {
+                                    palette.secondary
+                                },
+                            );
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+                // Version transition pill + Channel pill + Date + Size
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    super::release_notes::version_pill(
                         ui,
-                        if checking {
-                            gettext(locale, "Checking download…")
-                        } else {
-                            gettext(locale, "Downloading update…")
-                        },
-                        theme::medium(14.0),
-                        palette.text,
+                        &palette,
+                        &format!(
+                            "{} -> {}",
+                            crate::updates::running_version(),
+                            release.version
+                        ),
+                        true,
                     );
-                    ui.add_space(8.0);
-                    if *total > 0 {
-                        ui.add(
-                            egui::ProgressBar::new(*received as f32 / *total as f32)
-                                .fill(palette.accent)
-                                .desired_height(6.0),
-                        );
-                        ui.add_space(6.0);
+                    super::release_notes::channel_pill(ui, &palette, offer_channel);
+                    let mut meta_parts = Vec::new();
+                    if let Some(date) = &offer_date {
+                        meta_parts.push(date.clone());
+                    }
+                    if let Some(size) = offer_size {
+                        meta_parts.push(format_mb(size));
+                    }
+                    if !meta_parts.is_empty() {
                         theme::text(
                             ui,
-                            // Translators: {received} and {total} are sizes in megabytes, such as 12.5.
-                            gettext(locale, "{received} of {total} MB")
-                                .replace(
-                                    "{received}",
-                                    &format!("{:.1}", *received as f64 / 1_000_000.0),
-                                )
-                                .replace("{total}", &format!("{:.1}", *total as f64 / 1_000_000.0)),
+                            meta_parts.join(" · "),
                             theme::regular(12.0),
                             palette.secondary,
                         );
-                    } else {
-                        theme::spinner(ui, 16.0, palette.accent);
                     }
+                });
+
+                // Inset WHAT'S NEW highlights card + collapsible full changelog
+                if !cached_notes.is_empty() {
+                    ui.add_space(14.0);
+                    Frame::new()
+                        .fill(super::release_notes::tonal_fill(
+                            &palette,
+                            if palette.dark { 0.045 } else { 0.04 },
+                        ))
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            ui.set_width((card_width - 28.0).max(200.0));
+                            theme::text(
+                                ui,
+                                "WHAT'S NEW",
+                                theme::semibold(10.5),
+                                palette.secondary,
+                            );
+                            ui.add_space(6.0);
+                            if !expanded {
+                                for item in &highlight_items {
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        let (dot, _) = ui.allocate_exact_size(
+                                            Vec2::new(14.0, 19.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot.left_center() + Vec2::new(4.0, 0.0),
+                                            2.4,
+                                            palette.secondary,
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(item)
+                                                    .font(theme::regular(13.0))
+                                                    .color(palette.text)
+                                                    .line_height(Some(19.0)),
+                                            )
+                                            .wrap()
+                                            .selectable(false),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            } else {
+                                let max_h = (ctx.content_rect().height() * 0.45).clamp(180.0, 360.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("update-notes-scroll", &release.version))
+                                    .max_height(max_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        if cached_notes.len() == 1 {
+                                            super::release_notes::show_blocks_compact(
+                                                ui,
+                                                &palette,
+                                                &cached_notes[0].blocks,
+                                            );
+                                        } else {
+                                            super::release_notes::show_entries(
+                                                ui,
+                                                &palette,
+                                                &cached_notes,
+                                                true,
+                                            );
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                            }
+
+                            ui.add_space(4.0);
+                            let (div, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 1.0),
+                                Sense::hover(),
+                            );
+                            ui.painter()
+                                .rect_filled(div, 0.0, palette.outline.gamma_multiply(0.55));
+                            ui.add_space(6.0);
+
+                            let toggle_label = if expanded {
+                                "Hide full changelog"
+                            } else {
+                                "Show full changelog"
+                            };
+                            let toggle = ui
+                                .horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (icon_rect, icon_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
+                                    let accent = super::release_notes::link_accent(&palette);
+                                    theme::paint_icon(
+                                        ui,
+                                        if expanded {
+                                            Icon::ChevronUp
+                                        } else {
+                                            Icon::ChevronDown
+                                        },
+                                        icon_rect,
+                                        13.0,
+                                        accent,
+                                    );
+                                    let label_resp = theme::link(
+                                        ui,
+                                        toggle_label,
+                                        theme::medium(12.5),
+                                        accent,
+                                    );
+                                    icon_resp.union(label_resp)
+                                })
+                                .inner
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if toggle.clicked() {
+                                expanded = !expanded;
+                                ctx.data_mut(|d| d.insert_temp(expand_id, expanded));
+                            }
+                        });
                 }
-                DownloadState::Ready(_) => {
-                    theme::text(
-                        ui,
-                        gettext(locale, "Ready to install"),
-                        theme::semibold(14.0),
-                        palette.text,
-                    );
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(gettext(
-                                locale,
-                                "Music playing on this computer will stop when Tidalfast restarts.",
-                            ))
-                            .font(theme::regular(14.0))
-                            .color(palette.secondary),
-                        )
-                        .wrap()
-                        .selectable(false),
-                    );
-                    action = Some((gettext(locale, "Restart to update"), Action::InstallUpdate));
-                }
-                DownloadState::Installing => {
-                    ui.horizontal(|ui| {
-                        theme::spinner(ui, 16.0, palette.accent);
-                        theme::text(
+
+                ui.add_space(16.0);
+                let mut primary_action: Option<(String, Action)> = None;
+                let mut fallback_github = false;
+
+                match &app.update_download {
+                    DownloadState::Downloading { received, total } => {
+                        let live = app.update_progress.as_ref();
+                        let stage = live.map_or(DownloadStage::Downloading, |p| p.stage);
+                        let stage_label = match stage {
+                            DownloadStage::Downloading => {
+                                if *total > 0 && received == total {
+                                    gettext(locale, "Checking download…").into_owned()
+                                } else {
+                                    gettext(locale, "Downloading update…").into_owned()
+                                }
+                            }
+                            DownloadStage::Verifying => "Verifying update…".to_owned(),
+                            DownloadStage::Extracting => "Preparing installer…".to_owned(),
+                        };
+                        let pct = (*total > 0)
+                            .then(|| ((*received as f64 / *total as f64) * 100.0).clamp(0.0, 100.0));
+
+                        ui.horizontal(|ui| {
+                            theme::text(ui, &stage_label, theme::medium(13.5), palette.text);
+                            if let Some(pct) = pct {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    theme::text(
+                                        ui,
+                                        format!("{pct:.0}%"),
+                                        theme::semibold(13.0),
+                                        super::release_notes::ui_accent(&palette),
+                                    );
+                                });
+                            }
+                        });
+                        ui.add_space(8.0);
+                        progress_bar(
                             ui,
-                            gettext(locale, "Preparing to restart…"),
-                            theme::regular(14.0),
-                            palette.text,
-                        );
-                    });
-                }
-                DownloadState::Idle | DownloadState::Failed(_) => {
-                    if let DownloadState::Failed(error) = &app.update_download {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(error)
-                                    .font(theme::regular(14.0))
-                                    .color(palette.danger),
-                            )
-                            .wrap()
-                            .selectable(false),
+                            &palette,
+                            (*total > 0).then(|| (*received as f32 / *total as f32).clamp(0.0, 1.0)),
                         );
                         ui.add_space(8.0);
-                    }
-                    match &app.update_support {
-                        None => {
-                            theme::spinner(ui, 16.0, palette.accent);
-                        }
-                        Some(Err(reason)) => {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(reason)
-                                        .font(theme::regular(14.0))
-                                        .color(palette.secondary),
-                                )
-                                .wrap()
-                                .selectable(false),
-                            );
-                            release_link = gettext(locale, "Download from GitHub");
-                        }
-                        Some(Ok(_)) => {
-                            action = Some((
-                                if matches!(app.update_download, DownloadState::Failed(_)) {
-                                    gettext(locale, "Retry download")
-                                } else {
-                                    gettext(locale, "Update now")
-                                },
-                                Action::DownloadUpdate,
+                        let mut stats = Vec::new();
+                        if *total > 0 {
+                            stats.push(format!(
+                                "{:.1} / {:.1} MB",
+                                *received as f64 / 1_000_000.0,
+                                *total as f64 / 1_000_000.0
                             ));
+                        }
+                        if let Some(speed) = live.and_then(|p| format_speed(p.speed_bps)) {
+                            stats.push(speed);
+                        }
+                        if let Some(eta) = live.and_then(|p| p.eta_secs)
+                            && stage == DownloadStage::Downloading
+                            && eta > 0
+                        {
+                            stats.push(format_eta(eta));
+                        }
+                        if !stats.is_empty() {
+                            theme::text(
+                                ui,
+                                stats.join(" · "),
+                                theme::regular(12.0),
+                                palette.secondary,
+                            );
+                            ui.add_space(6.0);
+                        }
+                        trust_line(ui, &palette, "Verified update", offer_sha.as_deref());
+                    }
+                    DownloadState::Ready(_) => {
+                        let green = verified_ink(&palette);
+                        Frame::new()
+                            .fill(super::release_notes::tonal_fill(
+                                &palette,
+                                if palette.dark { 0.055 } else { 0.045 },
+                            ))
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    theme::paint_icon(ui, Icon::CircleCheck, rect, 16.0, green);
+                                    theme::text(
+                                        ui,
+                                        gettext(locale, "Ready to install"),
+                                        theme::semibold(13.5),
+                                        palette.text,
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(gettext(
+                                            locale,
+                                            "Music playing on this computer will stop when Tidalfast restarts.",
+                                        ))
+                                        .font(theme::regular(12.5))
+                                        .color(palette.secondary),
+                                    )
+                                    .wrap()
+                                    .selectable(false),
+                                );
+                            });
+                        ui.add_space(8.0);
+                        trust_line(ui, &palette, "Verified update", offer_sha.as_deref());
+                        primary_action = Some((
+                            gettext(locale, "Restart to update").into_owned(),
+                            Action::InstallUpdate,
+                        ));
+                    }
+                    DownloadState::Installing => {
+                        ui.horizontal(|ui| {
+                            theme::spinner(ui, 16.0, super::release_notes::ui_accent(&palette));
+                            theme::text(
+                                ui,
+                                gettext(locale, "Preparing to restart…"),
+                                theme::medium(13.5),
+                                palette.text,
+                            );
+                        });
+                    }
+                    DownloadState::Idle | DownloadState::Failed(_) => {
+                        if let DownloadState::Failed(error) = &app.update_download {
+                            Frame::new()
+                                .fill(palette.overlay.lerp_to_gamma(palette.danger, 0.10))
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(16.0),
+                                            Sense::hover(),
+                                        );
+                                        theme::paint_icon(
+                                            ui,
+                                            Icon::CircleAlert,
+                                            rect,
+                                            16.0,
+                                            palette.danger,
+                                        );
+                                        ui.vertical(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(error)
+                                                        .font(theme::regular(13.0))
+                                                        .color(palette.danger),
+                                                )
+                                                .wrap()
+                                                .selectable(false),
+                                            );
+                                            if has_part {
+                                                ui.add_space(4.0);
+                                                theme::text(
+                                                    ui,
+                                                    "Partial download saved. Retrying will resume where it left off.",
+                                                    theme::regular(12.0),
+                                                    palette.secondary,
+                                                );
+                                            }
+                                        });
+                                    });
+                                });
+                            ui.add_space(10.0);
+                        }
+
+                        match &app.update_support {
+                            None => {
+                                ui.horizontal(|ui| {
+                                    theme::spinner(
+                                        ui,
+                                        14.0,
+                                        super::release_notes::ui_accent(&palette),
+                                    );
+                                    theme::text(
+                                        ui,
+                                        "Checking installation support...",
+                                        theme::regular(12.5),
+                                        palette.secondary,
+                                    );
+                                });
+                            }
+                            Some(Err(reason)) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(reason)
+                                            .font(theme::regular(13.0))
+                                            .color(palette.secondary),
+                                    )
+                                    .wrap()
+                                    .selectable(false),
+                                );
+                                fallback_github = true;
+                            }
+                            Some(Ok(_)) => {
+                                trust_line(ui, &palette, "Verified update", offer_sha.as_deref());
+                                if has_part && matches!(app.update_download, DownloadState::Idle) {
+                                    ui.add_space(4.0);
+                                    theme::text(
+                                        ui,
+                                        "Saved partial download will resume automatically.",
+                                        theme::regular(12.0),
+                                        palette.secondary,
+                                    );
+                                }
+                                primary_action = Some((
+                                    if matches!(app.update_download, DownloadState::Failed(_)) {
+                                        gettext(locale, "Retry download").into_owned()
+                                    } else {
+                                        gettext(locale, "Update now").into_owned()
+                                    },
+                                    Action::DownloadUpdate,
+                                ));
+                            }
                         }
                     }
                 }
-            }
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some((label, action)) = action
-                        && theme::pill_button(ui, &palette, &label, true).clicked()
-                    {
-                        app.actions.push(action);
+
+                ui.add_space(16.0);
+                // Footer controls
+                ui.horizontal(|ui| {
+                    match &app.update_download {
+                        DownloadState::Idle | DownloadState::Failed(_) => {
+                            if theme::link(
+                                ui,
+                                "Skip version",
+                                theme::medium(12.5),
+                                palette.secondary,
+                            )
+                            .clicked()
+                            {
+                                skip_requested = true;
+                            }
+                        }
+                        DownloadState::Downloading { .. } => {
+                            if secondary_button(
+                                ui,
+                                &palette,
+                                &gettext(locale, "Cancel"),
+                                egui::WidgetType::Button,
+                            )
+                            .clicked()
+                            {
+                                cancel_requested = true;
+                            }
+                        }
+                        DownloadState::Ready(_) | DownloadState::Installing => {}
                     }
-                    ui.add_space(8.0);
-                    if theme::link(
-                        ui,
-                        gettext(locale, "Later"),
-                        theme::medium(14.0),
-                        palette.secondary,
-                    )
-                    .clicked()
-                    {
-                        close = true;
-                    }
-                    ui.add_space(8.0);
-                    ui.add(egui::Hyperlink::from_label_and_url(
-                        RichText::new(release_link)
-                            .font(theme::medium(13.0))
-                            .color(palette.secondary),
-                        &release.url,
-                    ));
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if let Some((label, action)) = primary_action {
+                            if theme::pill_button(ui, &palette, &label, true).clicked() {
+                                app.actions.push(action);
+                            }
+                        } else if fallback_github
+                            && theme::pill_button(
+                                ui,
+                                &palette,
+                                &gettext(locale, "Download from GitHub"),
+                                true,
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(&release.url));
+                        }
+                        if !installing
+                            && secondary_button(
+                                ui,
+                                &palette,
+                                &gettext(locale, "Later"),
+                                egui::WidgetType::Link,
+                            )
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
                 });
             });
+
+            if let Some(nt) = native.as_deref() {
+                super::widgets::paint_native_region_into(
+                    ui,
+                    bg_slot,
+                    card.response.rect,
+                    native_corners,
+                    crate::native_theme::RegionKind::Menu,
+                    nt,
+                    fill,
+                    native_stroke,
+                    native_shadow,
+                );
+            } else {
+                super::plugin_dom::paint_card_into(
+                    ui,
+                    bg_slot,
+                    modal_key,
+                    card.response.rect,
+                    native_corners,
+                    fill,
+                    native_stroke,
+                    native_shadow,
+                );
+            }
         });
-    if close {
+
+    if !newly_opened && !installing && response.should_close() {
+        close = true;
+    }
+    if cancel_requested {
+        app.cancel_update_download();
+    }
+    if skip_requested {
+        app.skip_update_version(release.version);
+    } else if close {
         app.show_update = false;
     }
 }

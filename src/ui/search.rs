@@ -74,10 +74,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.painter().rect_filled(
         line,
         0.0,
-        if palette.dark {
+        if palette.tidal_dark() {
             egui::Color32::from_white_alpha(20)
         } else {
-            palette.outline
+            palette.hairline()
         },
     );
     ui.add_space(8.0);
@@ -88,6 +88,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // content.
         let mut drawn = false;
         for (key, position) in [
+            (crate::luna::dom_anchors::keys::SEARCH_HEAD, Position::After),
+            (
+                crate::luna::dom_anchors::keys::SEARCH_TOP,
+                Position::Prepend,
+            ),
+            (crate::luna::dom_anchors::keys::SEARCH_TOP, Position::Append),
             (crate::luna::dom_anchors::keys::PAGE, Position::Prepend),
             (crate::luna::dom_anchors::keys::PAGE, Position::Append),
             (
@@ -519,7 +525,7 @@ fn genre_card(app: &mut App, ui: &mut egui::Ui, genre: &crate::api::models::Sear
     let width = measure(&genre.title).max(measure(&go)) + 28.0;
     ui.add_space(8.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width, 66.0), Sense::click());
-    let fill = if palette.dark {
+    let fill = if palette.tidal_dark() {
         if response.hovered() {
             egui::Color32::from_white_alpha(36)
         } else {
@@ -530,7 +536,18 @@ fn genre_card(app: &mut App, ui: &mut egui::Ui, genre: &crate::api::models::Sear
     } else {
         palette.surface
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+    let native = crate::native_theme::active();
+    let radius = native.as_deref().map_or(CornerRadius::same(4), |nt| {
+        CornerRadius::same(nt.corners.card.clamp(0.0, 255.0).round() as u8)
+    });
+    ui.painter().rect_filled(rect, radius, fill);
+    if let Some(stroke) = native
+        .as_deref()
+        .and_then(crate::native_theme::paint::region_stroke)
+    {
+        ui.painter()
+            .rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+    }
     let left = rect.left() + 14.0;
     ui.painter().text(
         pos2(left, rect.top() + 24.0),
@@ -544,7 +561,7 @@ fn genre_card(app: &mut App, ui: &mut egui::Ui, genre: &crate::api::models::Sear
         egui::Align2::LEFT_CENTER,
         go.as_ref(),
         font,
-        if palette.dark {
+        if palette.tidal_dark() {
             egui::Color32::from_rgb(0xaf, 0xaf, 0xb6)
         } else {
             palette.secondary
@@ -972,7 +989,7 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
         return;
     }
     let palette = app.palette;
-    let secondary = if palette.dark {
+    let secondary = if palette.tidal_dark() {
         egui::Color32::from_rgb(0xaf, 0xaf, 0xb6)
     } else {
         palette.secondary
@@ -1002,7 +1019,7 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(8),
-            if palette.dark {
+            if palette.tidal_dark() {
                 egui::Color32::from_white_alpha(26)
             } else {
                 palette.surface_hover
@@ -1804,10 +1821,24 @@ pub fn dropdown(app: &mut App, ui: &egui::Ui, field: &egui::Response) {
         app.search.highlight = None;
     }
     let saved_palette = app.palette;
+    let native = crate::native_theme::active();
     let popover_key = crate::luna::dom_anchors::keys::SEARCH_POPOVER;
-    let native_fill = saved_palette.search_popup_bg();
-    let effective_fill =
-        super::plugin_dom::card_surface_fill(popover_key, native_fill, saved_palette.window);
+    let native_fill = native.as_deref().map_or_else(
+        || saved_palette.search_popup_bg(),
+        |nt| {
+            let reg = nt.region(crate::native_theme::RegionKind::Menu);
+            if reg.has_fill {
+                crate::native_theme::resolve::composite_over(reg.fill, nt.palette.window)
+            } else {
+                nt.palette.overlay
+            }
+        },
+    );
+    let effective_fill = if native.is_some() {
+        native_fill
+    } else {
+        super::plugin_dom::card_surface_fill(popover_key, native_fill, saved_palette.window)
+    };
     let palette = super::dialogs::overlay_palette(&saved_palette, effective_fill);
     app.palette = palette;
     let native_stroke = egui::Stroke::new(
@@ -1817,7 +1848,9 @@ pub fn dropdown(app: &mut App, ui: &egui::Ui, field: &egui::Response) {
             // TIDAL desktop's #2f2f2f edge on its #171717.
             .gamma_multiply(0.1),
     );
-    let native_corners = CornerRadius::same(12);
+    let native_corners = native.as_deref().map_or(CornerRadius::same(12), |nt| {
+        CornerRadius::same(nt.corners.popup.clamp(0.0, 255.0).round() as u8)
+    });
     let native_shadow = egui::Shadow {
         offset: [0, 8],
         blur: 24,
@@ -1884,16 +1917,30 @@ pub fn dropdown(app: &mut App, ui: &egui::Ui, field: &egui::Response) {
                             }
                         });
                 });
-            super::plugin_dom::paint_card_into(
-                ui,
-                bg_slot,
-                popover_key,
-                card.response.rect,
-                native_corners,
-                native_fill,
-                native_stroke,
-                native_shadow,
-            );
+            if let Some(nt) = native.as_deref() {
+                super::widgets::paint_native_region_into(
+                    ui,
+                    bg_slot,
+                    card.response.rect,
+                    native_corners,
+                    crate::native_theme::RegionKind::Menu,
+                    nt,
+                    native_fill,
+                    native_stroke,
+                    native_shadow,
+                );
+            } else {
+                super::plugin_dom::paint_card_into(
+                    ui,
+                    bg_slot,
+                    popover_key,
+                    card.response.rect,
+                    native_corners,
+                    native_fill,
+                    native_stroke,
+                    native_shadow,
+                );
+            }
         });
     app.palette = saved_palette;
     super::plugin_dom::search_popover(area.response.rect);

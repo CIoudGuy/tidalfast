@@ -55,11 +55,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if !visible(ui.ctx()) || super::plugin_dom::hidden(crate::luna::dom_anchors::keys::BAR) {
         return;
     }
+    let native = crate::native_theme::active();
     let bar_open = !super::now_playing::open(app);
     // Now Playing paints over a dark backdrop even in Light mode (unless a
     // theme explicitly lightens it), so keep the title bar text and menu icon
     // on the dark palette while it is open.
+    let native_light_np = native
+        .as_deref()
+        .is_some_and(|nt| nt.override_now_playing_bg && !nt.dark);
     let bar_palette = if !bar_open
+        && !native_light_np
         && (app.palette.dark || !super::plugin_dom::now_playing_is_light_themed(ui.ctx()))
     {
         Palette::dark()
@@ -67,15 +72,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.palette
     };
     let menu_palette = app.palette;
-    let backdrop = bar_open
+    let backdrop = (native.is_none() && bar_open)
         .then(|| super::plugin_dom::backdrop_fill(crate::luna::dom_anchors::keys::BAR))
         .flatten()
         .and_then(|(backdrop, own)| {
             let own = own.unwrap_or(egui::Color32::TRANSPARENT);
             (own.a() < 255).then_some((backdrop, own))
         });
+    let native_titlebar_region = native.as_deref().is_some_and(|nt| {
+        let reg = nt.region(crate::native_theme::RegionKind::Titlebar);
+        reg.has_fill || reg.has_glass()
+    });
     let bar_fill = if backdrop.is_some() || !bar_open {
         egui::Color32::TRANSPARENT
+    } else if let Some(nt) = native.as_deref() {
+        if native_titlebar_region || nt.has_canvas_bg() {
+            egui::Color32::TRANSPARENT
+        } else {
+            bar_palette.window
+        }
     } else {
         super::plugin_dom::surface(crate::luna::dom_anchors::keys::BAR, bar_palette.window)
     };
@@ -89,7 +104,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let rect = ui.max_rect();
             super::plugin_dom::note(|f| f.shell.bar = super::plugin_dom::rect(rect));
             if bar_open {
-                if let Some((backdrop, own)) = &backdrop {
+                if let Some(nt) = native.as_deref() {
+                    if native_titlebar_region {
+                        crate::native_theme::paint::paint_region_bg(
+                            ui,
+                            rect,
+                            egui::CornerRadius::ZERO,
+                            crate::native_theme::RegionKind::Titlebar,
+                            nt,
+                        );
+                    }
+                } else if let Some((backdrop, own)) = &backdrop {
                     super::backdrop::paint(ui.painter(), rect, egui::CornerRadius::ZERO, backdrop);
                     if own.a() > 0 {
                         ui.painter()

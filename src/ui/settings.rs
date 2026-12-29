@@ -235,14 +235,22 @@ fn card_with_gap(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     note(SettingsPage::card);
+    let native = crate::native_theme::active();
     let card_key = super::plugin_dom::current_settings_card_key();
-    let themed_card = card_key
-        .as_deref()
-        .filter(|k| super::plugin_dom::anchor_look(k).is_some_and(|l| l.paints_box()));
+    let themed_card = if native.is_some() {
+        None
+    } else {
+        card_key
+            .as_deref()
+            .filter(|k| super::plugin_dom::anchor_look(k).is_some_and(|l| l.paints_box()))
+    };
     let stroke = Stroke::new(1.0, widgets::setting_card_line(palette));
-    let corners = CornerRadius::same(16);
-    let bg_slot = themed_card.map(|_| ui.painter().add(egui::Shape::Noop));
-    let frame = if themed_card.is_some() {
+    let corners = native.as_deref().map_or(CornerRadius::same(16), |nt| {
+        CornerRadius::same(nt.corners.card.clamp(0.0, 255.0).round() as u8)
+    });
+    let bg_slot =
+        (native.is_some() || themed_card.is_some()).then(|| ui.painter().add(egui::Shape::Noop));
+    let frame = if bg_slot.is_some() {
         Frame::new().fill(Color32::TRANSPARENT).stroke(Stroke::NONE)
     } else {
         Frame::new().fill(fill).stroke(stroke)
@@ -260,7 +268,19 @@ fn card_with_gap(
         })
         .response
         .rect;
-    if let (Some(slot), Some(key)) = (bg_slot, themed_card) {
+    if let (Some(slot), Some(nt)) = (bg_slot, native.as_deref()) {
+        widgets::paint_native_region_into(
+            ui,
+            slot,
+            card,
+            corners,
+            crate::native_theme::RegionKind::Cards,
+            nt,
+            fill,
+            stroke,
+            egui::epaint::Shadow::NONE,
+        );
+    } else if let (Some(slot), Some(key)) = (bg_slot, themed_card) {
         super::plugin_dom::paint_card_into(
             ui,
             slot,
@@ -373,7 +393,19 @@ fn settings_icon_button(
                 crate::motion::tidal::HOVER,
             )
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        let native = crate::native_theme::active();
+        let radius = native.as_deref().map_or(CornerRadius::same(8), |nt| {
+            CornerRadius::same(nt.corners.button.clamp(0.0, 255.0).round() as u8)
+        });
+        ui.painter().rect_filled(rect, radius, fill);
+        if !active
+            && let Some(stroke) = native
+                .as_deref()
+                .and_then(crate::native_theme::paint::region_stroke)
+        {
+            ui.painter()
+                .rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+        }
         ui.painter().galley(words_rect.min, galley, color);
         if let Some(icon) = icon {
             let icon_cx = if icon_right {
@@ -1954,11 +1986,13 @@ fn paint_radio_dot(
         painter.circle_filled(center, 11.0, dot_color.gamma_multiply(0.20));
         painter.circle_filled(center, 5.0, dot_color);
     } else {
-        let (halo, dot) = if palette.dark {
+        let (halo, dot) = if palette.tidal_dark() {
             (
                 Color32::from_white_alpha(15),
                 Color32::from_rgb(0x6e, 0x6e, 0x76),
             )
+        } else if palette.dark {
+            (palette.text.gamma_multiply(0.08), palette.dim)
         } else {
             (Color32::from_black_alpha(15), palette.dim)
         };
@@ -2027,7 +2061,7 @@ fn draw_account_tab(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsState<
                     }
                 });
             });
-            if palette.tidal_dark() {
+            if palette.dark {
                 let inner = egui::Rect::from_min_max(
                     egui::pos2(
                         ui.max_rect().left() - (widgets::SETTING_CARD_MARGIN_X - 1.0),
@@ -2046,12 +2080,23 @@ fn draw_account_tab(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsState<
                     .and_then(|h| h.background_color.as_deref())
                     .and_then(crate::api::tidal::studio::parse_hex_rgb)
                     .map(|(r, g, b)| (r.max(150), g.max(140), b.max(145)))
-                    .unwrap_or((195, 180, 185));
-                let tint = Color32::from_rgba_unmultiplied(r, g, b, 48);
+                    .unwrap_or_else(|| {
+                        if palette.tidal_dark() {
+                            (195, 180, 185)
+                        } else {
+                            let [ar, ag, ab, _] = palette.accent.to_srgba_unmultiplied();
+                            (ar, ag, ab)
+                        }
+                    });
+                let alpha = if palette.tidal_dark() { 48 } else { 32 };
+                let tint = Color32::from_rgba_unmultiplied(r, g, b, alpha);
+                let glow_r = crate::native_theme::active().map_or(15u8, |nt| {
+                    (nt.corners.card.clamp(0.0, 255.0).round() as u8).saturating_sub(1)
+                });
                 ui.painter().set(
                     glow_slot,
                     egui::Shape::Rect(
-                        egui::epaint::RectShape::filled(inner, CornerRadius::same(15), tint)
+                        egui::epaint::RectShape::filled(inner, CornerRadius::same(glow_r), tint)
                             .with_texture(
                                 tex.id(),
                                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
@@ -2278,10 +2323,22 @@ fn draw_audio_quality_section(
         let glow_tex = quality_glow_texture(ui.ctx());
         let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
         note(SettingsPage::card);
-        let card_rect = Frame::new()
-            .fill(widgets::setting_card_fill(&palette))
-            .stroke(Stroke::new(1.0, widgets::setting_card_line(&palette)))
-            .corner_radius(CornerRadius::same(16))
+        let native = crate::native_theme::active();
+        let card_r = native
+            .as_deref()
+            .map_or(16u8, |nt| nt.corners.card.clamp(0.0, 255.0).round() as u8);
+        let inner_r = card_r.saturating_sub(1);
+        let card_corners = CornerRadius::same(card_r);
+        let card_fill = widgets::setting_card_fill(&palette);
+        let card_stroke = Stroke::new(1.0, widgets::setting_card_line(&palette));
+        let bg_slot = native.as_ref().map(|_| ui.painter().add(egui::Shape::Noop));
+        let card_frame = if bg_slot.is_some() {
+            Frame::new().fill(Color32::TRANSPARENT).stroke(Stroke::NONE)
+        } else {
+            Frame::new().fill(card_fill).stroke(card_stroke)
+        };
+        let card_rect = card_frame
+            .corner_radius(card_corners)
             .inner_margin(Margin::ZERO)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2329,10 +2386,10 @@ fn draw_audio_quality_section(
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     let corners = CornerRadius {
-                        nw: if is_first { 15 } else { 0 },
-                        ne: if is_first { 15 } else { 0 },
-                        sw: if is_last { 15 } else { 0 },
-                        se: if is_last { 15 } else { 0 },
+                        nw: if is_first { inner_r } else { 0 },
+                        ne: if is_first { inner_r } else { 0 },
+                        sw: if is_last { inner_r } else { 0 },
+                        se: if is_last { inner_r } else { 0 },
                     };
                     let circle = egui::Rect::from_center_size(
                         egui::pos2(row_rect.left() + 28.0, row_rect.center().y),
@@ -2361,10 +2418,10 @@ fn draw_audio_quality_section(
                                     .with_texture(glow_tex.id(), uv),
                             );
                         } else if response.hovered() {
-                            let hover_bg = if palette.dark {
+                            let hover_bg = if palette.tidal_dark() {
                                 Color32::from_white_alpha(8)
                             } else {
-                                palette.surface.gamma_multiply(0.55)
+                                palette.surface_hover.gamma_multiply(0.55)
                             };
                             painter.rect_filled(row_rect, corners, hover_bg);
                         }
@@ -2486,6 +2543,19 @@ fn draw_audio_quality_section(
             })
             .response
             .rect;
+        if let (Some(slot), Some(nt)) = (bg_slot, native.as_deref()) {
+            widgets::paint_native_region_into(
+                ui,
+                slot,
+                card_rect,
+                card_corners,
+                crate::native_theme::RegionKind::Cards,
+                nt,
+                card_fill,
+                card_stroke,
+                egui::epaint::Shadow::NONE,
+            );
+        }
         let noted = super::plugin_dom::rect(card_rect);
         note(|s| s.card_rect(noted));
         ui.add_space(if extras_any { 16.0 } else { 40.0 });
@@ -2852,6 +2922,7 @@ fn draw_appearance_section(app: &mut App, ui: &mut egui::Ui, state: &mut Setting
                 "Follow system uses your desktop's light or dark appearance.",
             ),
         ),
+        RowText::new("App theme", "Built-in and custom visual themes."),
         RowText::new(
             accent_from_art.clone(),
             gettext(
@@ -2936,13 +3007,113 @@ fn draw_appearance_section(app: &mut App, ui: &mut egui::Ui, state: &mut Setting
                 });
             },
         );
+        filtered_row_sized(
+            ui,
+            &palette,
+            needle,
+            &appearance,
+            &appearance_rows[1],
+            436.0,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let active_id = app.settings.native_theme.as_deref();
+                    let default_id = crate::native_theme::presets::DEFAULT_ID;
+                    let is_default = active_id.is_none() || active_id == Some(default_id);
+                    let selected_name = active_id
+                        .and_then(|id| app.native_themes.find(id))
+                        .map(|t| t.name.as_str())
+                        .unwrap_or("Default")
+                        .to_string();
+                    let swatch_r = crate::native_theme::active()
+                        .map_or(CornerRadius::same(5), |nt| {
+                            CornerRadius::same(nt.corners.button.clamp(0.0, 5.0).round() as u8)
+                        });
+                    let (swatch, _) =
+                        ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+                    if ui.is_rect_visible(swatch) {
+                        ui.painter().rect_filled(swatch, swatch_r, palette.window);
+                        let accent_half = egui::Rect::from_min_max(
+                            egui::pos2(swatch.center().x, swatch.top()),
+                            swatch.max,
+                        );
+                        ui.painter().rect_filled(
+                            accent_half,
+                            CornerRadius {
+                                nw: 0,
+                                ne: swatch_r.ne,
+                                sw: 0,
+                                se: swatch_r.se,
+                            },
+                            palette.accent,
+                        );
+                        ui.painter().rect_stroke(
+                            swatch,
+                            swatch_r,
+                            Stroke::new(1.0, palette.outline),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let mut next_theme: Option<Option<String>> = None;
+                    widgets::tidal_combo_style(ui, &palette);
+                    let combo_w = 160.0_f32.min((ui.available_width() - 230.0).max(110.0));
+                    let response = egui::ComboBox::from_id_salt("appearance_native_theme")
+                        .icon(widgets::combo_chevron)
+                        .selected_text(&selected_name)
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(is_default, "Default").clicked() {
+                                next_theme = Some(None);
+                            }
+                            for preset in crate::native_theme::NativeThemeStore::all_builtins() {
+                                if preset.id == default_id {
+                                    continue;
+                                }
+                                let sel = active_id == Some(preset.id.as_str());
+                                if ui.selectable_label(sel, &preset.name).clicked() {
+                                    next_theme = Some(Some(preset.id.clone()));
+                                }
+                            }
+                            let custom = app.native_themes.all_custom();
+                            if !custom.is_empty() {
+                                ui.separator();
+                                for theme in custom {
+                                    let sel = active_id == Some(theme.id.as_str());
+                                    if ui.selectable_label(sel, &theme.name).clicked() {
+                                        next_theme = Some(Some(theme.id.clone()));
+                                    }
+                                }
+                            }
+                        });
+                    if let Some(choice) = next_theme {
+                        app.actions.push(Action::SetNativeTheme(choice));
+                    }
+                    note_select(&response.response);
+                    response.response.widget_info(|| {
+                        let mut info = egui::WidgetInfo::labeled(
+                            egui::WidgetType::ComboBox,
+                            ui.is_enabled(),
+                            "App theme",
+                        );
+                        info.current_text_value = Some(selected_name.clone());
+                        info
+                    });
+                    if settings_button(ui, &palette, "Customize").clicked() {
+                        app.actions.push(Action::OpenThemeStudio(None));
+                    }
+                    if settings_button(ui, &palette, "Browse themes").clicked() {
+                        app.actions.push(Action::Open(Page::Plugins));
+                    }
+                });
+            },
+        );
         if cfg!(target_os = "macos") {
             filtered_row(
                 ui,
                 &palette,
                 needle,
                 &appearance,
-                &appearance_rows[1],
+                &appearance_rows[2],
                 |ui| {
                     if widgets::switch(
                         ui,
@@ -2962,7 +3133,7 @@ fn draw_appearance_section(app: &mut App, ui: &mut egui::Ui, state: &mut Setting
             &palette,
             needle,
             &appearance,
-            &appearance_rows[2],
+            &appearance_rows[3],
             |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -2993,7 +3164,7 @@ fn draw_appearance_section(app: &mut App, ui: &mut egui::Ui, state: &mut Setting
                 &palette,
                 needle,
                 &appearance,
-                &appearance_rows[3],
+                &appearance_rows[4],
                 |ui| {
                     let mut custom = app.settings.custom_titlebar;
                     if widgets::switch(ui, &palette, &custom_titlebar, &mut custom).changed() {
@@ -3007,7 +3178,7 @@ fn draw_appearance_section(app: &mut App, ui: &mut egui::Ui, state: &mut Setting
             &palette,
             needle,
             &appearance,
-            &appearance_rows[4],
+            &appearance_rows[5],
             |ui| {
                 if widgets::switch(
                     ui,
@@ -4068,6 +4239,18 @@ fn draw_about_tab(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsState<'_
     if section_matches(needle, &updates, &updates_rows) {
         state.any_visible = true;
         section(ui, &palette, &updates, |ui| {
+            // Inline live update status strip with direct CTA.
+            if needle.is_empty() {
+                draw_update_status_strip(app, ui, &palette, locale);
+                ui.add_space(12.0);
+                let y = ui.cursor().top();
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    y,
+                    Stroke::new(1.0, widgets::setting_card_line(&palette)),
+                );
+                ui.add_space(10.0);
+            }
             filtered_row(ui, &palette, needle, &updates, &updates_rows[0], |ui| {
                 if widgets::switch(
                     ui,
@@ -4164,6 +4347,245 @@ fn draw_about_tab(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsState<'_
                     );
                 });
         });
+    }
+}
+
+fn format_checked_ago(instant: std::time::Instant) -> String {
+    let secs = instant.elapsed().as_secs();
+    if secs < 60 {
+        "Checked just now".to_owned()
+    } else if secs < 3600 {
+        format!("Checked {}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("Checked {}h ago", secs / 3600)
+    } else {
+        format!("Checked {}d ago", secs / 86_400)
+    }
+}
+
+fn draw_update_status_strip(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    locale: crate::i18n::Locale,
+) {
+    use crate::updates::DownloadState;
+
+    let green = if palette.dark {
+        Color32::from_rgb(104, 185, 132)
+    } else {
+        Color32::from_rgb(35, 122, 75)
+    };
+    let status_accent = super::release_notes::ui_accent(palette);
+    let mut cancel_download = false;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        if app.update_checking {
+            theme::spinner(ui, 15.0, status_accent);
+            theme::text(
+                ui,
+                gettext(locale, "Checking…"),
+                theme::medium(13.5),
+                palette.text,
+            );
+            return;
+        }
+
+        if !crate::updates::SELF_UPDATE_ENABLED {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+            theme::paint_icon(ui, Icon::Info, rect, 15.0, palette.secondary);
+            theme::text(
+                ui,
+                crate::updates::NO_UPDATE_CHANNEL,
+                theme::regular(13.0),
+                palette.secondary,
+            );
+            return;
+        }
+
+        if let Some(Err(reason)) = &app.update_support {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+            theme::paint_icon(ui, Icon::Info, rect, 15.0, palette.secondary);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(reason)
+                        .font(theme::regular(13.0))
+                        .color(palette.secondary),
+                )
+                .wrap()
+                .selectable(false),
+            );
+            return;
+        }
+
+        match &app.update_download {
+            DownloadState::Downloading { received, total } => {
+                theme::spinner(ui, 15.0, status_accent);
+                let mut label = if *total > 0 {
+                    let pct = ((*received as f64 / *total as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("Downloading update ({pct:.0}%)")
+                } else {
+                    gettext(locale, "Downloading update…").into_owned()
+                };
+                if let Some(live) = &app.update_progress
+                    && live.speed_bps >= 1024.0
+                {
+                    let speed = if live.speed_bps >= 1_000_000.0 {
+                        format!("{:.1} MB/s", live.speed_bps / 1_000_000.0)
+                    } else {
+                        format!("{:.0} KB/s", live.speed_bps / 1_000.0)
+                    };
+                    label.push_str(&format!(" · {speed}"));
+                }
+                theme::text(ui, label, theme::medium(13.5), palette.text);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if settings_button(ui, palette, &gettext(locale, "Cancel")).clicked() {
+                        cancel_download = true;
+                    }
+                    if settings_button(ui, palette, "Details").clicked() {
+                        app.actions.push(Action::ShowUpdate);
+                    }
+                });
+            }
+            DownloadState::Ready(prepared) => {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                theme::paint_icon(ui, Icon::CircleCheck, rect, 16.0, green);
+                theme::text(
+                    ui,
+                    format!("Update ready (v{})", prepared.version()),
+                    theme::semibold(13.5),
+                    palette.text,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if settings_icon_button(
+                        ui,
+                        palette,
+                        Some(Icon::Refresh),
+                        false,
+                        &gettext(locale, "Restart to update"),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        app.actions.push(Action::InstallUpdate);
+                    }
+                });
+            }
+            DownloadState::Installing => {
+                theme::spinner(ui, 15.0, status_accent);
+                theme::text(
+                    ui,
+                    gettext(locale, "Preparing to restart…"),
+                    theme::medium(13.5),
+                    palette.text,
+                );
+            }
+            DownloadState::Failed(_) => {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                theme::paint_icon(ui, Icon::CircleAlert, rect, 16.0, palette.danger);
+                theme::text(
+                    ui,
+                    "Update download failed",
+                    theme::medium(13.5),
+                    palette.danger,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if settings_icon_button(
+                        ui,
+                        palette,
+                        Some(Icon::Download),
+                        false,
+                        &gettext(locale, "Retry download"),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        app.actions.push(Action::DownloadUpdate);
+                    }
+                    if settings_button(ui, palette, "Details").clicked() {
+                        app.actions.push(Action::ShowUpdate);
+                    }
+                });
+            }
+            DownloadState::Idle => {
+                if let Some(release) = &app.update {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                    theme::paint_icon(ui, Icon::Download, rect, 16.0, status_accent);
+                    let status = if app.is_update_skipped(&release.version) {
+                        format!("v{} available (skipped)", release.version)
+                    } else {
+                        format!("v{} available", release.version)
+                    };
+                    theme::text(ui, status, theme::semibold(13.5), palette.text);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if settings_icon_button(
+                            ui,
+                            palette,
+                            Some(Icon::Download),
+                            false,
+                            &gettext(locale, "Update now"),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            app.actions.push(Action::ShowUpdate);
+                        }
+                    });
+                } else if app.update_last_error.is_some() {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                    theme::paint_icon(ui, Icon::CircleAlert, rect, 16.0, palette.danger);
+                    theme::text(
+                        ui,
+                        "Couldn't reach the update server",
+                        theme::regular(13.0),
+                        palette.danger,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if settings_icon_button(
+                            ui,
+                            palette,
+                            Some(Icon::Refresh),
+                            false,
+                            &gettext(locale, "Check for updates"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            app.actions.push(Action::CheckForUpdates);
+                        }
+                    });
+                } else {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                    theme::paint_icon(ui, Icon::CircleCheck, rect, 15.0, green);
+                    let mut text = "Up to date".to_owned();
+                    if let Some(checked_at) = app.last_update_checked_at {
+                        text.push_str(&format!(" · {}", format_checked_ago(checked_at)));
+                    }
+                    theme::text(ui, text, theme::regular(13.0), palette.secondary);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if settings_icon_button(
+                            ui,
+                            palette,
+                            Some(Icon::Refresh),
+                            false,
+                            &gettext(locale, "Check for updates"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            app.actions.push(Action::CheckForUpdates);
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    if cancel_download {
+        app.cancel_update_download();
     }
 }
 

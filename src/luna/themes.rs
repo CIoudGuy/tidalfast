@@ -3,8 +3,155 @@
 //! does not name itself.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
+
+/// Whether TidaLuna CSS themes are handled by the pure-Rust Native Theme Engine
+/// instead of being injected as `<style data-luna-theme>` tags into QuickJS.
+/// Defaults to `true` in production builds and `false` in unit tests so legacy
+/// QuickJS cascade tests continue exercising `<style data-luna-theme>` directly
+/// while Wave 2E tests can explicitly test both modes.
+static NATIVE_THEME_MODE: AtomicBool = AtomicBool::new(cfg!(not(test)));
+
+/// Enable or disable Native Theme mode for Luna theme handling.
+pub fn set_native_theme_mode(enabled: bool) {
+    NATIVE_THEME_MODE.store(enabled, Ordering::Release);
+}
+
+/// Whether TidaLuna themes are decoupled from QuickJS `<style data-luna-theme>`.
+pub fn native_theme_mode() -> bool {
+    NATIVE_THEME_MODE.load(Ordering::Acquire)
+}
+
+/// Cached applied CSS (base + colourway + `@import`s) and metadata for an
+/// installed TidaLuna theme, shared with `NativeTheme` migration and UI import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedThemeCss {
+    pub url: String,
+    pub identity: String,
+    pub css: String,
+    pub name: Option<String>,
+    pub author: Option<String>,
+    pub enabled: bool,
+    /// `true` when triggered by an explicit user install/apply action,
+    /// `false` when produced by a startup background fetch.
+    pub user_initiated: bool,
+}
+
+#[derive(Default)]
+struct ThemeCssCache {
+    entries: Vec<CachedThemeCss>,
+    pending_import: Option<CachedThemeCss>,
+    user_initiated: HashSet<String>,
+    synced: bool,
+}
+
+fn theme_css_cache() -> &'static Mutex<ThemeCssCache> {
+    static CACHE: OnceLock<Mutex<ThemeCssCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ThemeCssCache::default()))
+}
+
+/// Refresh the shared cache of installed TidaLuna theme CSS from `themes`.
+pub(crate) fn sync_cached_themes(
+    themes: &Map<String, Value>,
+    manifest: impl Fn(&str) -> (Option<String>, Option<String>),
+) {
+    let entries: Vec<CachedThemeCss> = themes
+        .iter()
+        .filter_map(|(url, t)| {
+            let css = applied_css(t)?;
+            let (name, author) = t["css"].as_str().map(&manifest).unwrap_or((None, None));
+            Some(CachedThemeCss {
+                url: url.clone(),
+                identity: identity(url),
+                css,
+                name,
+                author,
+                enabled: t["enabled"].as_bool().unwrap_or(false),
+                user_initiated: false,
+            })
+        })
+        .collect();
+    if let Ok(mut cache) = theme_css_cache().lock() {
+        cache.entries = entries;
+        cache.synced = true;
+    }
+}
+
+/// Whether `start_extras()` has synced installed themes into the cache at least once.
+pub fn cache_synced() -> bool {
+    theme_css_cache().lock().is_ok_and(|c| c.synced)
+}
+
+/// Record that `url` was explicitly requested by a user install/enable action.
+pub(crate) fn mark_user_initiated_theme(url: &str) {
+    if let Ok(mut cache) = theme_css_cache().lock() {
+        cache.user_initiated.insert(identity(url));
+    }
+}
+
+/// Consume whether `url` was requested by a user action (vs startup background fetch).
+pub(crate) fn take_user_initiated_theme(url: &str) -> bool {
+    theme_css_cache()
+        .lock()
+        .is_ok_and(|mut c| c.user_initiated.remove(&identity(url)))
+}
+
+/// Queue a fetched/enabled TidaLuna theme for automatic Smart Import into
+/// `NativeTheme` by `App::plugins_tick`.
+pub(crate) fn queue_pending_native_import(entry: CachedThemeCss) {
+    if let Ok(mut cache) = theme_css_cache().lock() {
+        cache.pending_import = Some(entry);
+    }
+}
+
+/// Take the latest pending TidaLuna CSS theme awaiting Native Theme import.
+pub fn take_pending_native_import() -> Option<CachedThemeCss> {
+    theme_css_cache()
+        .lock()
+        .ok()
+        .and_then(|mut c| c.pending_import.take())
+}
+
+/// Look up the full applied CSS (base + colourway + `@import`s) for an
+/// installed TidaLuna theme by exact URL or canonical identity.
+pub fn cached_applied_css(url: &str) -> Option<String> {
+    let want_id = identity(url);
+    let cache = theme_css_cache().lock().ok()?;
+    cache
+        .entries
+        .iter()
+        .find(|e| e.url == url || e.identity == want_id)
+        .map(|e| e.css.clone())
+}
+
+/// Return the first legacy-enabled installed theme that has cached CSS, used
+/// for one-time startup migration into `NativeTheme`.
+pub fn first_enabled_cached_theme() -> Option<CachedThemeCss> {
+    let cache = theme_css_cache().lock().ok()?;
+    cache.entries.iter().find(|e| e.enabled).cloned()
+}
+
+/// Clear the in-memory theme CSS cache (for tests or full reset).
+pub fn clear_cached_themes() {
+    if let Ok(mut cache) = theme_css_cache().lock() {
+        cache.entries.clear();
+        cache.pending_import = None;
+        cache.user_initiated.clear();
+        cache.synced = false;
+    }
+}
+
+/// Process-wide test serialization lock for tests that mutate `THEME_CSS_CACHE`.
+#[cfg(test)]
+pub(crate) fn test_cache_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 /// Branches a GitHub repository's default branch goes by in raw links.
 const DEFAULT_REFS: &[&str] = &["HEAD", "main", "master"];
@@ -1235,5 +1382,51 @@ body { color: var(--fg); }
 
         assert_eq!(parse_import_statement("@imporé"), None);
         assert_eq!(parse_import_statement("@import 日本"), None);
+    }
+
+    #[test]
+    fn cached_applied_css_matches_identity_and_tracks_pending_import() {
+        let _guard = test_cache_lock();
+        clear_cached_themes();
+        assert!(!cache_synced());
+        let mut themes = Map::new();
+        themes.insert(
+            "https://raw.githubusercontent.com/o/r/main/theme.css".into(),
+            json!({
+                "enabled": true,
+                "css": "/* {\"name\": \"Ocean\"} */\n:root { --wave-color-solid-accent-fill: #00ccff; }",
+                "baseCss": ":root { --base: 1; }",
+            }),
+        );
+        sync_cached_themes(&themes, |_| (Some("Ocean".into()), Some("Dev".into())));
+        assert!(cache_synced());
+
+        let via_jsdelivr = cached_applied_css("https://cdn.jsdelivr.net/gh/o/r@HEAD/theme.css")
+            .expect("identity match across mirrors");
+        assert!(via_jsdelivr.contains("--base: 1;"), "{via_jsdelivr}");
+        assert!(via_jsdelivr.contains("#00ccff"), "{via_jsdelivr}");
+
+        let enabled = first_enabled_cached_theme().expect("enabled cached theme");
+        assert_eq!(enabled.name.as_deref(), Some("Ocean"));
+        assert_eq!(enabled.author.as_deref(), Some("Dev"));
+        assert!(enabled.enabled);
+        assert!(!enabled.user_initiated);
+
+        assert!(!take_user_initiated_theme(
+            "https://raw.githubusercontent.com/o/r/main/theme.css"
+        ));
+        mark_user_initiated_theme("https://github.com/o/r/blob/HEAD/theme.css");
+        assert!(take_user_initiated_theme(
+            "https://cdn.jsdelivr.net/gh/o/r@main/theme.css"
+        ));
+        assert!(!take_user_initiated_theme(
+            "https://raw.githubusercontent.com/o/r/main/theme.css"
+        ));
+
+        queue_pending_native_import(enabled.clone());
+        assert_eq!(take_pending_native_import(), Some(enabled));
+        assert_eq!(take_pending_native_import(), None);
+        clear_cached_themes();
+        assert!(!cache_synced());
     }
 }

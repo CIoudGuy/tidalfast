@@ -71,6 +71,7 @@ fn is_tidal_card(dialog: &Dialog) -> bool {
             | Dialog::ConfirmDeletePlaylist { .. }
             | Dialog::ConfirmSignOut
             | Dialog::ConfirmClearActivityStats
+            | Dialog::ConfirmDeleteTheme { .. }
             | Dialog::TrackCredits { .. }
             | Dialog::Collaborators { .. }
             | Dialog::Upload(_)
@@ -92,7 +93,7 @@ fn modal_width(dialog: &Dialog, viewport_width: f32) -> f32 {
     {
         570.0
     } else if matches!(dialog, Dialog::WhatsNew { .. }) {
-        540.0
+        820.0
     } else if matches!(dialog, Dialog::Shortcuts) {
         // TIDAL's card is 1020 wide, 24 inside.
         972.0_f32.min((viewport_width - 128.0).max(280.0))
@@ -242,26 +243,43 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let tidal_card = is_tidal_card(&dialog);
     // TIDAL desktop's keyboard shortcuts card: #18181b, 16 round, no outline.
     let shortcuts = matches!(dialog, Dialog::Shortcuts);
-    let fill = if shortcuts && palette.tidal_dark() {
+    let native = crate::native_theme::active();
+    let fill = if let Some(nt) = native.as_deref() {
+        let reg = nt.region(crate::native_theme::RegionKind::Menu);
+        if reg.has_fill {
+            crate::native_theme::resolve::composite_over(reg.fill, nt.palette.window)
+        } else {
+            nt.palette.overlay
+        }
+    } else if shortcuts && palette.tidal_dark() {
         palette.surface
     } else {
         palette.overlay
     };
     let modal_key = crate::luna::dom_anchors::keys::MODAL;
-    let effective_fill = super::plugin_dom::card_surface_fill(modal_key, fill, palette.window);
+    let effective_fill = if native.is_some() {
+        fill
+    } else {
+        super::plugin_dom::card_surface_fill(modal_key, fill, palette.window)
+    };
     let dlg_palette = overlay_palette(&palette, effective_fill);
-    let native_stroke = if (tidal_card || shortcuts) && dlg_palette.dark {
+    let native_stroke = if (tidal_card || shortcuts) && dlg_palette.tidal_dark() {
         Stroke::NONE
     } else {
         Stroke::new(1.0, dlg_palette.outline)
     };
-    let native_corners = CornerRadius::same(if shortcuts {
-        16
-    } else if tidal_card {
-        12
-    } else {
-        theme::RADIUS + 4
-    });
+    let native_corners = native.as_deref().map_or_else(
+        || {
+            CornerRadius::same(if shortcuts {
+                16
+            } else if tidal_card {
+                12
+            } else {
+                theme::RADIUS + 4
+            })
+        },
+        |nt| CornerRadius::same(nt.corners.panel.clamp(0.0, 255.0).round() as u8),
+    );
     let native_shadow = egui::epaint::Shadow {
         offset: [0, 10],
         blur: 40,
@@ -428,6 +446,44 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                     });
                 }
+                Dialog::ConfirmDeleteTheme { id, name, luna_url } => {
+                    let title = if name.trim().is_empty() {
+                        "Delete theme?".to_string()
+                    } else {
+                        format!("Delete \"{}\"?", name.trim())
+                    };
+                    if card_header(ui, &palette, locale, &title, true, true) {
+                        app.actions.push(Action::CloseDialog);
+                    }
+                    let body = if luna_url.is_some() && id.as_deref().is_none_or(|s| s.starts_with("luna:")) {
+                        "This removes the installed theme from this device. You can reinstall it anytime from Community."
+                    } else {
+                        "This permanently deletes your custom theme from this device."
+                    };
+                    let line = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(body)
+                                .font(theme::regular(14.0))
+                                .color(palette.text.gamma_multiply(0.55)),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space((22.0 - line.rect.height()).max(0.0) + 24.0);
+                    buttons(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        if confirm_pill(ui, &palette, &gettext(locale, "Delete"), true).clicked() {
+                            app.actions.push(Action::ConfirmDeleteTheme { id, luna_url });
+                        }
+                        let cancel =
+                            confirm_pill(ui, &palette, &gettext(locale, "Cancel"), false);
+                        if take_initial_focus(ui) || ui.ctx().memory(|m| m.focused().is_none()) {
+                            cancel.request_focus();
+                        }
+                        if cancel.clicked() {
+                            app.actions.push(Action::CloseDialog);
+                        }
+                    });
+                }
                 Dialog::TrackCredits { track } => track_credits_dialog(app, ui, &track),
                 Dialog::ConfirmPlaylistDuplicates {
                     playlist_id,
@@ -516,40 +572,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                 }
                 Dialog::WhatsNew { since } => {
-                    theme::text(
-                        ui,
-                        gettext(locale, "What's new"),
-                        theme::bold(20.0),
-                        palette.text,
-                    );
-                    ui.add_space(12.0);
-                    let room = ui.ctx().content_rect().height() - 190.0;
-                    crate::autoscroll::show(
-                        ui,
-                        egui::ScrollArea::vertical()
-                            .max_height(room.max(120.0))
-                            .auto_shrink([false, true]),
-                        egui::Vec2b::new(false, true),
-                        |ui| {
-                            super::release_notes::show_entries(
-                                ui,
-                                &palette,
-                                &crate::whats_new::entries_since(since.as_deref()),
-                                since.is_some(),
-                            );
-                        },
-                    );
-                    ui.add_space(16.0);
-                    buttons(ui, |ui| {
-                        let done =
-                            theme::pill_button(ui, &palette, &gettext(locale, "Done"), true);
-                        if take_initial_focus(ui) {
-                            done.request_focus();
-                        }
-                        if done.clicked() {
-                            app.actions.push(Action::CloseDialog);
-                        }
-                    });
+                    whats_new_dialog(app, ui, &palette, locale, since.as_deref());
                 }
                 Dialog::Shortcuts => shortcuts_card(app, ui),
             }
@@ -560,16 +583,30 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.ctx().memory_mut(|m| m.request_focus(close_id));
             }
             });
-            super::plugin_dom::paint_card_into(
-                ui,
-                bg_slot,
-                modal_key,
-                card.response.rect,
-                native_corners,
-                fill,
-                native_stroke,
-                native_shadow,
-            );
+            if let Some(nt) = native.as_deref() {
+                super::widgets::paint_native_region_into(
+                    ui,
+                    bg_slot,
+                    card.response.rect,
+                    native_corners,
+                    crate::native_theme::RegionKind::Menu,
+                    nt,
+                    fill,
+                    native_stroke,
+                    native_shadow,
+                );
+            } else {
+                super::plugin_dom::paint_card_into(
+                    ui,
+                    bg_slot,
+                    modal_key,
+                    card.response.rect,
+                    native_corners,
+                    fill,
+                    native_stroke,
+                    native_shadow,
+                );
+            }
         });
     app.palette = saved_palette;
     let dialog_layer = response.response.layer_id;
@@ -1341,8 +1378,217 @@ fn embed_dialog(app: &mut App, ui: &mut egui::Ui) {
                 .clicked()
             {
                 app.actions.push(Action::OpenUrl(
-                    "https://developer.tidal.com/documentation/terms".to_string(),
+                    "https://developer.tidal.com/documentation/guidelines/guidelines-developer-terms"
+                        .to_string(),
                 ));
+            }
+        });
+    });
+}
+
+fn whats_new_dialog(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    locale: Locale,
+    since: Option<&str>,
+) {
+    let entries = crate::whats_new::entries_for_channel(since, app.settings.update_channel);
+    let selected_id = egui::Id::new(("whats-new-selected", since, app.settings.update_channel));
+    let mut selected_version = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(selected_id))
+        .unwrap_or_else(|| {
+            entries
+                .first()
+                .map(|e| e.version.clone())
+                .unwrap_or_default()
+        });
+    if !entries.iter().any(|e| e.version == selected_version) {
+        selected_version = entries
+            .first()
+            .map(|e| e.version.clone())
+            .unwrap_or_default();
+    }
+    let active = entries
+        .iter()
+        .copied()
+        .find(|e| e.version == selected_version)
+        .or_else(|| entries.first().copied());
+
+    // Header: 36x36 brand tile + title + version/channel/date metadata + close button
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let (tile, _) = ui.allocate_exact_size(egui::Vec2::splat(36.0), egui::Sense::hover());
+        let tile_fill = if palette.tidal_dark() {
+            egui::Color32::BLACK
+        } else {
+            super::release_notes::tonal_fill(palette, 0.06)
+        };
+        ui.painter()
+            .rect_filled(tile, CornerRadius::same(10), tile_fill);
+        theme::logo(ui, tile.center(), 20.0, palette.text);
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            theme::text(
+                ui,
+                gettext(locale, "What's new"),
+                theme::bold(19.0),
+                palette.text,
+            );
+            if let Some(entry) = active {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    super::release_notes::version_pill(
+                        ui,
+                        palette,
+                        &format!("v{}", entry.version),
+                        true,
+                    );
+                    super::release_notes::channel_pill(
+                        ui,
+                        palette,
+                        crate::whats_new::release_channel(&entry.version),
+                    );
+                    if let Some(date) = entry
+                        .date
+                        .as_deref()
+                        .and_then(crate::whats_new::display_date_long)
+                    {
+                        theme::text(ui, date, theme::regular(12.0), palette.secondary);
+                    }
+                });
+            }
+        });
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (close_rect, close_resp) =
+                ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::click());
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new(DIALOG_CLOSE_BUTTON_KEY), close_resp.id));
+            let close_name = gettext(locale, "Close");
+            close_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    ui.is_enabled(),
+                    close_name.as_ref(),
+                )
+            });
+            theme::focus_ring(ui, &close_resp);
+            if close_resp.hovered() {
+                ui.painter()
+                    .rect_filled(close_rect, CornerRadius::same(8), palette.surface);
+            }
+            theme::paint_icon(
+                ui,
+                theme::Icon::X,
+                close_rect,
+                15.0,
+                if close_resp.hovered() {
+                    palette.text
+                } else {
+                    palette.secondary
+                },
+            );
+            if close_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                app.actions.push(Action::CloseDialog);
+            }
+        });
+    });
+
+    ui.add_space(12.0);
+    let (sep, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(sep, 0.0, palette.outline.gamma_multiply(0.65));
+    ui.add_space(12.0);
+
+    let room = (ui.ctx().content_rect().height() - 180.0).clamp(260.0, 620.0);
+    if entries.is_empty() {
+        theme::text(
+            ui,
+            "No release notes available for this range.",
+            theme::regular(13.5),
+            palette.secondary,
+        );
+    } else if entries.len() == 1 {
+        crate::autoscroll::show(
+            ui,
+            egui::ScrollArea::vertical()
+                .id_salt(("whats-new-single", &entries[0].version))
+                .max_height(room)
+                .auto_shrink([false, true]),
+            egui::Vec2b::new(false, true),
+            |ui| {
+                super::release_notes::show_blocks(ui, palette, &entries[0].blocks);
+            },
+        );
+    } else {
+        super::release_notes::show_version_browser(
+            ui,
+            palette,
+            &entries,
+            &mut selected_version,
+            room,
+        );
+    }
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(selected_id, selected_version));
+
+    ui.add_space(12.0);
+    let (sep, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(sep, 0.0, palette.outline.gamma_multiply(0.65));
+    ui.add_space(14.0);
+
+    // Footer: GitHub link on left, primary close button on right
+    ui.horizontal(|ui| {
+        if let Some(entry) = active {
+            let url = crate::whats_new::github_release_url(&entry.version);
+            let link_resp = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let resp = theme::link(
+                        ui,
+                        "View full release on GitHub",
+                        theme::medium(13.0),
+                        palette.secondary,
+                    );
+                    let (icon_rect, icon_resp) =
+                        ui.allocate_exact_size(egui::Vec2::splat(13.0), egui::Sense::click());
+                    theme::paint_icon(
+                        ui,
+                        theme::Icon::ExternalLink,
+                        icon_rect,
+                        12.0,
+                        if resp.hovered() || icon_resp.hovered() {
+                            palette.text
+                        } else {
+                            palette.secondary
+                        },
+                    );
+                    resp.union(icon_resp)
+                })
+                .inner
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(&url);
+            if link_resp.clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let done = theme::pill_button(ui, palette, &gettext(locale, "Done"), true);
+            if take_initial_focus(ui) {
+                done.request_focus();
+            }
+            if done.clicked() {
+                app.actions.push(Action::CloseDialog);
             }
         });
     });
@@ -1807,16 +2053,21 @@ fn details_column(
     );
     let count = description.chars().count();
     ui.add_space(4.0);
+    let count_color = if palette.tidal_dark() {
+        egui::Color32::from_rgb(0x78, 0x78, 0x87)
+    } else {
+        palette.secondary
+    };
     let counter = ui.painter().layout_no_wrap(
         gettext(locale, "{count}/500 characters").replace("{count}", &count.to_string()),
         theme::medium(12.0),
-        egui::Color32::from_rgb(0x78, 0x78, 0x87),
+        count_color,
     );
     let (line, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::hover());
     ui.painter().galley(
         egui::pos2(line.left() + 12.0, line.top()),
         counter,
-        egui::Color32::from_rgb(0x78, 0x78, 0x87),
+        count_color,
     );
     title
 }
@@ -1842,10 +2093,10 @@ fn collaborators(app: &mut App, ui: &mut egui::Ui, playlist_id: &str) {
     let width = ui.available_width();
     let (row, response) = ui.allocate_exact_size(egui::vec2(width, 64.0), egui::Sense::click());
     if response.hovered() {
-        let hover = if palette.dark {
+        let hover = if palette.tidal_dark() {
             egui::Color32::from_white_alpha(13)
         } else {
-            palette.surface
+            palette.surface_hover
         };
         ui.painter()
             .rect_filled(row.expand2(egui::vec2(8.0, 0.0)), 12.0, hover);
@@ -1857,7 +2108,7 @@ fn collaborators(app: &mut App, ui: &mut egui::Ui, playlist_id: &str) {
     ui.painter().circle_filled(
         circle.center(),
         24.0,
-        if palette.dark {
+        if palette.tidal_dark() {
             egui::Color32::from_white_alpha(13)
         } else {
             palette.surface_active
@@ -2354,7 +2605,7 @@ fn keycap(ui: &mut egui::Ui, palette: &theme::Palette, key: &str) {
     );
     let width = (galley.size().x + 16.0).max(24.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::hover());
-    let (fill, ink) = if palette.dark {
+    let (fill, ink) = if palette.tidal_dark() {
         (egui::Color32::from_rgb(70, 70, 72), egui::Color32::WHITE)
     } else {
         (palette.surface_active, palette.text)
@@ -2370,7 +2621,7 @@ fn keycap(ui: &mut egui::Ui, palette: &theme::Palette, key: &str) {
 fn shortcuts_card(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
-    let description = if palette.dark {
+    let description = if palette.tidal_dark() {
         egui::Color32::from_rgb(176, 176, 178)
     } else {
         palette.secondary

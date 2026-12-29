@@ -97,6 +97,43 @@ impl Grants {
     pub fn revoke(&self, plugin: &str) {
         self.lock().remove(plugin);
     }
+
+    /// Plugins currently allowed to change the account via temporary
+    /// ("Allow for a minute") grants.
+    pub fn all_once(&self) -> std::collections::BTreeSet<String> {
+        let now = Instant::now();
+        self.lock()
+            .iter()
+            .filter_map(|(plugin, grant)| match grant {
+                Grant::Until(t) if *t > now => Some(plugin.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Plugins currently in a temporary Deny cooldown for account writes.
+    pub fn all_denied(&self) -> std::collections::BTreeSet<String> {
+        let now = Instant::now();
+        self.lock()
+            .iter()
+            .filter_map(|(plugin, grant)| match grant {
+                Grant::Denied(t) if *t > now => Some(plugin.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Clears a temporary Deny cooldown for `plugin`, leaving `Always` and
+    /// `Allow for a minute` grants intact. Returns whether a denial existed.
+    pub fn clear_denied(&self, plugin: &str) -> bool {
+        let mut map = self.lock();
+        if matches!(map.get(plugin), Some(Grant::Denied(_))) {
+            map.remove(plugin);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -130,5 +167,25 @@ mod tests {
         assert_eq!(grants.standing("old"), Standing::Ask);
         assert_eq!(grants.standing("new"), Standing::Allowed);
         assert_eq!(grants.standing("minute"), Standing::Allowed);
+    }
+
+    #[test]
+    fn session_once_and_denied_writes_are_exposed_and_clear_denied_keeps_grants() {
+        let grants = Grants::default();
+        grants.allow("once_plugin", false);
+        grants.allow("always_plugin", true);
+        grants.deny("denied_plugin");
+
+        assert!(grants.all_once().contains("once_plugin"));
+        assert!(!grants.all_once().contains("always_plugin"));
+        assert!(grants.all_denied().contains("denied_plugin"));
+
+        assert!(!grants.clear_denied("once_plugin"));
+        assert!(!grants.clear_denied("always_plugin"));
+        assert!(grants.clear_denied("denied_plugin"));
+        assert!(!grants.all_denied().contains("denied_plugin"));
+        assert_eq!(grants.standing("denied_plugin"), Standing::Ask);
+        assert_eq!(grants.standing("once_plugin"), Standing::Allowed);
+        assert_eq!(grants.standing("always_plugin"), Standing::Allowed);
     }
 }

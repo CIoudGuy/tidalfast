@@ -131,7 +131,7 @@ pub use host::{
     NetVerdict, NotifyLevel, PlaybackSnapshot, PlaybackState, PluginTrack, PrivateUrl, QueueEntry,
     QueueSource, RepeatMode, WindowState,
 };
-pub use permits::{Access, PermissionRequest};
+pub use permits::{Access, GrantScope, PermissionRequest};
 pub use settings::{
     SETTINGS_RETRY, SelectOption, SettingValue, SettingsLink, SettingsMeta, SettingsNode,
 };
@@ -1017,6 +1017,8 @@ pub struct PluginInfo {
     /// items), was given permissions for good or has files or folders the
     /// user picked for it: [`Luna::reset_plugin`] has something to clear.
     pub has_stored: bool,
+    /// Declared package dependencies from `package.json`.
+    pub dependencies: Vec<String>,
 }
 
 /// A plugin listed in a store.
@@ -1117,7 +1119,7 @@ pub struct TransferOutcome {
 }
 
 /// A context-menu entry a plugin added (see [`Luna::open_context_menu`]).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContextMenuItem {
     pub id: u64,
     pub plugin: Option<String>,
@@ -1127,6 +1129,35 @@ pub struct ContextMenuItem {
     pub color: Option<String>,
     /// The plugin hid its element (`display: none`, `hidden`).
     pub hidden: bool,
+    /// Whether the entry is disabled (`disabled` / `aria-disabled`).
+    #[serde(default)]
+    pub disabled: bool,
+    /// Optional inline `<svg>` markup extracted from the menu entry.
+    #[serde(default)]
+    pub icon_svg: Option<String>,
+    /// Optional inline progress fraction (`0.0..=1.0`, e.g. download progress).
+    #[serde(default)]
+    pub progress: Option<f32>,
+}
+
+/// A custom settings tab registered by a plugin via `@luna/ui` `SettingsTabs.register`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CustomSettingsTab {
+    pub id: String,
+    pub label: String,
+    pub plugin: String,
+    #[serde(default)]
+    pub tree: Vec<SettingsNode>,
+}
+
+/// A keyboard shortcut registered by a plugin via `@luna/lib` `Shortcut.register`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LunaShortcutInfo {
+    pub id: String,
+    pub plugin: String,
+    pub label: String,
+    pub keys: String,
+    pub enabled: bool,
 }
 
 /// What a context menu was opened on.
@@ -1139,6 +1170,47 @@ pub enum ContextTarget {
     Mix(String),
     AddTo(String),
     UserProfile,
+}
+
+/// Active UI theme colors synced into Luna's JS `lunaMuiTheme` and live
+/// `waveTokens` so plugin `Page.register()` UIs and `useTheme()` hooks match
+/// the active native theme instead of hardcoded defaults.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ThemePaletteSync {
+    pub dark: bool,
+    pub window: String,
+    pub panel: String,
+    pub surface: String,
+    pub text: String,
+    pub secondary: String,
+    pub accent: String,
+    pub themed: bool,
+}
+
+impl ThemePaletteSync {
+    pub fn from_palette(p: &crate::theme::Palette) -> Self {
+        let hex = |c: egui::Color32| {
+            let [r, g, b, _] = c.to_srgba_unmultiplied();
+            format!("#{r:02x}{g:02x}{b:02x}")
+        };
+        let accent = if p.themed {
+            p.accent
+        } else if p.dark {
+            egui::Color32::from_rgb(228, 228, 231)
+        } else {
+            p.text
+        };
+        Self {
+            dark: p.dark,
+            window: hex(p.window),
+            panel: hex(p.panel),
+            surface: hex(p.surface),
+            text: hex(p.text),
+            secondary: hex(p.secondary),
+            accent: hex(accent),
+            themed: p.themed,
+        }
+    }
 }
 
 /// Everything the Plugins page needs, refreshed after each change.
@@ -1176,9 +1248,28 @@ pub struct LunaSnapshot {
     /// Permissions denied for each plugin during this run (cleared by
     /// [`Luna::clear_denied`]).
     pub denied_permissions: std::collections::BTreeMap<String, Vec<Access>>,
+    /// Session-only ("Allow once") permission grants per plugin, each
+    /// revocable via [`Luna::revoke_permission`].
+    pub once_grants: std::collections::BTreeMap<String, Vec<Access>>,
+    /// Session-only ("Allow once") program grants per plugin, each revocable
+    /// via [`Luna::revoke_program`].
+    pub once_programs: std::collections::BTreeMap<String, Vec<String>>,
+    /// Plugins with active temporary ("Allow for a minute") account write
+    /// grants, revocable via [`Luna::revoke_account_writes`].
+    pub once_account_writes: std::collections::BTreeSet<String>,
+    /// Programs denied for each plugin during this run (cleared by
+    /// [`Luna::clear_denied`]).
+    pub denied_programs: std::collections::BTreeMap<String, Vec<String>>,
+    /// Plugins denied account writes during this run (cleared by
+    /// [`Luna::clear_denied`]).
+    pub denied_account_writes: std::collections::BTreeSet<String>,
     /// Monotonic load sequence for each currently running plugin, used to
     /// detect mid-session plugin loads and deliver initial state.
     pub loaded_seqs: std::collections::BTreeMap<String, u64>,
+    /// Custom settings tabs registered by plugins via `SettingsTabs.register`.
+    pub custom_tabs: Vec<CustomSettingsTab>,
+    /// Keyboard shortcuts registered by plugins via `@luna/lib` `Shortcut`.
+    pub shortcuts: Vec<LunaShortcutInfo>,
 }
 
 impl LunaSnapshot {
@@ -1188,6 +1279,56 @@ impl LunaSnapshot {
             .get(plugin)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Session-only ("Allow once") permission grants for `plugin`.
+    pub fn once_grants_for(&self, plugin: &str) -> &[Access] {
+        self.once_grants
+            .get(plugin)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Session-only ("Allow once") program grants for `plugin`.
+    pub fn once_programs_for(&self, plugin: &str) -> &[String] {
+        self.once_programs
+            .get(plugin)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Whether `plugin` holds a temporary ("Allow for a minute") account write grant.
+    pub fn once_account_writes_for(&self, plugin: &str) -> bool {
+        self.once_account_writes.contains(plugin)
+    }
+
+    /// Session-denied programs for `plugin`.
+    pub fn denied_programs_for(&self, plugin: &str) -> &[String] {
+        self.denied_programs
+            .get(plugin)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Whether `plugin` was denied account writes in this session.
+    pub fn denied_account_writes_for(&self, plugin: &str) -> bool {
+        self.denied_account_writes.contains(plugin)
+    }
+
+    /// Scope of an active permission grant for `plugin`, if granted.
+    pub fn grant_scope(&self, plugin: &str, access: &Access) -> Option<GrantScope> {
+        if self
+            .plugins
+            .iter()
+            .find(|p| p.name == plugin)
+            .is_some_and(|p| p.grants.contains(access))
+        {
+            return Some(GrantScope::Always);
+        }
+        if self.once_grants_for(plugin).contains(access) {
+            return Some(GrantScope::Once);
+        }
+        None
     }
 }
 
@@ -1338,6 +1479,9 @@ pub(crate) enum Msg {
     },
     /// A plugin window's page, or the user on that window (see [`page`]).
     Page(page::FromPage),
+    /// Sync the active app/native theme palette into Luna's `lunaMuiTheme`
+    /// and live `waveTokens`.
+    ThemePalette(ThemePaletteSync),
     /// Resolve a playable loopback stream for a plugin-registered track,
     /// gated behind [`Access::LocalPlayback`].
     ResolveLocalPlayback {
@@ -1369,6 +1513,8 @@ pub struct Luna {
     /// Whether any plugin, theme, live/dev watcher, or non-empty overlay is
     /// currently active. When false, the UI skips per-frame DOM bridge work.
     active_content: Arc<std::sync::atomic::AtomicBool>,
+    /// Last synced native theme version + light polarity key `(version << 1) | light`.
+    theme_sync_sig: Arc<std::sync::atomic::AtomicU64>,
     thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
@@ -1389,6 +1535,7 @@ impl Luna {
             intercepted: views.intercepted,
             interactive_waiters: views.interactive_waiters,
             active_content: views.active_content,
+            theme_sync_sig: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             thread: Arc::new(Mutex::new(Some(thread))),
         })
     }
@@ -1437,14 +1584,39 @@ impl Luna {
     /// Trees coalesce: the runtime reconciles the newest one, and a plugin
     /// measuring after its change can wait for it (`dom.wait_layout`).
     pub fn sync_dom(&self, tree: impl Into<Arc<dom::HostTree>>) {
+        let tree = tree.into();
+        let light = tree.light;
+        let native_ver = crate::native_theme::version();
+        let sig = (native_ver << 1) | u64::from(light) | (1u64 << 63);
+        if self.theme_sync_sig.swap(sig, Ordering::AcqRel) != sig {
+            let pal = crate::native_theme::active().map_or_else(
+                || {
+                    if light {
+                        crate::theme::Palette::light()
+                    } else {
+                        crate::theme::Palette::dark()
+                    }
+                },
+                |nt| nt.palette,
+            );
+            self.sync_theme_palette(&pal);
+        }
         let (slot, arrived) = &*self.trees;
         if let Ok(mut slot) = slot.lock() {
-            slot.tree = Some(tree.into());
+            slot.tree = Some(tree);
             slot.sent += 1;
             slot.events_before_tree = slot.events;
             arrived.notify_all();
         }
         let _ = self.tx.send(Msg::DomSync);
+    }
+
+    /// Push the active app or native theme palette into Luna's `lunaMuiTheme`
+    /// and live `waveTokens`.
+    pub fn sync_theme_palette(&self, palette: &crate::theme::Palette) {
+        let _ = self
+            .tx
+            .send(Msg::ThemePalette(ThemePaletteSync::from_palette(palette)));
     }
 
     /// The UI starts a frame with overlay `version`, which can move boxes

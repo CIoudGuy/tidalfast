@@ -35,10 +35,13 @@ pub(super) fn view(app: &mut App, ui: &mut egui::Ui, draft: &mut ProfileEditDraf
         .map(|(r, g, b)| Color32::from_rgb(r, g, b))
         .unwrap_or(Color32::WHITE);
 
+    let card_radius = crate::native_theme::active().map_or(CornerRadius::same(12), |nt| {
+        CornerRadius::same(nt.corners.card.clamp(0.0, 255.0).round() as u8)
+    });
     // Live Theme preview card matching TIDAL 2.49.0.
     Frame::new()
         .fill(bg)
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(card_radius)
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -174,12 +177,12 @@ fn preview_pill(ui: &mut egui::Ui, label: &str, fill: Color32, ink: Color32) {
 
 fn color_target_toggle(ui: &mut egui::Ui, palette: &Palette, target: &mut ColorTarget) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-    let track = if palette.dark {
+    let track = if palette.tidal_dark() {
         Color32::from_rgb(0x1A, 0x1A, 0x1E)
     } else {
         palette.surface
     };
-    let active_pill = if palette.dark {
+    let active_pill = if palette.tidal_dark() {
         Color32::from_rgb(0x3E, 0x3E, 0x44)
     } else {
         palette.surface_active
@@ -239,7 +242,7 @@ fn full_width_save_button(
             base
         };
         (fill, palette.on_primary())
-    } else if palette.dark {
+    } else if palette.tidal_dark() {
         (
             Color32::from_rgb(0x3A, 0x3A, 0x40),
             Color32::from_rgb(0x78, 0x78, 0x84),
@@ -247,7 +250,10 @@ fn full_width_save_button(
     } else {
         (palette.surface_active, palette.dim)
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
+    let btn_radius = crate::native_theme::active().map_or(CornerRadius::same(10), |nt| {
+        CornerRadius::same(nt.corners.button.clamp(0.0, 255.0).round() as u8)
+    });
+    ui.painter().rect_filled(rect, btn_radius, fill);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,

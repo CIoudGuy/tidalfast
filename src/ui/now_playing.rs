@@ -54,7 +54,32 @@ pub fn backdrop_in(app: &mut App, ui: &mut egui::Ui, rect: Rect, clip: Rect) {
         return;
     }
     backdrop_layers(ui, rect, clip, |ui| {
-        super::player_background::paint(app, ui, rect, clip);
+        if let Some(nt) = crate::native_theme::active()
+            && nt.override_now_playing_bg
+        {
+            let bg = nt.now_playing_bg.as_ref().unwrap_or(&nt.background);
+            let opaque =
+                nt.now_playing_bg.is_none() || crate::native_theme::paint::background_is_opaque(bg);
+            if !opaque {
+                super::player_background::paint(app, ui, rect, clip);
+            }
+            let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            layer.set_clip_rect(clip);
+            let fallback = if opaque {
+                nt.palette.window
+            } else {
+                Color32::TRANSPARENT
+            };
+            crate::native_theme::paint::paint_background(
+                &layer,
+                rect,
+                bg,
+                fallback,
+                Some(app.backend.art()),
+            );
+        } else {
+            super::player_background::paint(app, ui, rect, clip);
+        }
     });
 }
 
@@ -516,6 +541,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ] {
                     super::plugin_slots::at(ui, key, position, at, align);
                 }
+                super::plugin_slots::at(
+                    ui,
+                    crate::luna::dom_anchors::now_playing_host(fullscreen),
+                    crate::luna::dom::Position::Prepend,
+                    rect.left_top(),
+                    egui::Align2::LEFT_TOP,
+                );
                 super::plugin_slots::at(
                     ui,
                     crate::luna::dom_anchors::now_playing_host(fullscreen),
@@ -1101,10 +1133,14 @@ fn show_loaded_credits(app: &mut App, ui: &mut egui::Ui, credits: &crate::model:
 
 /// The credits' roles and full wrapped clickable contributor lists.
 fn credits_list(app: &mut App, ui: &mut egui::Ui, credits: &crate::model::TrackCredits) {
+    let prev_scroll_style = super::apply_scrollbar_theme(ui);
     egui::ScrollArea::vertical()
         .id_salt("now-playing-credits")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if let Some(prev) = &prev_scroll_style {
+                *ui.style_mut() = (**prev).clone();
+            }
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.spacing_mut().interact_size.y = 18.0;
@@ -1141,6 +1177,9 @@ fn credits_list(app: &mut App, ui: &mut egui::Ui, credits: &crate::model::TrackC
                 ui.add_space(25.0);
             }
         });
+    if let Some(prev) = prev_scroll_style {
+        *ui.style_mut() = (*prev).clone();
+    }
 }
 
 /// Full wrapped contributor names separated by commas, without single-line
@@ -1285,10 +1324,14 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
             .as_ref()
             .map(|id| (artist.name.clone(), id.clone()))
     });
+    let prev_scroll_style = super::apply_scrollbar_theme(ui);
     egui::ScrollArea::vertical()
         .id_salt(("now-playing-similar", &seed))
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if let Some(prev) = &prev_scroll_style {
+                *ui.style_mut() = (**prev).clone();
+            }
             ui.spacing_mut().item_spacing.y = 0.0;
             if first_artist.is_some() || is_track {
                 theme::text(
@@ -1389,6 +1432,9 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.add_space(24.0);
         });
+    if let Some(prev) = prev_scroll_style {
+        *ui.style_mut() = (*prev).clone();
+    }
 }
 
 struct RadioCard<'a> {

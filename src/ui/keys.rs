@@ -31,18 +31,24 @@ pub(crate) fn note_text_edit_focus(ctx: &egui::Context) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::new(LAST_TEXT_EDIT_FOCUS_KEY), focused));
 }
 
-pub fn handle(app: &mut App, ctx: &egui::Context, signed_in: bool) {
-    // A focused song row still takes shortcuts; only an active text field
-    // claims single keys and arrow-based edits.
-    let editing_text = ctx.text_edit_focused();
-    let escape_blurred_text_edit = !editing_text
+/// Whether egui's `Focus::begin_pass` just blurred a `TextEdit` on this pass
+/// (e.g. when the user pressed `Escape` while typing inside a text field).
+pub(crate) fn escape_blurred_text_edit(ctx: &egui::Context) -> bool {
+    !ctx.text_edit_focused()
         && ctx
             .data(|data| data.get_temp::<Option<egui::Id>>(egui::Id::new(LAST_TEXT_EDIT_FOCUS_KEY)))
             .flatten()
             .is_some_and(|id| {
                 ctx.memory(|memory| memory.had_focus_last_frame(id) && !memory.has_focus(id))
                     && egui::TextEdit::load_state(ctx, id).is_some()
-            });
+            })
+}
+
+pub fn handle(app: &mut App, ctx: &egui::Context, signed_in: bool) {
+    // A focused song row still takes shortcuts; only an active text field
+    // claims single keys and arrow-based edits.
+    let editing_text = ctx.text_edit_focused();
+    let escape_blurred_text_edit = escape_blurred_text_edit(ctx);
     if editing_text {
         note_text_edit_focus(ctx);
     }
@@ -257,6 +263,14 @@ pub fn handle(app: &mut App, ctx: &egui::Context, signed_in: bool) {
         } else if app.picked_rows(app.page()).is_some() {
             app.clear_picked_rows();
             ctx.request_repaint();
+        } else if app.theme_studio.is_open()
+            || ctx.data(|d| {
+                d.get_temp::<u64>(egui::Id::new(super::theme_studio::STUDIO_OPEN_PASS_KEY))
+                    .is_some_and(|p| p + 1 >= ctx.cumulative_pass_nr())
+            })
+            || (matches!(app.page(), Page::Plugins) && super::plugins::drawer_open_last_pass(ctx))
+        {
+            // Let Theme Studio or the Plugin Settings slide-over drawer consume Escape.
         } else if app.lyrics_fullscreen.is_some() {
             app.actions.push(Action::SetLyricsFullscreen(false));
         } else if super::plugin_dom::fullscreen_emulated() {

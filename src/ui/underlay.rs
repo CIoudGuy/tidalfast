@@ -1423,7 +1423,6 @@ struct PreparedFilter {
     key_hash: u64,
     style_hash: u64,
     opacity: f32,
-    inverts: bool,
     drop_shadows: Vec<super::super::theme_layout::BoxShadowLayer>,
     corners: CornerRadius,
 }
@@ -1666,7 +1665,7 @@ enum FlushInput {
 
 struct RawFlushData {
     key: FlushPlanKey,
-    overlay_version: u64,
+    theme_version: u64,
     parts: Vec<(String, LayerId, usize)>,
     boxes: Layered,
     movers: Vec<(LayerId, String, Rect, usize)>,
@@ -1683,7 +1682,7 @@ struct RawFlushData {
 /// Paints the boxes themes give the elements no native part paints, at
 /// the end of the pass.
 pub(super) fn flush(ctx: &egui::Context) {
-    if !on() {
+    if !on() || crate::native_theme::is_active() {
         return;
     }
     let _timer = crate::luna::ui_stats::time_underlay_flush();
@@ -2289,7 +2288,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             .collect();
         Some(FlushInput::Build(Box::new(RawFlushData {
             key: plan_key,
-            overlay_version: s.overlay.version,
+            theme_version: s.overlay.theme_version,
             parts,
             boxes,
             movers,
@@ -2495,7 +2494,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                         FILTER
                             .with(|cell| *cell.borrow_mut() = Some((f.filter.clone(), f.opacity)));
                         list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
-                            if f.inverts && picture(&c.shape) {
+                            if picture(&c.shape) {
                                 return;
                             }
                             egui::epaint::shape_transform::adjust_colors(
@@ -3011,7 +3010,6 @@ fn build_flush_plan(mut raw: RawFlushData, ctx: &egui::Context, ppp: f32) -> Flu
                     {
                         return None;
                     }
-                    let inverts = super::contains_ascii_icase(value, "invert(");
                     let corners = if drop_shadows.is_empty() && blur < 0.5 {
                         CornerRadius::ZERO
                     } else {
@@ -3029,7 +3027,7 @@ fn build_flush_plan(mut raw: RawFlushData, ctx: &egui::Context, ppp: f32) -> Flu
                     key.hash(&mut kh);
                     let key_hash = kh.finish();
                     let mut sh = DefaultHasher::new();
-                    raw.overlay_version.hash(&mut sh);
+                    raw.theme_version.hash(&mut sh);
                     value.hash(&mut sh);
                     corners.hash(&mut sh);
                     opacity.to_bits().hash(&mut sh);
@@ -3043,7 +3041,6 @@ fn build_flush_plan(mut raw: RawFlushData, ctx: &egui::Context, ppp: f32) -> Flu
                         key_hash,
                         style_hash,
                         opacity,
-                        inverts,
                         drop_shadows,
                         corners,
                     })
@@ -5042,5 +5039,103 @@ mod theme_underlay_tests {
         });
         super::super::test_overlay(None);
         super::super::test_clear_underlay();
+    }
+
+    #[test]
+    fn underlay_filter_skips_textured_picture_quads_and_flush_skips_when_native_active() {
+        let host_rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 80.0));
+        let tree = Arc::new(HostTree {
+            nodes: vec![HostNode {
+                key: "pic-host".into(),
+                parent: None,
+                tag: "div".into(),
+                rect: Some([10.0, 10.0, 120.0, 80.0]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut o = DomOverlay {
+            version: 88,
+            ..Default::default()
+        };
+        o.hosts.insert(
+            "pic-host".into(),
+            HostOverride {
+                style: Style {
+                    filter: Some("sepia(1) hue-rotate(140deg) saturate(3)".into()),
+                    background_color: Some("rgba(10, 250, 40, 0.8)".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        super::super::test_clear_underlay();
+        super::super::test_overlay(Some(o.clone()));
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture(
+            "underlay-pic-test",
+            egui::ColorImage::filled([4, 4], egui::Color32::WHITE),
+            egui::TextureOptions::NEAREST,
+        );
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let painter = ui.ctx().layer_painter(LayerId::background());
+                let mut mesh = egui::Mesh::with_texture(tex.id());
+                mesh.add_rect_with_uv(
+                    host_rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                painter.add(egui::Shape::mesh(mesh));
+                super::super::test_underlay_flush(ui.ctx(), Arc::clone(&tree));
+            },
+        );
+        out.textures_delta.clear();
+        fn find_mesh_tint(shape: &egui::Shape, id: egui::TextureId) -> Option<egui::Color32> {
+            match shape {
+                egui::Shape::Mesh(m) if m.texture_id == id => m.vertices.first().map(|v| v.color),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find_mesh_tint(s, id)),
+                _ => None,
+            }
+        }
+        let pic_tint = out
+            .shapes
+            .iter()
+            .find_map(|s| find_mesh_tint(&s.shape, tex.id()));
+        assert_eq!(
+            pic_tint,
+            Some(egui::Color32::WHITE),
+            "textured picture quad must never be tinted by active CSS filter: {pic_tint:?}"
+        );
+
+        // When a native theme is active, underlay::flush must be a no-op.
+        let resolved = crate::native_theme::resolve(
+            crate::native_theme::presets::by_id("builtin:amoled-midnight").unwrap(),
+            true,
+            1,
+        )
+        .unwrap();
+        crate::native_theme::set(Some(Arc::new(resolved)));
+        let mut out_native = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                super::super::test_underlay_flush(ui.ctx(), Arc::clone(&tree));
+            },
+        );
+        out_native.textures_delta.clear();
+        crate::native_theme::clear();
+        super::super::test_overlay(None);
+        super::super::test_clear_underlay();
+        assert!(
+            out_native.shapes.is_empty(),
+            "underlay::flush must not emit CSS boxes while native_theme is active"
+        );
     }
 }

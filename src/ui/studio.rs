@@ -76,10 +76,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn card_surface(palette: &Palette) -> Color32 {
-    if palette.dark {
+    if palette.tidal_dark() {
         Color32::from_rgb(0x14, 0x14, 0x14)
     } else {
-        palette.surface
+        palette.panel
+    }
+}
+
+fn studio_card_radius() -> CornerRadius {
+    crate::native_theme::active().map_or(CornerRadius::same(CARD_RADIUS as u8), |nt| {
+        CornerRadius::same(nt.corners.card.clamp(0.0, 255.0).round() as u8)
+    })
+}
+
+fn paint_card_border(ui: &egui::Ui, rect: Rect, radius: CornerRadius) {
+    if let Some(stroke) = crate::native_theme::active()
+        .as_deref()
+        .and_then(crate::native_theme::paint::region_stroke)
+    {
+        ui.painter()
+            .rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
     }
 }
 
@@ -208,8 +224,9 @@ fn profile_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stud
         } else {
             bg
         };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(CARD_RADIUS as u8), hover_bg);
+        let radius = studio_card_radius();
+        ui.painter().rect_filled(rect, radius, hover_bg);
+        paint_card_border(ui, rect, radius);
 
         widgets::paint_cover(
             ui,
@@ -366,8 +383,9 @@ fn upload_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Studi
         } else {
             bg
         };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(CARD_RADIUS as u8), fill);
+        let radius = studio_card_radius();
+        ui.painter().rect_filled(rect, radius, fill);
+        paint_card_border(ui, rect, radius);
 
         let title_galley = ui.painter().layout_no_wrap(
             gettext(app.locale, "Upload").into_owned(),
@@ -413,12 +431,12 @@ fn upload_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Studi
         }
     }
 
-    let btn_fill = if palette.dark {
+    let btn_fill = if palette.tidal_dark() {
         Color32::from_white_alpha(20)
     } else {
         palette.surface_active
     };
-    let btn_hover = if palette.dark {
+    let btn_hover = if palette.tidal_dark() {
         Color32::from_white_alpha(38)
     } else {
         palette.outline
@@ -496,8 +514,9 @@ fn insights_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stu
         } else {
             bg
         };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(CARD_RADIUS as u8), fill);
+        let radius = studio_card_radius();
+        ui.painter().rect_filled(rect, radius, fill);
+        paint_card_border(ui, rect, radius);
 
         let title_galley =
             ui.painter()
@@ -530,12 +549,12 @@ fn insights_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stu
         }
     }
 
-    let btn_fill = if palette.dark {
+    let btn_fill = if palette.tidal_dark() {
         Color32::from_white_alpha(20)
     } else {
         palette.surface_active
     };
-    let btn_hover = if palette.dark {
+    let btn_hover = if palette.tidal_dark() {
         Color32::from_white_alpha(38)
     } else {
         palette.outline

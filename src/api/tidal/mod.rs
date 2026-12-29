@@ -50,8 +50,8 @@ pub const API_BASE: &str = "https://api.tidal.com/v1";
 pub const V2_BASE: &str = "https://api.tidal.com/v2";
 /// TIDAL's OpenAPI host, for `trackManifests`.
 pub const OPENAPI_BASE: &str = "https://openapi.tidal.com/v2";
-/// The web player's version, which TIDAL's newer endpoints expect.
-const CLIENT_VERSION: &str = "2025.7.16";
+/// The web player's version, which TIDAL's v2 endpoints expect.
+const CLIENT_VERSION: &str = "2026.12.15";
 const LOCALE: &str = "en_US";
 /// How many activities the Feed counter's check asks for (TIDAL 2.46.0's
 /// `limit=9`); it reads only the count of unseen ones.
@@ -347,19 +347,29 @@ fn parse_imf_fixdate(s: &str) -> Option<std::time::SystemTime> {
     Some(std::time::UNIX_EPOCH + Duration::from_secs(secs as u64))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Surface {
+    V1,
+    V2,
+    OpenApi,
+}
+
 #[derive(Clone)]
 struct Call {
     method: Method,
     url: String,
+    /// Which TIDAL API host this call targets; `None` falls back to matching
+    /// against the client's configured base URLs.
+    surface: Option<Surface>,
     query: Vec<(String, String)>,
     form: Option<Vec<(String, String)>>,
     /// A JSON:API body (`application/vnd.api+json`).
     json_api: Option<String>,
     if_none_match: Option<String>,
-    /// Extra request headers (the web player's `x-tidal-authenticated-*`).
+    /// Extra request headers (e.g. `x-tidal-authenticated-userid`).
     headers: Vec<(String, String)>,
     /// The address goes out as written: the account's country is not added
-    /// (a plugin's own openapi call, which says where it wants one).
+    /// (endpoints that reject `countryCode`, or a plugin's own openapi call).
     as_written: bool,
     /// Playback stream requests bypass the background browse concurrency cap
     /// so starting or skipping a song never queues behind page/plugin fetches.
@@ -371,6 +381,7 @@ impl Call {
         Self {
             method,
             url,
+            surface: None,
             query: Vec::new(),
             form: None,
             json_api: None,
@@ -381,13 +392,37 @@ impl Call {
         }
     }
 
+    fn v1(method: Method, url: String) -> Self {
+        Self {
+            surface: Some(Surface::V1),
+            ..Self::new(method, url)
+        }
+    }
+
+    fn v2(method: Method, url: String) -> Self {
+        Self {
+            surface: Some(Surface::V2),
+            ..Self::new(method, url)
+        }
+    }
+
+    fn openapi(method: Method, url: String) -> Self {
+        Self {
+            surface: Some(Surface::OpenApi),
+            ..Self::new(method, url)
+        }
+    }
+
+    fn no_country(mut self) -> Self {
+        self.as_written = true;
+        self
+    }
+
     fn priority(mut self) -> Self {
         self.priority = true;
         self
     }
 
-    /// Only the demo builds' API probe sends extra headers.
-    #[cfg(feature = "demo")]
     fn header(mut self, key: &str, value: impl ToString) -> Self {
         self.headers.push((key.to_string(), value.to_string()));
         self
@@ -909,12 +944,47 @@ impl TidalClient {
         self.send_keeping(call, false).await
     }
 
+    fn surface_for(&self, call: &Call) -> Surface {
+        if let Some(surface) = call.surface {
+            return surface;
+        }
+        if self.openapi_base != self.api_base && call.url.starts_with(&self.openapi_base) {
+            Surface::OpenApi
+        } else if (self.v2_base != self.api_base && call.url.starts_with(&self.v2_base))
+            || call.url.contains("/my-activity/")
+        {
+            Surface::V2
+        } else {
+            Surface::V1
+        }
+    }
+
     /// [`Self::send`]; with `keep_errors`, TIDAL's own error answer (status
     /// and body as sent) comes back as a reply instead of an error. Expired
     /// tokens are still refreshed, and rate limits still waited out.
     async fn send_keeping(&self, call: Call, keep_errors: bool) -> Result<Reply> {
         let tokens = self.tokens()?;
         let _activity = ActivityGuard::begin(&self.activity);
+        let surface = self.surface_for(&call);
+        let is_mutation = !matches!(call.method, Method::GET | Method::HEAD);
+        let has_header = |name: &str| {
+            call.headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case(name))
+        };
+        let default_accept = (!has_header("accept")).then_some(match surface {
+            Surface::OpenApi => "application/vnd.api+json",
+            Surface::V1 | Surface::V2 => "application/json",
+        });
+        // Generate one Idempotency-Key per OpenAPI mutation before the retry
+        // loop so transient retries reuse the same key and never duplicate writes.
+        let idempotency_key =
+            (surface == Surface::OpenApi && is_mutation && !has_header("idempotency-key"))
+                .then(crate::play_report::uuid_v4);
+        let has_idempotency_key = idempotency_key.is_some() || has_header("idempotency-key");
+        let retry_transient = call.idempotent()
+            || (surface == Surface::OpenApi && is_mutation && has_idempotency_key);
+        let send_country = !call.as_written && !(surface == Surface::OpenApi && is_mutation);
         let mut refreshed = false;
         let mut attempt = 0;
         loop {
@@ -937,9 +1007,17 @@ impl TidalClient {
             let country = tokens.country_code();
             let mut request = http
                 .request(call.method.clone(), &call.url)
-                .bearer_auth(&token)
-                .header("x-tidal-client-version", CLIENT_VERSION);
-            if !country.is_empty() && !call.as_written {
+                .bearer_auth(&token);
+            if surface == Surface::V2 {
+                request = request.header("x-tidal-client-version", CLIENT_VERSION);
+            }
+            if let Some(accept) = default_accept {
+                request = request.header(reqwest::header::ACCEPT, accept);
+            }
+            if let Some(key) = &idempotency_key {
+                request = request.header("Idempotency-Key", key);
+            }
+            if !country.is_empty() && send_country {
                 request = request.query(&[("countryCode", country.as_str())]);
             }
             request = request.query(&call.query);
@@ -960,7 +1038,7 @@ impl TidalClient {
             let started = Instant::now();
             let response = match request.send().await {
                 Ok(response) => response,
-                Err(error) if call.idempotent() && attempt < RETRIES => {
+                Err(error) if retry_transient && attempt < RETRIES => {
                     drop(permit);
                     attempt += 1;
                     log::debug!("TIDAL request failed, retrying: {}", error.without_url());
@@ -975,7 +1053,7 @@ impl TidalClient {
                 Ok(body) => body,
                 // Cut off on the way (the network went): no answer, as if
                 // none had come, never an empty one to misread.
-                Err(error) if call.idempotent() && attempt < RETRIES => {
+                Err(error) if retry_transient && attempt < RETRIES => {
                     drop(permit);
                     attempt += 1;
                     log::debug!("TIDAL answer cut off, retrying: {}", error.without_url());
@@ -1048,7 +1126,10 @@ impl TidalClient {
                     self.cool_down(wait).await;
                     continue;
                 }
-                500..=599 if call.idempotent() && attempt < RETRIES => {
+                500..=599
+                    if (call.idempotent() || (status == 503 && retry_transient))
+                        && attempt < RETRIES =>
+                {
                     attempt += 1;
                     let _ = self.http.client().map_err(ApiError::Network)?;
                     let wait = if status == 503 {
@@ -1059,6 +1140,7 @@ impl TidalClient {
                                 parse_retry_after(value, std::time::SystemTime::now())
                             })
                             .unwrap_or_else(|| backoff(attempt))
+                            .min(MAX_RETRY_AFTER)
                     } else {
                         backoff(attempt)
                     };
@@ -1110,12 +1192,12 @@ impl TidalClient {
 
     /// Who the token belongs to and their store country.
     pub async fn session(&self) -> Result<SessionInfo> {
-        self.get(Call::new(Method::GET, self.v1("sessions"))).await
+        self.get(Call::v1(Method::GET, self.v1("sessions"))).await
     }
 
     pub async fn subscription(&self) -> Result<Subscription> {
         let value: Value = self
-            .get(Call::new(Method::GET, self.user_path("subscription")?))
+            .get(Call::v1(Method::GET, self.user_path("subscription")?))
             .await?;
         let text = |value: &Value| value.as_str().map(str::to_string);
         Ok(Subscription {
@@ -1134,7 +1216,7 @@ impl TidalClient {
     pub async fn me(&self) -> Result<User> {
         let user_id = self.user_id()?;
         let (value, subscription) = tokio::join!(
-            self.get::<Value>(Call::new(Method::GET, self.v1(&format!("users/{user_id}")))),
+            self.get::<Value>(Call::v1(Method::GET, self.v1(&format!("users/{user_id}")))),
             self.subscription(),
         );
         let value = value?;
@@ -1159,7 +1241,7 @@ impl TidalClient {
         let mut profile_name = None;
         if (images.is_empty() || full_name.is_none())
             && let Ok(Some(profile)) = self
-                .get_optional::<Value>(Call::new(
+                .get_optional::<Value>(Call::v2(
                     Method::GET,
                     self.v2(&format!("profiles/{user_id}")),
                 ))
@@ -1197,7 +1279,7 @@ impl TidalClient {
     pub async fn profile(&self, user_id: &str) -> Result<crate::api::models::Profile> {
         let own = self.user_id().ok().map(|id| id.to_string()) == Some(user_id.to_string());
         let (profile, playlists, account) = tokio::join!(
-            self.get::<Value>(Call::new(
+            self.get::<Value>(Call::v2(
                 Method::GET,
                 self.v2(&format!("profiles/{user_id}"))
             )),
@@ -1230,7 +1312,7 @@ impl TidalClient {
         let mut offset: u32 = 0;
 
         for page_index in 0..MAX_PAGES {
-            let mut call = Call::new(
+            let mut call = Call::v2(
                 Method::GET,
                 self.v2(&format!("user-playlists/{user_id}/public")),
             )
@@ -1285,7 +1367,7 @@ impl TidalClient {
     /// caller asks again later instead of remembering a guess.
     pub async fn user_name(&self, user_id: &str) -> Result<Option<String>> {
         let found = self
-            .get::<Value>(Call::new(
+            .get::<Value>(Call::v2(
                 Method::GET,
                 self.v2(&format!("profiles/{user_id}")),
             ))
@@ -1320,7 +1402,7 @@ impl TidalClient {
     pub async fn feed(&self) -> Result<Feed> {
         let value: Value = self
             .get(
-                Call::new(Method::GET, self.v2("feed/activities"))
+                Call::v2(Method::GET, self.v2("feed/activities"))
                     .query("userId", self.user_id()?)
                     .query("deviceType", "BROWSER")
                     .query("locale", LOCALE),
@@ -1337,7 +1419,7 @@ impl TidalClient {
         super::client::unseen(async {
             let value: Value = self
                 .get(
-                    Call::new(Method::GET, self.v2("feed/activities"))
+                    Call::v2(Method::GET, self.v2("feed/activities"))
                         .query("userId", self.user_id()?)
                         .query("limit", FEED_CHECK_LIMIT)
                         .query("deviceType", "BROWSER")
@@ -1357,7 +1439,7 @@ impl TidalClient {
     pub async fn mark_feed_seen(&self) -> Result<()> {
         super::client::unseen(async {
             self.send(
-                Call::new(Method::PUT, self.v2("feed/activities/seen"))
+                Call::v2(Method::PUT, self.v2("feed/activities/seen"))
                     .query("userId", self.user_id()?)
                     .query("deviceType", "BROWSER")
                     .query("locale", LOCALE),
@@ -1377,7 +1459,7 @@ impl TidalClient {
         limit: u32,
     ) -> Result<RawPage<Wrapped<R>>> {
         self.get(
-            Call::new(Method::GET, self.user_path(&format!("favorites/{kind}"))?)
+            Call::v1(Method::GET, self.user_path(&format!("favorites/{kind}"))?)
                 .query("limit", limit)
                 .query("offset", offset)
                 .query("order", "DATE")
@@ -1451,7 +1533,7 @@ impl TidalClient {
     pub async fn favorite_mixes(&self, offset: u32, limit: u32) -> Result<Page<Mix>> {
         let page: RawPage<RawMix> = self
             .get(
-                Call::new(Method::GET, self.v2("favorites/mixes"))
+                Call::v2(Method::GET, self.v2("favorites/mixes"))
                     .query("limit", limit.min(50))
                     .query("offset", offset)
                     .query("order", "DATE")
@@ -1461,8 +1543,56 @@ impl TidalClient {
         Ok(page.map(limit.min(50), convert::mix))
     }
 
+    /// Favourite mix ids (`v2/favorites/mixes/ids`), paged 500 at a time by
+    /// cursor, falling back to `v2/favorites/mixes` if the ids endpoint answers
+    /// 404 or 405.
+    async fn favorite_mix_ids(&self) -> Result<HashSet<String>> {
+        const PAGE_SIZE: u32 = 500;
+        const MAX_PAGES: usize = 20;
+        let mut mixes = HashSet::new();
+        let mut cursor: Option<String> = None;
+        for page_index in 0..MAX_PAGES {
+            let call = Call::v2(Method::GET, self.v2("favorites/mixes/ids"))
+                .query("limit", PAGE_SIZE)
+                .query("cursor", cursor.as_deref().unwrap_or(""));
+            let page: Value = match self.get(call).await {
+                Ok(page) => page,
+                Err(ApiError::Status {
+                    status: 404 | 405, ..
+                }) if page_index == 0 => {
+                    let mut offset = 0;
+                    loop {
+                        let page = self.favorite_mixes(offset, 50).await?;
+                        mixes.extend(page.items.iter().map(|mix| mix.id.clone()));
+                        match page.next_offset() {
+                            Some(next) if next < 1000 => offset = next,
+                            _ => break,
+                        }
+                    }
+                    return Ok(mixes);
+                }
+                Err(error) => return Err(error),
+            };
+            let list = page["content"]
+                .as_array()
+                .or_else(|| page["items"].as_array());
+            if let Some(items) = list {
+                for item in items {
+                    if let Some(id) = json_id(item).or_else(|| json_id(&item["id"])) {
+                        mixes.insert(id);
+                    }
+                }
+            }
+            match page["cursor"].as_str().filter(|next| !next.is_empty()) {
+                Some(next) if Some(next) != cursor.as_deref() => cursor = Some(next.to_string()),
+                _ => break,
+            }
+        }
+        Ok(mixes)
+    }
+
     async fn favourite_ids(&self) -> Result<FavouriteIds> {
-        self.get(Call::new(Method::GET, self.user_path("favorites/ids")?))
+        self.get(Call::v1(Method::GET, self.user_path("favorites/ids")?))
             .await
     }
 
@@ -1483,11 +1613,11 @@ impl TidalClient {
             let url = self.user_path(&format!("favorites/{kind}s"))?;
             let joined = ids.join(",");
             let sent = self
-                .send(Call::new(Method::POST, url.clone()).form(plural, &joined))
+                .send(Call::v1(Method::POST, url.clone()).form(plural, &joined))
                 .await;
             if let Err(ApiError::Status { status: 400, .. }) = sent {
                 // Older deployments take the singular name.
-                self.send(Call::new(Method::POST, url).form(singular, &joined))
+                self.send(Call::v1(Method::POST, url).form(singular, &joined))
                     .await?;
             } else {
                 sent?;
@@ -1499,7 +1629,7 @@ impl TidalClient {
         let mixes: Vec<&str> = uris.iter().filter_map(|uri| uri_id(uri, "mix")).collect();
         if !mixes.is_empty() {
             self.send(
-                Call::new(Method::PUT, self.v2("favorites/mixes/add"))
+                Call::v2(Method::PUT, self.v2("favorites/mixes/add"))
                     .query("mixIds", mixes.join(","))
                     .query("onArtifactNotFound", "FAIL"),
             )
@@ -1512,7 +1642,7 @@ impl TidalClient {
         for kind in ["track", "album", "artist", "video"] {
             for id in uris.iter().filter_map(|uri| uri_id(uri, kind)) {
                 let url = self.user_path(&format!("favorites/{kind}s/{id}"))?;
-                match self.send(Call::new(Method::DELETE, url)).await {
+                match self.send(Call::v1(Method::DELETE, url)).await {
                     // Already gone is what was asked for.
                     Ok(_) | Err(ApiError::Status { status: 404, .. }) => {}
                     Err(error) => return Err(error),
@@ -1525,7 +1655,7 @@ impl TidalClient {
         let mixes: Vec<&str> = uris.iter().filter_map(|uri| uri_id(uri, "mix")).collect();
         if !mixes.is_empty() {
             self.send(
-                Call::new(Method::PUT, self.v2("favorites/mixes/remove"))
+                Call::v2(Method::PUT, self.v2("favorites/mixes/remove"))
                     .query("mixIds", mixes.join(",")),
             )
             .await?;
@@ -1541,7 +1671,7 @@ impl TidalClient {
         };
         // Live 2026-10-17: the singular `trackId` is the field; `trackIds`
         // answers 404.
-        self.send(Call::new(Method::POST, self.user_path("blocks/tracks")?).form("trackId", id))
+        self.send(Call::v1(Method::POST, self.user_path("blocks/tracks")?).form("trackId", id))
             .await?;
         Ok(())
     }
@@ -1565,7 +1695,7 @@ impl TidalClient {
         loop {
             let page: Page = self
                 .get(
-                    Call::new(Method::GET, self.user_path(&format!("blocks/{kind}"))?)
+                    Call::v1(Method::GET, self.user_path(&format!("blocks/{kind}"))?)
                         .query("limit", PAGE.to_string())
                         .query("offset", items.len().to_string()),
                 )
@@ -1630,7 +1760,7 @@ impl TidalClient {
             return Ok(());
         };
         match self
-            .send(Call::new(
+            .send(Call::v1(
                 Method::DELETE,
                 self.user_path(&format!("blocks/tracks/{id}"))?,
             ))
@@ -1651,12 +1781,12 @@ impl TidalClient {
         };
         if blocked {
             self.send(
-                Call::new(Method::POST, self.user_path("blocks/artists")?).form("artistId", id),
+                Call::v1(Method::POST, self.user_path("blocks/artists")?).form("artistId", id),
             )
             .await?;
         } else {
             match self
-                .send(Call::new(
+                .send(Call::v1(
                     Method::DELETE,
                     self.user_path(&format!("blocks/artists/{id}"))?,
                 ))
@@ -1673,18 +1803,11 @@ impl TidalClient {
     /// Whether each URI is a favourite, in the order of `uris`.
     pub async fn contains(&self, uris: &[String]) -> Result<Vec<bool>> {
         let ids = self.favourite_ids().await?;
-        let mut mixes = HashSet::new();
-        if uris.iter().any(|uri| uri_id(uri, "mix").is_some()) {
-            let mut offset = 0;
-            loop {
-                let page = self.favorite_mixes(offset, 50).await?;
-                mixes.extend(page.items.iter().map(|mix| mix.id.clone()));
-                match page.next_offset() {
-                    Some(next) if next < 1000 => offset = next,
-                    _ => break,
-                }
-            }
-        }
+        let mixes = if uris.iter().any(|uri| uri_id(uri, "mix").is_some()) {
+            self.favorite_mix_ids().await?
+        } else {
+            HashSet::new()
+        };
         Ok(uris.iter().map(|uri| ids.contains(uri, &mixes)).collect())
     }
 
@@ -1695,7 +1818,7 @@ impl TidalClient {
         let limit = limit.min(50);
         let combined: Result<RawPage<CombinedPlaylist>> = self
             .get(
-                Call::new(
+                Call::v1(
                     Method::GET,
                     self.user_path("playlistsAndFavoritePlaylists")?,
                 )
@@ -1722,7 +1845,7 @@ impl TidalClient {
     pub async fn own_playlists(&self, offset: u32, limit: u32) -> Result<Page<Playlist>> {
         let page: RawPage<RawPlaylist> = self
             .get(
-                Call::new(Method::GET, self.user_path("playlists")?)
+                Call::v1(Method::GET, self.user_path("playlists")?)
                     .query("limit", limit.min(50))
                     .query("offset", offset),
             )
@@ -1732,7 +1855,7 @@ impl TidalClient {
 
     pub async fn playlist(&self, id: &str) -> Result<Playlist> {
         let raw: RawPlaylist = self
-            .get(Call::new(Method::GET, self.v1(&format!("playlists/{id}"))))
+            .get(Call::v1(Method::GET, self.v1(&format!("playlists/{id}"))))
             .await?;
         Ok(convert::playlist(raw))
     }
@@ -1750,7 +1873,7 @@ impl TidalClient {
         }
         let reply = self
             .send(
-                Call::new(Method::GET, self.v1(&format!("playlists/{id}/items")))
+                Call::v1(Method::GET, self.v1(&format!("playlists/{id}/items")))
                     .query("limit", limit)
                     .query("offset", offset)
                     .query("order", "INDEX")
@@ -1847,7 +1970,7 @@ impl TidalClient {
         if !self.playlist_is_v1_broken(id) {
             let reply = self
                 .send(
-                    Call::new(Method::GET, self.v1(&format!("playlists/{id}/items")))
+                    Call::v1(Method::GET, self.v1(&format!("playlists/{id}/items")))
                         .query("limit", 1)
                         .query("offset", 0)
                         .query("order", "INDEX")
@@ -1869,7 +1992,7 @@ impl TidalClient {
         // v1 cannot list this playlist (a video is in it; live 2026-10-18):
         // the playlist itself carries the ETag and the length.
         let reply = self
-            .send(Call::new(Method::GET, self.v1(&format!("playlists/{id}"))))
+            .send(Call::v1(Method::GET, self.v1(&format!("playlists/{id}"))))
             .await?;
         let etag = reply
             .etag
@@ -1909,7 +2032,7 @@ impl TidalClient {
         }
         let body = serde_json::json!({ "data": { "type": "playlists", "attributes": attributes } });
         let reply = self
-            .send(Call::new(Method::POST, self.openapi("playlists")).json_api(&body))
+            .send(Call::openapi(Method::POST, self.openapi("playlists")).json_api(&body))
             .await?;
         let document: Value = decode(&reply.body)?;
         let mut playlist =
@@ -1948,7 +2071,7 @@ impl TidalClient {
             "data": { "id": id, "type": "playlists", "attributes": attributes }
         });
         self.send(
-            Call::new(Method::PATCH, self.openapi(&format!("playlists/{id}"))).json_api(&body),
+            Call::openapi(Method::PATCH, self.openapi(&format!("playlists/{id}"))).json_api(&body),
         )
         .await?;
         Ok(())
@@ -1984,7 +2107,7 @@ impl TidalClient {
     async fn add_playlist_relationship(&self, id: &str, items: &[(&str, &str)]) -> Result<()> {
         let added = self
             .send(
-                Call::new(
+                Call::openapi(
                     Method::POST,
                     format!("{}/playlists/{id}/relationships/items", self.openapi_base),
                 )
@@ -2040,7 +2163,7 @@ impl TidalClient {
             let url = self.v1(&format!("playlists/{id}/items"));
             let edit = self
                 .playlist_edit(id, |etag, total| {
-                    Call::new(Method::POST, url.clone())
+                    Call::v1(Method::POST, url.clone())
                         .etag(etag)
                         .form("trackIds", &joined)
                         .form("toIndex", position.unwrap_or(total))
@@ -2154,7 +2277,7 @@ impl TidalClient {
             let url = self.v1(&format!("playlists/{id}/items/{list}"));
             let reply = self
                 .playlist_edit(id, |etag, _| {
-                    Call::new(Method::DELETE, url.clone())
+                    Call::v1(Method::DELETE, url.clone())
                         .etag(etag)
                         .query("order", "INDEX")
                         .query("orderDirection", "ASC")
@@ -2191,7 +2314,7 @@ impl TidalClient {
         let url = self.v1(&format!("playlists/{id}/items/{range_start}"));
         let reply = self
             .playlist_edit(id, |etag, _| {
-                Call::new(Method::POST, url.clone())
+                Call::v1(Method::POST, url.clone())
                     .etag(etag)
                     .form("toIndex", insert_before)
             })
@@ -2210,7 +2333,7 @@ impl TidalClient {
     /// Adds someone else's playlist to the collection.
     pub async fn follow_playlist(&self, id: &str) -> Result<()> {
         self.send(
-            Call::new(
+            Call::v2(
                 Method::PUT,
                 self.v2("my-collection/playlists/folders/add-favorites"),
             )
@@ -2224,7 +2347,7 @@ impl TidalClient {
     /// Removes a playlist from the collection without deleting it.
     pub async fn unfollow_playlist(&self, id: &str) -> Result<()> {
         self.send(
-            Call::new(
+            Call::v2(
                 Method::PUT,
                 self.v2("my-collection/playlists/folders/remove"),
             )
@@ -2234,14 +2357,33 @@ impl TidalClient {
         Ok(())
     }
 
-    /// Deletes one of the account's own playlists.
+    /// Deletes one of the account's own playlists via OpenAPI v2, falling back
+    /// to v1 when an older host answers 404 or 405.
     pub async fn delete_playlist(&self, id: &str) -> Result<()> {
-        self.send(Call::new(
-            Method::DELETE,
-            self.v1(&format!("playlists/{id}")),
-        ))
-        .await?;
-        Ok(())
+        let deleted = self
+            .send(Call::openapi(
+                Method::DELETE,
+                self.openapi(&format!("playlists/{id}")),
+            ))
+            .await;
+        match deleted {
+            Ok(_) => {
+                self.forget_playlist_read(id);
+                Ok(())
+            }
+            Err(ApiError::Status {
+                status: 404 | 405, ..
+            }) => {
+                self.send(Call::v1(
+                    Method::DELETE,
+                    self.v1(&format!("playlists/{id}")),
+                ))
+                .await?;
+                self.forget_playlist_read(id);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     // ---- playlist folders ------------------------------------------------------
@@ -2263,7 +2405,7 @@ impl TidalClient {
             let mut playlist_ids = Vec::new();
             let mut children = Vec::new();
             loop {
-                let mut call = Call::new(Method::GET, self.v2("my-collection/playlists/folders"))
+                let mut call = Call::v2(Method::GET, self.v2("my-collection/playlists/folders"))
                     .query("folderId", &folder_id)
                     .query("limit", 50)
                     .query("order", "DATE")
@@ -2329,7 +2471,7 @@ impl TidalClient {
     /// Makes an empty folder at the top level.
     pub async fn create_folder(&self, name: &str) -> Result<()> {
         self.send(
-            Call::new(
+            Call::v2(
                 Method::PUT,
                 self.v2("my-collection/playlists/folders/create-folder"),
             )
@@ -2342,7 +2484,7 @@ impl TidalClient {
 
     pub async fn rename_folder(&self, id: &str, name: &str) -> Result<()> {
         self.send(
-            Call::new(
+            Call::v2(
                 Method::PUT,
                 self.v2("my-collection/playlists/folders/rename"),
             )
@@ -2363,7 +2505,7 @@ impl TidalClient {
         // only a folder read back as empty (whatever was known before).
         let page: serde_json::Value = self
             .get(
-                Call::new(Method::GET, self.v2("my-collection/playlists/folders"))
+                Call::v2(Method::GET, self.v2("my-collection/playlists/folders"))
                     .query("folderId", id)
                     .query("limit", 50),
             )
@@ -2375,7 +2517,7 @@ impl TidalClient {
             return Err(ApiError::FolderNotEmpty);
         }
         self.send(
-            Call::new(
+            Call::v2(
                 Method::PUT,
                 self.v2("my-collection/playlists/folders/remove"),
             )
@@ -2397,7 +2539,7 @@ impl TidalClient {
             .collect::<Vec<_>>()
             .join(",");
         self.send(
-            Call::new(Method::PUT, self.v2("my-collection/playlists/folders/move"))
+            Call::v2(Method::PUT, self.v2("my-collection/playlists/folders/move"))
                 .query("folderId", folder_id.unwrap_or("root"))
                 .query("trns", trns),
         )
@@ -2483,7 +2625,7 @@ impl TidalClient {
         {
             return decode(&body);
         }
-        let mut call = Call::new(Method::GET, self.v1(path));
+        let mut call = Call::v1(Method::GET, self.v1(path));
         for (key, value) in query {
             call = call.query(key, value);
         }
@@ -2537,7 +2679,7 @@ impl TidalClient {
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|_| ApiError::Decode("the request method".into()))?;
         let method_is_get = method == Method::GET;
-        let mut call = Call::new(method, self.v1(path));
+        let mut call = Call::v1(method, self.v1(path));
         for (key, value) in query {
             call = call.query(key, value);
         }
@@ -2600,7 +2742,7 @@ impl TidalClient {
     ) -> Result<(u16, String, Option<String>)> {
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|_| ApiError::Decode("the request method".into()))?;
-        let mut call = Call::new(method, self.v2(path));
+        let mut call = Call::v2(method, self.v2(path));
         for (key, value) in query {
             call = call.query(key, value);
         }
@@ -2636,7 +2778,7 @@ impl TidalClient {
     ) -> Result<(u16, String, Option<String>)> {
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|_| ApiError::Decode("the request method".into()))?;
-        let mut call = Call::new(method, format!("{}/{target}", self.openapi_base));
+        let mut call = Call::openapi(method, format!("{}/{target}", self.openapi_base));
         call.as_written = true;
         call.headers = headers;
         call.json_api = body;
@@ -2667,7 +2809,13 @@ impl TidalClient {
             }
             _ => self.v2(path),
         };
-        let mut call = Call::new(Method::GET, url);
+        let mut call = if url.starts_with("https://openapi.tidal.com/") {
+            Call::openapi(Method::GET, url)
+        } else if url.starts_with("https://api.tidal.com/v1/") {
+            Call::v1(Method::GET, url)
+        } else {
+            Call::v2(Method::GET, url)
+        };
         for (key, value) in query {
             // `h:<name>=<value>` sends a header instead of a query value.
             call = match key.strip_prefix("h:") {
@@ -2680,7 +2828,7 @@ impl TidalClient {
 
     pub async fn track(&self, id: &str) -> Result<Track> {
         let raw: RawTrack = self
-            .get(Call::new(Method::GET, self.v1(&format!("tracks/{id}"))))
+            .get(Call::v1(Method::GET, self.v1(&format!("tracks/{id}"))))
             .await?;
         Ok(convert::track(raw))
     }
@@ -2688,7 +2836,7 @@ impl TidalClient {
     /// An album's metadata only (no tracks fetch), used for lightweight cover resolution.
     pub async fn album_meta(&self, id: &str) -> Result<Album> {
         let raw: RawAlbum = self
-            .get(Call::new(Method::GET, self.v1(&format!("albums/{id}"))))
+            .get(Call::v1(Method::GET, self.v1(&format!("albums/{id}"))))
             .await?;
         Ok(convert::album(raw))
     }
@@ -2696,7 +2844,7 @@ impl TidalClient {
     /// An album with its first page of tracks in `tracks`.
     pub async fn album(&self, id: &str) -> Result<Album> {
         let (album, tracks) = tokio::join!(
-            self.get::<RawAlbum>(Call::new(Method::GET, self.v1(&format!("albums/{id}")))),
+            self.get::<RawAlbum>(Call::v1(Method::GET, self.v1(&format!("albums/{id}")))),
             self.album_tracks(id, 0, ITEMS_LIMIT),
         );
         let mut album = convert::album(album?);
@@ -2718,9 +2866,10 @@ impl TidalClient {
         let limit = limit.min(ITEMS_LIMIT);
         match self
             .get::<RawPage<Value>>(
-                Call::new(Method::GET, self.v1(&format!("albums/{id}/items")))
+                Call::v1(Method::GET, self.v1(&format!("albums/{id}/items")))
                     .query("limit", limit)
-                    .query("offset", offset),
+                    .query("offset", offset)
+                    .query("replace", "true"),
             )
             .await
         {
@@ -2730,7 +2879,7 @@ impl TidalClient {
             {
                 let page: RawPage<RawTrack> = self
                     .get(
-                        Call::new(Method::GET, self.v1(&format!("albums/{id}/tracks")))
+                        Call::v1(Method::GET, self.v1(&format!("albums/{id}/tracks")))
                             .query("limit", limit)
                             .query("offset", offset),
                     )
@@ -2743,7 +2892,7 @@ impl TidalClient {
 
     pub async fn artist(&self, id: &str) -> Result<Artist> {
         let raw: RawArtist = self
-            .get(Call::new(Method::GET, self.v1(&format!("artists/{id}"))))
+            .get(Call::v1(Method::GET, self.v1(&format!("artists/{id}"))))
             .await?;
         Ok(convert::artist(raw))
     }
@@ -2758,7 +2907,7 @@ impl TidalClient {
         let limit = limit.clamp(1, ITEMS_LIMIT);
         let page: RawPage<RawTrack> = self
             .get(
-                Call::new(Method::GET, self.v1(&format!("artists/{id}/toptracks")))
+                Call::v1(Method::GET, self.v1(&format!("artists/{id}/toptracks")))
                     .query("limit", limit)
                     .query("offset", offset),
             )
@@ -2769,7 +2918,7 @@ impl TidalClient {
     pub async fn artist_top_tracks(&self, id: &str) -> Result<Vec<Track>> {
         let page: RawPage<RawTrack> = self
             .get(
-                Call::new(Method::GET, self.v1(&format!("artists/{id}/toptracks")))
+                Call::v1(Method::GET, self.v1(&format!("artists/{id}/toptracks")))
                     .query("limit", 20)
                     .query("offset", 0),
             )
@@ -2939,7 +3088,7 @@ impl TidalClient {
         let limit = limit.clamp(1, ITEMS_LIMIT);
         let raw: RawPage<RawAlbum> = self
             .get(
-                Call::new(Method::GET, self.v1(&format!("artists/{id}/albums")))
+                Call::v1(Method::GET, self.v1(&format!("artists/{id}/albums")))
                     .query("filter", group.filter())
                     .query("limit", limit)
                     .query("offset", offset),
@@ -3060,10 +3209,7 @@ impl TidalClient {
     /// source; `None` when TIDAL has none.
     pub async fn artist_bio(&self, id: &str) -> Result<Option<crate::api::bio::ArtistBio>> {
         let bio: Option<Value> = self
-            .get_optional(Call::new(
-                Method::GET,
-                self.v1(&format!("artists/{id}/bio")),
-            ))
+            .get_optional(Call::v1(Method::GET, self.v1(&format!("artists/{id}/bio"))))
             .await?;
         Ok(bio.as_ref().and_then(bio_from))
     }
@@ -3073,7 +3219,7 @@ impl TidalClient {
     /// (it answers 404).
     pub async fn album_review(&self, id: &str) -> Result<Option<crate::api::bio::ArtistBio>> {
         let review: Option<Value> = self
-            .get_optional(Call::new(
+            .get_optional(Call::v1(
                 Method::GET,
                 self.v1(&format!("albums/{id}/review")),
             ))
@@ -3118,7 +3264,12 @@ impl TidalClient {
         let answer = self
             .v1_json(
                 &format!("albums/{id}/items/credits"),
-                &[("limit", "100".into()), ("offset", offset.to_string())],
+                &[
+                    ("limit", "100".into()),
+                    ("offset", offset.to_string()),
+                    ("includeContributors", "true".into()),
+                    ("replace", "true".into()),
+                ],
             )
             .await;
         match answer {
@@ -3139,7 +3290,7 @@ impl TidalClient {
         let limit = limit.clamp(1, ITEMS_LIMIT);
         let page: RawPage<Wrapped<RawTrack>> = self
             .get(
-                Call::new(
+                Call::v1(
                     Method::GET,
                     self.v1(&format!("playlists/{id}/recommendations/items")),
                 )
@@ -3154,7 +3305,7 @@ impl TidalClient {
     /// resource; `None` when TIDAL gives no count.
     pub async fn artist_followers(&self, id: &str) -> Result<Option<u64>> {
         let document: Option<Value> = self
-            .get_optional(Call::new(
+            .get_optional(Call::openapi(
                 Method::GET,
                 format!("{}/artists/{id}", self.openapi_base),
             ))
@@ -3174,7 +3325,7 @@ impl TidalClient {
         let mut artists = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let mut call = Call::new(Method::GET, url.clone())
+            let mut call = Call::openapi(Method::GET, url.clone())
                 .query("include", "similarArtists,similarArtists.profileArt");
             if let Some(cursor) = &cursor {
                 call = call.query("page[cursor]", cursor);
@@ -3203,7 +3354,7 @@ impl TidalClient {
     pub async fn mix(&self, id: &str) -> Result<Mix> {
         let page: Value = self
             .get(
-                Call::new(Method::GET, self.v1("pages/mix"))
+                Call::v1(Method::GET, self.v1("pages/mix"))
                     .query("mixId", id)
                     .query("deviceType", "BROWSER")
                     .query("locale", LOCALE),
@@ -3229,7 +3380,7 @@ impl TidalClient {
         let limit = limit.min(ITEMS_LIMIT);
         let page: RawPage<Wrapped<RawTrack>> = self
             .get(
-                Call::new(Method::GET, self.v1(&format!("mixes/{id}/items")))
+                Call::v1(Method::GET, self.v1(&format!("mixes/{id}/items")))
                     .query("limit", limit)
                     .query("offset", offset),
             )
@@ -3241,7 +3392,7 @@ impl TidalClient {
     pub async fn track_radio(&self, id: &str, limit: u32) -> Result<Vec<Track>> {
         let page: Option<RawPage<RawTrack>> = self
             .get_optional(
-                Call::new(Method::GET, self.v1(&format!("tracks/{id}/radio")))
+                Call::v1(Method::GET, self.v1(&format!("tracks/{id}/radio")))
                     .query("limit", limit.min(ITEMS_LIMIT)),
             )
             .await?;
@@ -3253,7 +3404,7 @@ impl TidalClient {
     /// The id of the track's radio mix, if it has one.
     pub async fn track_mix(&self, id: &str) -> Result<Option<String>> {
         let mix: Option<MixId> = self
-            .get_optional(Call::new(Method::GET, self.v1(&format!("tracks/{id}/mix"))))
+            .get_optional(Call::v1(Method::GET, self.v1(&format!("tracks/{id}/mix"))))
             .await?;
         Ok(mix.map(|mix| mix.id).filter(|id| !id.is_empty()))
     }
@@ -3261,7 +3412,7 @@ impl TidalClient {
     pub async fn artist_radio(&self, id: &str, limit: u32) -> Result<Vec<Track>> {
         let page: Option<RawPage<RawTrack>> = self
             .get_optional(
-                Call::new(Method::GET, self.v1(&format!("artists/{id}/radio")))
+                Call::v1(Method::GET, self.v1(&format!("artists/{id}/radio")))
                     .query("limit", limit.min(ITEMS_LIMIT)),
             )
             .await?;
@@ -3273,10 +3424,7 @@ impl TidalClient {
     /// The id of the artist's radio mix, if it has one.
     pub async fn artist_mix(&self, id: &str) -> Result<Option<String>> {
         let mix: Option<MixId> = self
-            .get_optional(Call::new(
-                Method::GET,
-                self.v1(&format!("artists/{id}/mix")),
-            ))
+            .get_optional(Call::v1(Method::GET, self.v1(&format!("artists/{id}/mix"))))
             .await?;
         Ok(mix.map(|mix| mix.id).filter(|id| !id.is_empty()))
     }
@@ -3345,7 +3493,7 @@ impl TidalClient {
         }
         let raw: RawSearch = self
             .get(
-                Call::new(Method::GET, self.v1("search"))
+                Call::v1(Method::GET, self.v1("search"))
                     .query("query", query)
                     .query("types", types.join(","))
                     .query("limit", SEARCH_LIMIT)
@@ -3357,7 +3505,7 @@ impl TidalClient {
     }
 
     async fn search_v2(&self, query: &str, offset: u32) -> Result<SearchResults> {
-        let mut call = Call::new(Method::GET, self.v2("search/"))
+        let mut call = Call::v2(Method::GET, self.v2("search/"))
             .query("query", query)
             .query("types", search::TYPES);
         for (key, value) in search::search_params(offset) {
@@ -3373,7 +3521,7 @@ impl TidalClient {
     pub async fn suggestions(&self, query: &str) -> Result<SearchSuggestions> {
         let value: Value = self
             .get(
-                Call::new(Method::GET, self.v2("suggestions/"))
+                Call::v2(Method::GET, self.v2("suggestions/"))
                     .query("query", query)
                     .query("explicit", true)
                     .query("hybrid", true),
@@ -3440,7 +3588,7 @@ impl TidalClient {
         let mut shelves = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..HOME_FEED_PAGES {
-            let mut call = Call::new(Method::GET, self.v2(&format!("home/feed/{feed}")))
+            let mut call = Call::v2(Method::GET, self.v2(&format!("home/feed/{feed}")))
                 .query("deviceType", "BROWSER")
                 .query("platform", "WEB")
                 .query("locale", LOCALE)
@@ -3554,8 +3702,8 @@ impl TidalClient {
         let path = pages::normalize_path(path);
         let (path, extra) = path.split_once('?').unwrap_or((path.as_str(), ""));
         let mut call = match path.strip_prefix("v2/") {
-            Some(rest) => Call::new(Method::GET, self.v2(rest)).query("platform", "WEB"),
-            None => Call::new(Method::GET, self.v1(path)),
+            Some(rest) => Call::v2(Method::GET, self.v2(rest)).query("platform", "WEB"),
+            None => Call::v1(Method::GET, self.v1(path)),
         }
         .query("deviceType", "BROWSER")
         .query("locale", LOCALE);
@@ -3578,7 +3726,10 @@ impl TidalClient {
     /// the label line from the track itself, as TIDAL's now-playing view
     /// lists them.
     pub async fn track_credits(&self, track_id: &str) -> Result<crate::model::TrackCredits> {
-        let include = [("includeContributors", "true".to_string())];
+        let include = [
+            ("includeContributors", "true".to_string()),
+            ("limit", "100".to_string()),
+        ];
         let credits_path = format!("tracks/{track_id}/credits");
         let track_path = format!("tracks/{track_id}");
         let (credits, track) = tokio::join!(
@@ -3611,7 +3762,7 @@ impl TidalClient {
     /// them. `None` when it has none: an empty relationship, or refused for
     /// rights (401/403).
     async fn track_lyrics(&self, track_id: &str) -> Result<Option<Value>> {
-        let call = Call::new(
+        let call = Call::openapi(
             Method::GET,
             format!(
                 "{}/tracks/{track_id}/relationships/lyrics",
@@ -3712,10 +3863,11 @@ impl TidalClient {
             Quality::Lossless => &["HEAACV1", "AACLC", "FLAC"],
             Quality::HiResLossless => &["HEAACV1", "AACLC", "FLAC", "FLAC_HIRES"],
         };
-        let mut call = Call::new(
+        let mut call = Call::openapi(
             Method::GET,
             format!("{}/trackManifests/{track_id}", self.openapi_base),
         )
+        .no_country()
         .priority()
         .query("manifestType", "MPEG_DASH")
         .query("uriScheme", "DATA")
@@ -3740,7 +3892,7 @@ impl TidalClient {
     async fn playback_info_at(&self, track_id: &str, quality: Quality) -> Result<StreamInfo> {
         let info: manifest::PlaybackInfo = self
             .get(
-                Call::new(
+                Call::v1(
                     Method::GET,
                     self.v1(&format!("tracks/{track_id}/playbackinfopostpaywall")),
                 )
@@ -3756,7 +3908,7 @@ impl TidalClient {
     /// A music video's metadata.
     pub async fn video(&self, id: &str) -> Result<Video> {
         let raw: convert::RawVideo = self
-            .get(Call::new(Method::GET, self.v1(&format!("videos/{id}"))))
+            .get(Call::v1(Method::GET, self.v1(&format!("videos/{id}"))))
             .await?;
         Ok(convert::video(raw))
     }
@@ -3766,7 +3918,7 @@ impl TidalClient {
     pub async fn video_playback_info(&self, video_id: &str) -> Result<StreamInfo> {
         let info: manifest::PlaybackInfo = self
             .get(
-                Call::new(
+                Call::v1(
                     Method::GET,
                     self.v1(&format!("videos/{video_id}/playbackinfopostpaywall")),
                 )
@@ -3788,31 +3940,65 @@ impl TidalClient {
     }
 
     /// Videos like `video_id`, for the now-playing view's Similar videos:
-    /// TIDAL's suggestions for it, else the artist's other videos.
+    /// TIDAL's suggestions for it (paged by cursor), else the artist's other
+    /// videos.
     pub async fn similar_videos(
         &self,
         video_id: &str,
         artist_id: Option<&str>,
     ) -> Result<Vec<Video>> {
+        const MAX_PAGES: usize = 3;
+        const MAX_VIDEOS: usize = 50;
         let recommended: Result<Vec<Video>> = async {
-            let call = Call::new(
-                Method::GET,
-                format!(
-                    "{}/videos/{video_id}/relationships/suggestedVideos",
-                    self.openapi_base
-                ),
-            )
-            .query(
-                "include",
-                "suggestedVideos,suggestedVideos.thumbnailArt,suggestedVideos.artists",
+            let url = format!(
+                "{}/videos/{video_id}/relationships/suggestedVideos",
+                self.openapi_base
             );
-            let page: Value = self.get(call).await?;
-            let document = jsonapi::Document::new(&page);
-            Ok(document
-                .resources()
-                .into_iter()
-                .map(|video| convert::openapi_video(&document, video))
-                .collect())
+            let mut items = Vec::new();
+            let mut seen_ids = HashSet::new();
+            let mut cursor: Option<String> = None;
+            for page_index in 0..MAX_PAGES {
+                let mut call = Call::openapi(Method::GET, url.clone()).query(
+                    "include",
+                    "suggestedVideos,suggestedVideos.thumbnailArt,suggestedVideos.artists",
+                );
+                if let Some(cursor) = &cursor {
+                    call = call.query("page[cursor]", cursor);
+                }
+                let page: Value = match self.get(call).await {
+                    Ok(page) => page,
+                    Err(error) if page_index == 0 => return Err(error),
+                    Err(error) => {
+                        log::debug!("suggested videos page {}: {error}", page_index + 1);
+                        break;
+                    }
+                };
+                let document = jsonapi::Document::new(&page);
+                let found = document.resources();
+                let empty = found.is_empty();
+                for video in found
+                    .into_iter()
+                    .map(|video| convert::openapi_video(&document, video))
+                {
+                    if video.id != video_id
+                        && !video.id.is_empty()
+                        && seen_ids.insert(video.id.clone())
+                    {
+                        items.push(video);
+                    }
+                }
+                let next = jsonapi::next_cursor(&page);
+                if next.is_none()
+                    || next.as_deref() == cursor.as_deref()
+                    || empty
+                    || items.len() >= MAX_VIDEOS
+                {
+                    break;
+                }
+                cursor = next;
+            }
+            items.truncate(MAX_VIDEOS);
+            Ok(items)
         }
         .await;
         let mut videos = match recommended {
@@ -3836,7 +4022,7 @@ impl TidalClient {
         let limit = limit.clamp(1, ITEMS_LIMIT);
         let page: convert::RawPage<convert::RawVideo> = self
             .get(
-                Call::new(Method::GET, self.v1(&format!("artists/{id}/videos")))
+                Call::v1(Method::GET, self.v1(&format!("artists/{id}/videos")))
                     .query("limit", limit)
                     .query("offset", offset),
             )
@@ -3849,7 +4035,7 @@ impl TidalClient {
     async fn artist_videos_page(&self, artist_id: &str) -> Result<Vec<Video>> {
         let page: convert::RawPage<convert::RawVideo> = self
             .get(
-                Call::new(Method::GET, self.v1(&format!("artists/{artist_id}/videos")))
+                Call::v1(Method::GET, self.v1(&format!("artists/{artist_id}/videos")))
                     .query("limit", "20"),
             )
             .await?;
@@ -5084,16 +5270,327 @@ mod video_api_tests {
         }
     }
 
+    #[tokio::test]
+    async fn headers_and_country_code_match_each_tidal_surface() {
+        let (base, seen) = mock_server(vec![
+            ("200 OK", "", r#"{"id":1,"title":"V1 Track"}"#.into()),
+            ("200 OK", "", r#"{"items":[]}"#.into()),
+            (
+                "200 OK",
+                "",
+                include_str!("fixtures/trackmanifest_flac.json").into(),
+            ),
+            (
+                "201 Created",
+                "",
+                r#"{"data":{"id":"pl-1","type":"playlists","attributes":{"name":"N","accessType":"UNLISTED"}}}"#
+                    .into(),
+            ),
+            ("200 OK", "", r#"{"uuid":"pl-1","title":"N"}"#.into()),
+        ])
+        .await;
+        let client = mock_client(&base);
+
+        let _ = client.track("1").await.unwrap();
+        let _ = client.favorite_mixes(0, 10).await.unwrap();
+        let _ = client
+            .playback_info("257665679", Quality::Lossless)
+            .await
+            .unwrap();
+        let _ = client.create_playlist("N", false, "").await.unwrap();
+
+        let reqs = seen.lock().unwrap();
+        // v1: Accept application/json, countryCode present, no x-tidal-client-version
+        let v1_head = reqs[0].to_ascii_lowercase();
+        assert!(
+            reqs[0].starts_with("GET /tracks/1?countryCode=US "),
+            "{}",
+            reqs[0]
+        );
+        assert!(v1_head.contains("accept: application/json"), "{v1_head}");
+        assert!(!v1_head.contains("x-tidal-client-version"), "{v1_head}");
+
+        // v2: Accept application/json, countryCode present, x-tidal-client-version: 2026.12.15
+        let v2_head = reqs[1].to_ascii_lowercase();
+        assert!(
+            reqs[1].starts_with("GET /favorites/mixes?countryCode=US"),
+            "{}",
+            reqs[1]
+        );
+        assert!(v2_head.contains("accept: application/json"), "{v2_head}");
+        assert!(
+            v2_head.contains("x-tidal-client-version: 2026.12.15"),
+            "{v2_head}"
+        );
+
+        // OpenAPI GET trackManifests: Accept application/vnd.api+json, NO countryCode, NO client version
+        let manifest_head = reqs[2].to_ascii_lowercase();
+        assert!(
+            reqs[2].starts_with("GET /trackManifests/257665679?"),
+            "{}",
+            reqs[2]
+        );
+        assert!(!reqs[2].contains("countryCode="), "{}", reqs[2]);
+        assert!(
+            manifest_head.contains("accept: application/vnd.api+json"),
+            "{manifest_head}"
+        );
+        assert!(
+            !manifest_head.contains("x-tidal-client-version"),
+            "{manifest_head}"
+        );
+
+        // OpenAPI write: Accept application/vnd.api+json, auto Idempotency-Key, NO countryCode, NO client version
+        let write_head = reqs[3].to_ascii_lowercase();
+        assert!(reqs[3].starts_with("POST /playlists "), "{}", reqs[3]);
+        assert!(!reqs[3].contains("countryCode="), "{}", reqs[3]);
+        assert!(
+            write_head.contains("accept: application/vnd.api+json"),
+            "{write_head}"
+        );
+        assert!(write_head.contains("idempotency-key: "), "{write_head}");
+        assert!(
+            !write_head.contains("x-tidal-client-version"),
+            "{write_head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openapi_mutation_reuses_same_idempotency_key_across_503_retry() {
+        let (base, seen) = mock_server(vec![
+            ("503 Service Unavailable", "Retry-After: 0\r\n", "{}".into()),
+            ("200 OK", "", "{}".into()),
+        ])
+        .await;
+        mock_client(&base)
+            .update_playlist("pl-retry", Some("Renamed"), None, None)
+            .await
+            .unwrap();
+        let reqs = seen.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            2,
+            "503 on OpenAPI write with Idempotency-Key retries once"
+        );
+        let extract_key = |req: &str| {
+            req.lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("idempotency-key")
+                        .then(|| v.trim().to_string())
+                })
+                .expect("Idempotency-Key header")
+        };
+        let key1 = extract_key(&reqs[0]);
+        let key2 = extract_key(&reqs[1]);
+        assert!(!key1.is_empty());
+        assert_eq!(
+            key1, key2,
+            "retry must reuse the exact same Idempotency-Key"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_playlist_uses_openapi_v2_and_falls_back_to_v1_on_404_or_405() {
+        let (base, seen) = mock_server(vec![
+            ("204 No Content", "", String::new()),
+            ("405 Method Not Allowed", "", "{}".into()),
+            ("204 No Content", "", String::new()),
+            ("404 Not Found", "", "{}".into()),
+            ("204 No Content", "", String::new()),
+        ])
+        .await;
+        let client = mock_client(&base);
+        client.delete_playlist("pl-v2").await.unwrap();
+        client.delete_playlist("pl-405").await.unwrap();
+        client.delete_playlist("pl-404").await.unwrap();
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        // Primary OpenAPI v2 DELETE has no countryCode and carries Accept + Idempotency-Key
+        let first = reqs[0].to_ascii_lowercase();
+        assert!(
+            reqs[0].starts_with("DELETE /playlists/pl-v2 "),
+            "{}",
+            reqs[0]
+        );
+        assert!(
+            first.contains("accept: application/vnd.api+json"),
+            "{first}"
+        );
+        assert!(first.contains("idempotency-key: "), "{first}");
+        // Fallback after 405 hits v1 DELETE with countryCode and application/json
+        let fallback_405 = reqs[2].to_ascii_lowercase();
+        assert!(
+            reqs[2].starts_with("DELETE /playlists/pl-405?countryCode=US "),
+            "{}",
+            reqs[2]
+        );
+        assert!(
+            fallback_405.contains("accept: application/json"),
+            "{fallback_405}"
+        );
+        // Fallback after 404 hits v1 DELETE
+        assert!(
+            reqs[4].starts_with("DELETE /playlists/pl-404?countryCode=US "),
+            "{}",
+            reqs[4]
+        );
+    }
+
+    #[tokio::test]
+    async fn album_items_and_credits_send_dec_2026_query_params() {
+        let (base, seen) = mock_server(vec![
+            (
+                "200 OK",
+                "",
+                r#"{"limit":100,"offset":0,"totalNumberOfItems":0,"items":[]}"#.into(),
+            ),
+            ("200 OK", "", "[]".into()),
+            (
+                "200 OK",
+                "",
+                r#"{"limit":100,"offset":0,"totalNumberOfItems":0,"items":[]}"#.into(),
+            ),
+            ("200 OK", "", "[]".into()),
+            ("200 OK", "", r#"{"id":9,"title":"T"}"#.into()),
+        ])
+        .await;
+        let client = mock_client(&base);
+        let _ = client.album_tracks("alb-1", 0, 100).await.unwrap();
+        let _ = client.album_credits("alb-1").await.unwrap();
+        let _ = client.track_credits("9").await.unwrap();
+
+        let reqs = seen.lock().unwrap();
+        assert!(
+            reqs[0].starts_with("GET /albums/alb-1/items?") && reqs[0].contains("replace=true"),
+            "{}",
+            reqs[0]
+        );
+        let items_credits = reqs
+            .iter()
+            .find(|r| r.starts_with("GET /albums/alb-1/items/credits?"))
+            .expect("album items credits request");
+        assert!(
+            items_credits.contains("includeContributors=true")
+                && items_credits.contains("replace=true"),
+            "{items_credits}"
+        );
+        let track_credits = reqs
+            .iter()
+            .find(|r| r.starts_with("GET /tracks/9/credits?"))
+            .expect("track credits request");
+        assert!(
+            track_credits.contains("includeContributors=true")
+                && track_credits.contains("limit=100"),
+            "{track_credits}"
+        );
+    }
+
+    #[tokio::test]
+    async fn contains_reads_favorite_mix_ids_with_cursor_and_falls_back_on_404() {
+        let (base, seen) = mock_server(vec![
+            ("200 OK", "", r#"{"TRACK":["10"]}"#.into()),
+            (
+                "200 OK",
+                "",
+                r#"{"content":["mix-a","mix-b"],"cursor":"c2"}"#.into(),
+            ),
+            ("200 OK", "", r#"{"content":["mix-c"],"cursor":null}"#.into()),
+            // Second call: favorites/mixes/ids answers 404 -> falls back to favorites/mixes
+            ("200 OK", "", r#"{"TRACK":[]}"#.into()),
+            ("404 Not Found", "", "{}".into()),
+            (
+                "200 OK",
+                "",
+                r#"{"limit":50,"offset":0,"totalNumberOfItems":1,"items":[{"id":"mix-fallback","title":"M"}]}"#
+                    .into(),
+            ),
+        ])
+        .await;
+        let client = mock_client(&base);
+        let found = client
+            .contains(&[
+                "tidal:track:10".into(),
+                "tidal:mix:mix-a".into(),
+                "tidal:mix:mix-c".into(),
+                "tidal:mix:mix-z".into(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(found, vec![true, true, true, false]);
+
+        let fallback = client
+            .contains(&["tidal:mix:mix-fallback".into(), "tidal:mix:nope".into()])
+            .await
+            .unwrap();
+        assert_eq!(fallback, vec![true, false]);
+
+        let reqs = seen.lock().unwrap();
+        assert!(
+            reqs[1].starts_with("GET /favorites/mixes/ids?")
+                && reqs[1].contains("limit=500")
+                && reqs[1]
+                    .to_ascii_lowercase()
+                    .contains("x-tidal-client-version: 2026.12.15"),
+            "{}",
+            reqs[1]
+        );
+        assert!(reqs[2].contains("cursor=c2"), "{}", reqs[2]);
+        assert!(
+            reqs[5].starts_with("GET /favorites/mixes?"),
+            "fallback should query favorites/mixes: {}",
+            reqs[5]
+        );
+    }
+
+    #[tokio::test]
+    async fn similar_videos_paginates_suggested_videos_by_cursor() {
+        let page1 = r#"{
+            "data": [{"id": "101", "type": "videos"}, {"id": "999", "type": "videos"}],
+            "included": [
+                {"id": "101", "type": "videos", "attributes": {"title": "First", "duration": "PT2M"}},
+                {"id": "999", "type": "videos", "attributes": {"title": "Self", "duration": "PT2M"}}
+            ],
+            "links": {"meta": {"nextCursor": "vid-page-2"}}
+        }"#
+        .to_string();
+        let page2 = r#"{
+            "data": [{"id": "101", "type": "videos"}, {"id": "102", "type": "videos"}],
+            "included": [
+                {"id": "101", "type": "videos", "attributes": {"title": "Dup", "duration": "PT2M"}},
+                {"id": "102", "type": "videos", "attributes": {"title": "Second", "duration": "PT3M"}}
+            ],
+            "links": {"self": "/videos/999/relationships/suggestedVideos"}
+        }"#
+        .to_string();
+        let (base, seen) = mock_server(vec![("200 OK", "", page1), ("200 OK", "", page2)]).await;
+        let videos = mock_client(&base)
+            .similar_videos("999", None)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = videos.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["101", "102"]);
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[1].contains("page%5Bcursor%5D=vid-page-2"),
+            "{}",
+            reqs[1]
+        );
+    }
+
     #[test]
     fn update_playlist_cover_uploads_artwork_and_patches_or_clears_relationship() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let upload_url = format!("http://{addr}/s3-upload");
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
-        let seen_srv = std::sync::Arc::clone(&seen);
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
         let server = std::thread::spawn(move || {
             for _ in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();

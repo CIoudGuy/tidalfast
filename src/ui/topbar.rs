@@ -150,17 +150,15 @@ fn badge(
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), galley.text())
     });
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(14),
-        palette.accent.gamma_multiply(0.16),
-    );
+    let accent = super::release_notes::ui_accent(palette);
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(14), accent.gamma_multiply(0.16));
     let icon_center = if labels {
         pos2(rect.left() + 14.0, rect.center().y)
     } else {
         rect.center()
     };
-    icon.image(palette.accent, 13.0).paint_at(
+    icon.image(accent, 13.0).paint_at(
         ui,
         egui::Rect::from_center_size(icon_center, Vec2::splat(13.0)),
     );
@@ -168,7 +166,7 @@ fn badge(
         ui.painter().galley(
             pos2(rect.left() + 24.0, rect.center().y - galley.size().y / 2.0),
             galley,
-            palette.accent,
+            accent,
         );
     }
     response
@@ -222,10 +220,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<super::theme_layout::Hea
     // over it, and the page keeps the header's room.
     // A page a theme lays under the header (Tidalify's) is drawn after
     // the header: the header goes over it, as when it is moved.
-    let flow = super::plugin_dom::theme_layout(ui.ctx()).map(|l| l.flow);
+    let native = crate::native_theme::active();
+    let native_glass = native.as_deref().is_some_and(|nt| {
+        nt.region(crate::native_theme::RegionKind::Topbar)
+            .has_glass()
+    });
+    let flow = if native.is_some() {
+        None
+    } else {
+        super::plugin_dom::theme_layout(ui.ctx()).map(|l| l.flow)
+    };
     let shift = flow.map_or(0.0, |f| f.header);
     let page_under = flow.is_some_and(|f| f.page_under_header(f32::INFINITY) > 0.0);
-    let has_glass = super::plugin_dom::has_backdrop(keys::HEADER);
+    let has_glass =
+        native_glass || (native.is_none() && super::plugin_dom::has_backdrop(keys::HEADER));
     if shift == 0.0 && !page_under && !has_glass {
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -286,26 +294,45 @@ fn bar_contents(
         f.shell.header = super::plugin_dom::rect(header.unwrap_or(ui.max_rect()));
     });
     if header.is_none() {
-        // `#mainHeader` as a theme draws it over the page's top: its own
-        // background (Giorgeous' dark glass band, TidalCustomTheme's pink,
-        // spinny-cover's 30 % over its layer behind the page) over its
-        // backdrop filter, its `::before` (Blur's glass band) and borders.
-        // Its first box's top margin moved the controls, not the box (the
-        // cotton candy family's `#mainHeader > * { margin-top: 2em }`), and
-        // a height of its own is the box's (Cotton Candy Nights' `2em`).
-        let mut boxed = header_box(ui.max_rect());
-        let inner = super::plugin_dom::margins(keys::HEADER_BAR)[0].unwrap_or(0.0);
-        boxed = boxed.translate(Vec2::new(0.0, -inner));
-        if let Some(height) = super::plugin_dom::own_height(keys::HEADER) {
-            boxed.max.y = boxed.min.y + height;
+        if let Some(nt) = crate::native_theme::active() {
+            let boxed = header_box(ui.max_rect());
+            let painted = crate::native_theme::paint::paint_region_bg(
+                ui,
+                boxed,
+                CornerRadius::ZERO,
+                crate::native_theme::RegionKind::Topbar,
+                &nt,
+            );
+            let reg = nt.region(crate::native_theme::RegionKind::Topbar);
+            if !painted
+                && (reg.has_fill || reg.has_glass())
+                && let Some(stroke) = crate::native_theme::paint::region_stroke(&nt)
+            {
+                ui.painter()
+                    .hline(boxed.x_range(), boxed.bottom() - stroke.width * 0.5, stroke);
+            }
+        } else {
+            // `#mainHeader` as a theme draws it over the page's top: its own
+            // background (Giorgeous' dark glass band, TidalCustomTheme's pink,
+            // spinny-cover's 30 % over its layer behind the page) over its
+            // backdrop filter, its `::before` (Blur's glass band) and borders.
+            // Its first box's top margin moved the controls, not the box (the
+            // cotton candy family's `#mainHeader > * { margin-top: 2em }`), and
+            // a height of its own is the box's (Cotton Candy Nights' `2em`).
+            let mut boxed = header_box(ui.max_rect());
+            let inner = super::plugin_dom::margins(keys::HEADER_BAR)[0].unwrap_or(0.0);
+            boxed = boxed.translate(Vec2::new(0.0, -inner));
+            if let Some(height) = super::plugin_dom::own_height(keys::HEADER) {
+                boxed.max.y = boxed.min.y + height;
+            }
+            super::plugin_dom::paint_part(
+                ui,
+                keys::HEADER,
+                boxed,
+                CornerRadius::ZERO,
+                egui::Color32::TRANSPARENT,
+            );
         }
-        super::plugin_dom::paint_part(
-            ui,
-            keys::HEADER,
-            boxed,
-            CornerRadius::ZERO,
-            egui::Color32::TRANSPARENT,
-        );
     }
     ui.add_space(HEADER_LEFT);
     ui.spacing_mut().item_spacing.x = ITEM_SPACING;
@@ -349,20 +376,30 @@ fn bar_contents(
 
     // The badges sit at the right end but grow with their text, so
     // measure them here, before the search field takes its share.
-    let update = app.update.clone();
+    let update = app.update.clone().filter(|u| {
+        !app.is_update_skipped(&u.version)
+            || !matches!(app.update_download, crate::updates::DownloadState::Idle)
+    });
     let update_galley = update.as_ref().map(|update| {
         let label = match &app.update_download {
             crate::updates::DownloadState::Ready(_) => gettext(locale, "Update ready").into_owned(),
-            crate::updates::DownloadState::Downloading { .. } => {
-                gettext(locale, "Downloading update…").into_owned()
+            crate::updates::DownloadState::Downloading { received, total } => {
+                if *total > 0 {
+                    let pct = ((*received as f64 / *total as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("Downloading {pct:.0}%")
+                } else {
+                    gettext(locale, "Downloading update…").into_owned()
+                }
             }
+            crate::updates::DownloadState::Failed(_) => "Update failed".to_owned(),
             _ => {
                 // Translators: {version} is a version number such as 1.2.0.
                 gettext(locale, "Update to {version}").replace("{version}", &update.version)
             }
         };
+        let accent = super::release_notes::ui_accent(&palette);
         ui.painter()
-            .layout_no_wrap(label, theme::medium(12.5), palette.accent)
+            .layout_no_wrap(label, theme::medium(12.5), accent)
     });
     // Ask once, so the bar reserves room for exactly the spinner it
     // then draws.
@@ -565,23 +602,52 @@ fn bar_contents(
         }
         // A newer release. Most people never visit a releases page,
         // so the app says so, quietly, until they do.
-        if let (Some(galley), Some(update)) = (update_galley, update)
-            && badge(
+        if let (Some(galley), Some(update)) = (update_galley, update) {
+            let (badge_icon, hover) = match &app.update_download {
+                crate::updates::DownloadState::Ready(_) => (
+                    Icon::CircleCheck,
+                    format!(
+                        "Tidalfast {} is ready. Click to restart and install.",
+                        update.version
+                    ),
+                ),
+                crate::updates::DownloadState::Downloading { received, total } => {
+                    let msg = if *total > 0 {
+                        let mb_done = *received as f64 / 1_000_000.0;
+                        let mb_all = *total as f64 / 1_000_000.0;
+                        format!(
+                            "Downloading v{} ({mb_done:.1} / {mb_all:.1} MB)",
+                            update.version
+                        )
+                    } else {
+                        format!("Downloading Tidalfast {}...", update.version)
+                    };
+                    (Icon::Download, msg)
+                }
+                crate::updates::DownloadState::Failed(_) => (
+                    Icon::CircleAlert,
+                    "Update download failed. Click to retry.".to_owned(),
+                ),
+                _ => (
+                    Icon::Download,
+                    // Translators: {version} is a version number such as 1.2.0.
+                    gettext(locale, "Version {version} is available.")
+                        .replace("{version}", &update.version),
+                ),
+            };
+            if badge(
                 ui,
                 &palette,
-                Icon::Info,
+                badge_icon,
                 galley,
                 UPDATE_BADGE_PADDING,
                 fit.labels,
             )
-            .on_hover_text(
-                // Translators: {version} is a version number such as 1.2.0.
-                gettext(locale, "Version {version} is available.")
-                    .replace("{version}", &update.version),
-            )
+            .on_hover_text(hover)
             .clicked()
-        {
-            app.actions.push(Action::ShowUpdate);
+            {
+                app.actions.push(Action::ShowUpdate);
+            }
         }
     });
 }
@@ -592,7 +658,8 @@ fn header_tab(
     ctx: &egui::Context,
     window_controls: &super::WindowControlsReservation,
 ) -> Option<super::theme_layout::HeaderTab> {
-    if window_controls.topbar_width > 0.0
+    if crate::native_theme::is_active()
+        || window_controls.topbar_width > 0.0
         || theme::titlebar_inset(ctx) > 0.0
         || (crate::window::custom_titlebar() && !super::titlebar::visible(ctx))
     {
@@ -689,6 +756,9 @@ pub fn show_tab(
 /// How far a theme's `transform: translate()` on the boxes `keys` (one
 /// inside the other) moves what they hold.
 fn shell_shift(keys: &[&str]) -> Vec2 {
+    if crate::native_theme::is_active() {
+        return Vec2::ZERO;
+    }
     keys.iter()
         .filter_map(|key| super::plugin_dom::anchor_look(key))
         .map(|look| look.moved())
@@ -950,7 +1020,11 @@ fn account_menu(app: &mut App, ui: &mut egui::Ui) {
             true,
             false,
             true,
-            Some(LUNA_COLOR),
+            Some(if crate::native_theme::is_active() {
+                palette.accent
+            } else {
+                LUNA_COLOR
+            }),
         )
         .1
     {
@@ -984,7 +1058,11 @@ fn account_menu(app: &mut App, ui: &mut egui::Ui) {
         true,
         false,
         true,
-        Some(LOG_OUT_COLOR),
+        Some(if crate::native_theme::is_active() {
+            palette.danger
+        } else {
+            LOG_OUT_COLOR
+        }),
     )
     .1
     {

@@ -1174,9 +1174,44 @@ impl ChildHub {
             .retain(|w| w.request.plugin != plugin || (keep_later && w.later));
     }
 
+    /// Active session-denied programs per plugin (still inside `DENY_COOLDOWN`),
+    /// sorted and deduplicated.
+    pub fn all_denied(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut out: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for ((plugin, program), at) in &self.denied {
+            if at.elapsed() < DENY_COOLDOWN {
+                out.entry(plugin.clone()).or_default().push(program.clone());
+            }
+        }
+        for list in out.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        out
+    }
+
+    /// Pending one-shot ("Allow once") program grants per plugin, sorted and
+    /// deduplicated.
+    pub fn all_once(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut out: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (plugin, program) in &self.once {
+            out.entry(plugin.clone()).or_default().push(program.clone());
+        }
+        for list in out.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        out
+    }
+
     /// Clears any recent Deny cooldowns for `plugin` so it can ask again.
-    pub fn clear_denied(&mut self, plugin: &str) {
+    /// Returns whether any denial was cleared.
+    pub fn clear_denied(&mut self, plugin: &str) -> bool {
+        let before = self.denied.len();
         self.denied.retain(|(p, _), _| p != plugin);
+        self.denied.len() != before
     }
 
     /// A plugin was removed: the answers kept for it (a recent No, an Allow
@@ -1189,8 +1224,10 @@ impl ChildHub {
     }
 
     /// The user took the permission back: running programs of that plugin
-    /// stop too.
+    /// stop too, and any queued Allow once grant for that program is cleared.
     pub fn revoke(&mut self, plugin: &str, program: &str) {
+        self.once
+            .retain(|(p, prog)| !(p == plugin && same_program(prog, program)));
         for r in self
             .running
             .values()
@@ -1305,10 +1342,25 @@ mod sync_ask_tests {
         // Still under cooldown: ask_for_later is suppressed.
         hub.ask_for_later("P1", &prog);
         assert!(hub.requests().is_empty());
+        assert_eq!(
+            hub.all_denied().get("P1"),
+            Some(&vec![prog.program.to_ascii_lowercase()])
+        );
 
-        hub.clear_denied("P1");
+        assert!(hub.clear_denied("P1"));
+        assert!(!hub.clear_denied("P1"));
+        assert!(hub.all_denied().is_empty());
+
         hub.ask_for_later("P1", &prog);
         assert_eq!(hub.requests().len(), 1);
+        let id = hub.requests()[0].id;
+        assert!(hub.answer(id, ProgramChoice::Once, &notify).is_none());
+        assert_eq!(
+            hub.all_once().get("P1"),
+            Some(&vec![prog.program.to_ascii_lowercase()])
+        );
+        hub.revoke("P1", &prog.program);
+        assert!(hub.all_once().is_empty());
     }
 
     #[test]

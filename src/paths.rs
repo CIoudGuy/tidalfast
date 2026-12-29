@@ -109,6 +109,11 @@ impl AppDirs {
         self.config.join("settings.json")
     }
 
+    /// Saved custom and imported native themes (`.tidalfast-theme.json`).
+    pub fn native_themes_dir(&self) -> PathBuf {
+        self.config.join("themes")
+    }
+
     /// The random id the update host counts installs by. See [`crate::install_id`].
     pub fn install_id_file(&self) -> PathBuf {
         self.state.join("install-id")

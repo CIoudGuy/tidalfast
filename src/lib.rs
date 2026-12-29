@@ -54,6 +54,7 @@ pub mod mac_notch;
 pub mod mac_touchbar_crash_guard;
 pub mod model;
 pub mod motion;
+pub mod native_theme;
 pub mod notch;
 pub mod occlusion;
 pub mod opener;

@@ -49,6 +49,15 @@ pub struct SettingsMeta {
     /// The component's `variant` prop (MUI's `contained`, `outlined`, `text`).
     #[serde(default)]
     pub variant: Option<String>,
+    /// Whether the control is currently busy/loading (MUI `LoadingButton` / `LunaSwitch`).
+    #[serde(default)]
+    pub loading: Option<bool>,
+    /// Alert / status severity (`"error"`, `"warning"`, `"info"`, `"success"`).
+    #[serde(default)]
+    pub severity: Option<String>,
+    /// Explicit CSS background colour (for empty swatch buttons in Settings).
+    #[serde(default)]
+    pub bg_color: Option<String>,
 }
 
 /// The input id that renders a crashed settings panel again.
@@ -185,6 +194,8 @@ pub enum SettingsNode {
         #[serde(default)]
         desc: Option<String>,
     },
+    /// `<Divider />` / `<hr>`: horizontal rule between settings sections.
+    Divider,
 }
 
 impl SettingsNode {
@@ -346,6 +357,26 @@ mod tests {
             range,
             SettingsNode::Range { values, min: Some(0.0), max: Some(100.0), step: Some(5.0), .. }
                 if values == [10.0, 80.0]
+        ));
+
+        let divider = SettingsNode::from_json(&json!({ "kind": "divider" }));
+        assert_eq!(divider, SettingsNode::Divider);
+        assert_eq!(divider.id(), None);
+
+        let swatch = SettingsNode::from_json(&json!({
+            "kind": "button",
+            "id": "b1",
+            "label": "",
+            "loading": true,
+            "severity": "info",
+            "bg_color": "#ff4488"
+        }));
+        assert!(matches!(
+            swatch,
+            SettingsNode::Button { ref meta, .. }
+                if meta.loading == Some(true)
+                    && meta.severity.as_deref() == Some("info")
+                    && meta.bg_color.as_deref() == Some("#ff4488")
         ));
     }
 }

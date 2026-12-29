@@ -468,7 +468,10 @@ pub struct App {
     /// Demo screenshots: the window shows compact mode's contents.
     pub demo_compact: bool,
     applied_dark: Option<bool>,
-    applied_theme_key: Option<(bool, Option<u64>, Palette)>,
+    applied_native_key: Option<u64>,
+    prev_studio_open: bool,
+    applied_theme_key: Option<(bool, Option<u64>, Option<u64>, Palette)>,
+    applied_overlay_scrollbar: Option<crate::luna::dom::ScrollbarOverlay>,
     applied_scroll_style: Option<egui::style::ScrollStyle>,
     media_controls_dirty: bool,
     media_controls_last: Option<MediaSyncSnapshot>,
@@ -645,6 +648,13 @@ pub struct App {
     playlist_cover_pick:
         std::sync::Arc<std::sync::Mutex<Option<crate::playlist_cover::PickOutcome>>>,
     playlist_cover_serial: u64,
+    /// Built-in and user-saved native themes.
+    pub native_themes: crate::native_theme::store::NativeThemeStore,
+    /// Visual Theme Studio drawer state (live-previewed before saving).
+    pub theme_studio: crate::ui::theme_studio::ThemeStudioState,
+    /// Whether legacy enabled Luna themes were checked for one-time startup
+    /// migration into `NativeTheme` for this `App` instance.
+    pub(super) legacy_theme_migrated: bool,
     /// Collection > Purchases.
     pub purchases: Loadable<std::sync::Arc<crate::api::tidal::save_later::Purchases>>,
     pub accents: HashMap<String, Color32>,
@@ -854,9 +864,12 @@ pub struct App {
     pending_link: Option<String>,
     /// `tidaluna://` links received before Luna started, delivered once it is up.
     pending_plugin_links: Vec<String>,
-    /// Validated HTTPS plugin URL from a `tidaluna://settings/store?installFromURL=...`
+    /// Validated HTTPS plugin or store URL from a `tidaluna://settings/store?installFromURL=...`
     /// deep link awaiting explicit user confirmation before installation.
     pending_plugin_install_confirm: Option<String>,
+    /// FIFO queue of media ids per playlist awaiting `ApiResponse::PlaylistItemsChanged`
+    /// so Luna plugins receive accurate `_SUCCESS`/`_FAIL` and ETag updates.
+    pending_luna_playlist_adds: HashMap<String, std::collections::VecDeque<Vec<String>>>,
     /// Pages hydrated from offline download stubs that should refetch once online.
     offline_hydrated: HashSet<Page>,
     /// Subset of `offline_hydrated` currently awaiting a refetch response.
@@ -869,7 +882,23 @@ pub struct App {
     pending_pastes: Vec<PendingPaste>,
     /// A newer release than this build, once GitHub has said so.
     pub update: Option<crate::updates::Release>,
+    /// Rich signed-manifest metadata for the currently offered release.
+    pub update_offer: Option<crate::updates::UpdateOffer>,
+    /// Live speed, ETA, and stage progress while an update downloads.
+    pub update_progress: Option<crate::updates::DownloadProgress>,
     last_update_check: Option<Instant>,
+    /// When the last completed update check finished.
+    pub last_update_checked_at: Option<Instant>,
+    /// Last check error string for inline status display.
+    pub update_last_error: Option<String>,
+    /// Monotonic generation bumped on channel switch so stale checks drop.
+    update_check_gen: u64,
+    /// Monotonic generation bumped on download start/cancel/channel switch.
+    update_download_gen: u64,
+    /// Earliest instant the next periodic automatic check should run.
+    next_update_check_at: Option<Instant>,
+    /// Cached parsed release notes for the offered version.
+    update_notes_cache: Option<(String, Vec<crate::whats_new::Entry>)>,
     /// Failed checks in a row, and the earliest the next automatic check
     /// may start after them.
     update_failures: u32,
@@ -1248,6 +1277,8 @@ impl App {
             })
             .unwrap_or(Page::Home);
 
+        let native_themes =
+            crate::native_theme::store::NativeThemeStore::load(dirs.native_themes_dir());
         let palette = Palette::dark();
         let mut app = Self {
             dirs,
@@ -1311,7 +1342,10 @@ impl App {
             demo_scroll: None,
             demo_compact: false,
             applied_dark: None,
+            applied_native_key: None,
+            prev_studio_open: false,
             applied_theme_key: None,
+            applied_overlay_scrollbar: None,
             applied_scroll_style: None,
             media_controls_dirty: true,
             media_controls_last: None,
@@ -1418,6 +1452,9 @@ impl App {
             studio: Default::default(),
             playlist_cover_pick: std::sync::Arc::new(std::sync::Mutex::new(None)),
             playlist_cover_serial: 0,
+            native_themes,
+            theme_studio: Default::default(),
+            legacy_theme_migrated: false,
             purchases: Loadable::NotLoaded,
             accents: HashMap::new(),
             accent_pending: HashSet::new(),
@@ -1534,12 +1571,21 @@ impl App {
             pending_link: None,
             pending_plugin_links: Vec::new(),
             pending_plugin_install_confirm: None,
+            pending_luna_playlist_adds: HashMap::new(),
             offline_hydrated: HashSet::new(),
             offline_refetching: HashSet::new(),
             copied_songs: Vec::new(),
             pending_pastes: Vec::new(),
             update: None,
+            update_offer: None,
+            update_progress: None,
             last_update_check: None,
+            last_update_checked_at: None,
+            update_last_error: None,
+            update_check_gen: 0,
+            update_download_gen: 0,
+            next_update_check_at: None,
+            update_notes_cache: None,
             update_failures: 0,
             confirmations: std::collections::HashMap::new(),
             update_retry_not_before: None,
@@ -1566,7 +1612,88 @@ impl App {
         // network, so the tab has rows before TIDAL has answered.
         app.rebuild_recents();
         app.note_version_change(env!("CARGO_PKG_VERSION"));
+        #[cfg(feature = "demo")]
+        app.apply_demo_surface_env();
         app
+    }
+
+    #[cfg(feature = "demo")]
+    fn apply_demo_surface_env(&mut self) {
+        if let Ok(ch) = std::env::var("TIDALFAST_DEMO_UPDATE_CHANNEL") {
+            self.settings.update_channel = match ch.trim().to_ascii_lowercase().as_str() {
+                "dev" => crate::settings::UpdateChannel::Dev,
+                "beta" => crate::settings::UpdateChannel::Beta,
+                _ => crate::settings::UpdateChannel::Stable,
+            };
+        }
+        if std::env::var_os("TIDALFAST_DEMO_WHATS_NEW").is_some() {
+            self.dialog = Some(Dialog::WhatsNew { since: None });
+        }
+        if std::env::var_os("TIDALFAST_DEMO_UPDATE_DIALOG").is_some() {
+            let entry = |version: &str, date: &str, notes: &str| crate::updates::HistoryEntry {
+                version: version.into(),
+                date: date.into(),
+                notes: notes.into(),
+            };
+            let latest = "A short summary.\n\n### New\n- **Plugin store:** redesigned 2-column catalog and creator profiles (#18).\n- **Theme Studio:** 3-tab Customize drawer with undo and redo.\n\n### Fixed\n- **Lyrics:** steady scroll position during theme switches by @CIoudGuy.";
+            crate::updates::demo_offer(
+                env!("CARGO_PKG_VERSION"),
+                "1.5.5",
+                latest,
+                vec![
+                    entry("1.5.5", "2026-12-27", latest),
+                    entry(
+                        "1.5.4",
+                        "2026-12-27",
+                        "### Fixed\n- **Studio stats:** real follower and 28-day stream numbers (#20).",
+                    ),
+                ],
+            );
+            self.update = Some(crate::updates::Release {
+                version: "1.5.5".into(),
+                url: "https://cioudguy.github.io/tidalfast/download/".into(),
+            });
+            self.show_update = true;
+        }
+        if let Ok(spec) = std::env::var("TIDALFAST_DEMO_THEME_STUDIO") {
+            let trimmed = spec.trim();
+            if !trimmed.is_empty() && trimmed != "0" {
+                let (theme_spec, tab_spec) = match trimmed.rsplit_once(':') {
+                    Some((lhs, rhs))
+                        if matches!(
+                            rhs.to_ascii_lowercase().as_str(),
+                            "colors" | "background" | "layout" | "code"
+                        ) =>
+                    {
+                        (lhs.trim(), Some(rhs.trim()))
+                    }
+                    _ if matches!(
+                        trimmed.to_ascii_lowercase().as_str(),
+                        "colors" | "background" | "layout" | "code"
+                    ) =>
+                    {
+                        ("", Some(trimmed))
+                    }
+                    _ => (trimmed, None),
+                };
+                let requested = (!theme_spec.is_empty() && theme_spec != "1").then_some(theme_spec);
+                let target = requested
+                    .or(self.settings.native_theme.as_deref())
+                    .and_then(|key| self.native_themes.find(key))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        crate::native_theme::presets::by_id(
+                            crate::native_theme::presets::DEFAULT_ID,
+                        )
+                        .cloned()
+                        .unwrap_or_default()
+                    });
+                self.theme_studio.open(target);
+                if let Some(tab) = tab_spec {
+                    self.theme_studio.select_tab_name(tab);
+                }
+            }
+        }
     }
 
     /// Tells the person when the app starts on a newer version than the last
@@ -1625,7 +1752,9 @@ impl App {
         }
         ctx.set_theme(self.theme_preference());
         self.applied_dark = None;
+        self.applied_native_key = None;
         self.applied_theme_key = None;
+        self.applied_overlay_scrollbar = None;
         self.applied_scroll_style = None;
         self.window_hidden = false;
         self.hide_intent = false;
@@ -3182,9 +3311,10 @@ impl App {
                     || !matches!(
                         &event,
                         Event::UpdateChecked { .. }
+                            | Event::UpdateCheckDue { .. }
                             | Event::UpdateSupport(_)
                             | Event::UpdateProgress { .. }
-                            | Event::UpdateDownloaded(_)
+                            | Event::UpdateDownloaded { .. }
                             | Event::UpdateInstalling(_)
                     ))
             {
@@ -3518,15 +3648,41 @@ impl App {
                     }
                     self.update_support = Some(result);
                 }
-                Event::UpdateProgress { received, total } => {
-                    self.update_download =
-                        crate::updates::DownloadState::Downloading { received, total };
-                }
-                Event::UpdateDownloaded(result) => {
-                    self.update_download = match result {
-                        Ok(prepared) => crate::updates::DownloadState::Ready(prepared),
-                        Err(error) => crate::updates::DownloadState::Failed(error),
+                Event::UpdateProgress {
+                    generation,
+                    progress,
+                } => {
+                    if generation != self.update_download_gen {
+                        continue;
+                    }
+                    self.update_download = crate::updates::DownloadState::Downloading {
+                        received: progress.received,
+                        total: progress.total,
                     };
+                    self.update_progress = Some(progress);
+                }
+                Event::UpdateDownloaded {
+                    generation,
+                    cancelled,
+                    result,
+                } => {
+                    if generation != self.update_download_gen {
+                        if let Ok(prepared) = result {
+                            let _ = std::thread::Builder::new()
+                                .name("update-discard".into())
+                                .spawn(move || prepared.discard());
+                        }
+                        continue;
+                    }
+                    self.update_progress = None;
+                    if cancelled {
+                        self.update_download = crate::updates::DownloadState::Idle;
+                    } else {
+                        self.update_download = match result {
+                            Ok(prepared) => crate::updates::DownloadState::Ready(prepared),
+                            Err(error) => crate::updates::DownloadState::Failed(error),
+                        };
+                    }
                 }
                 Event::UpdateInstalling(result) => match result {
                     Ok(()) => self.actions.push(Action::Quit),
@@ -3534,8 +3690,27 @@ impl App {
                         self.update_download = crate::updates::DownloadState::Failed(error)
                     }
                 },
-                Event::UpdateChecked { manual, result } => {
+                Event::UpdateCheckDue { generation } => {
+                    if generation == self.update_check_gen
+                        && self.settings.check_for_updates
+                        && !self.offline
+                        && !self.no_connection()
+                    {
+                        self.check_for_updates(false);
+                    }
+                }
+                Event::UpdateChecked {
+                    manual,
+                    generation,
+                    channel: _,
+                    offer,
+                    result,
+                } => {
+                    if generation != self.update_check_gen {
+                        continue;
+                    }
                     self.update_checking = false;
+                    self.last_update_checked_at = Some(Instant::now());
                     match &result {
                         Ok(Some(notice)) => log::info!(
                             "update check ({}): {} is available",
@@ -3554,22 +3729,57 @@ impl App {
                     if result.is_ok() {
                         self.update_failures = 0;
                         self.update_retry_not_before = None;
+                        self.update_last_error = None;
                     }
                     match result {
                         Ok(Some(notice)) => {
-                            if manual || self.update.as_ref() != Some(&notice) {
-                                self.toast(
-                                    // Translators: {version} is a version number such as 1.4.0.
-                                    gettext(self.locale, "Tidalfast {version} is available")
-                                        .replace("{version}", &notice.version.to_string()),
-                                );
+                            if manual && self.is_update_skipped(&notice.version) {
+                                self.settings.skipped_update_version.clear();
+                                self.settings_dirty = true;
                             }
-                            if self.update_prompted.as_deref() != Some(notice.version.as_str()) {
-                                self.update_prompted = Some(notice.version.clone());
-                                self.actions.push(Action::ShowUpdate);
+                            let skipped = !manual && self.is_update_skipped(&notice.version);
+                            // If a newer release arrived while an older one was
+                            // already downloaded and waiting for restart, drop
+                            // the stale staged files so the newer update can be
+                            // offered and downloaded cleanly.
+                            let mut same_staged_ready = false;
+                            if let crate::updates::DownloadState::Ready(staged) =
+                                &self.update_download
+                            {
+                                if staged.version() == notice.version {
+                                    same_staged_ready = true;
+                                } else if let crate::updates::DownloadState::Ready(prepared) =
+                                    std::mem::replace(
+                                        &mut self.update_download,
+                                        crate::updates::DownloadState::Idle,
+                                    )
+                                {
+                                    self.held_update = None;
+                                    let _ = std::thread::Builder::new()
+                                        .name("update-discard".into())
+                                        .spawn(move || prepared.discard());
+                                }
+                            }
+                            self.update_offer = offer;
+                            self.update_notes_cache = None;
+                            if !skipped {
+                                if manual || self.update.as_ref() != Some(&notice) {
+                                    self.toast(
+                                        // Translators: {version} is a version number such as 1.4.0.
+                                        gettext(self.locale, "Tidalfast {version} is available")
+                                            .replace("{version}", &notice.version.to_string()),
+                                    );
+                                }
+                                if self.update_prompted.as_deref() != Some(notice.version.as_str())
+                                    || (manual && same_staged_ready)
+                                {
+                                    self.update_prompted = Some(notice.version.clone());
+                                    self.actions.push(Action::ShowUpdate);
+                                }
                             }
                             self.update = Some(notice);
-                            if self.settings.download_updates_automatically
+                            if !skipped
+                                && self.settings.download_updates_automatically
                                 && matches!(
                                     self.update_download,
                                     crate::updates::DownloadState::Idle
@@ -3577,13 +3787,41 @@ impl App {
                             {
                                 self.take_update_step(HeldUpdate::Inspect);
                             }
+                            if self.settings.check_for_updates {
+                                self.schedule_next_update_check(crate::updates::jittered(
+                                    crate::updates::CHECK_INTERVAL,
+                                    crate::updates::random_unit(),
+                                ));
+                            }
                         }
                         Ok(None) => {
+                            if matches!(
+                                self.update_download,
+                                crate::updates::DownloadState::Ready(_)
+                            ) && let crate::updates::DownloadState::Ready(prepared) =
+                                std::mem::replace(
+                                    &mut self.update_download,
+                                    crate::updates::DownloadState::Idle,
+                                )
+                            {
+                                self.held_update = None;
+                                let _ = std::thread::Builder::new()
+                                    .name("update-discard".into())
+                                    .spawn(move || prepared.discard());
+                            }
                             self.update = None;
+                            self.update_offer = None;
+                            self.update_notes_cache = None;
                             if manual {
                                 self.toast(gettext(self.locale, "You're up to date"));
                             } else {
                                 log::debug!("this is the newest release");
+                            }
+                            if self.settings.check_for_updates {
+                                self.schedule_next_update_check(crate::updates::jittered(
+                                    crate::updates::CHECK_INTERVAL,
+                                    crate::updates::random_unit(),
+                                ));
                             }
                         }
                         Err(error) => {
@@ -3591,13 +3829,15 @@ impl App {
                             // automatic one; only a check the user started
                             // says anything.
                             self.update_failures = self.update_failures.saturating_add(1);
-                            self.update_retry_not_before = Some(
-                                Instant::now()
-                                    + crate::updates::retry_delay(
-                                        self.update_failures,
-                                        crate::updates::random_unit(),
-                                    ),
+                            let delay = crate::updates::retry_delay(
+                                self.update_failures,
+                                crate::updates::random_unit(),
                             );
+                            self.update_retry_not_before = Some(Instant::now() + delay);
+                            self.update_last_error = Some(error.clone());
+                            if self.settings.check_for_updates {
+                                self.schedule_next_update_check(delay);
+                            }
                             if manual {
                                 self.toast_error(if error == crate::updates::KEY_REJECTED {
                                     gettext(self.locale, "This build can't check for updates")
@@ -4892,10 +5132,14 @@ impl App {
         // hand still works. A metered connection does not hold it back: the
         // check is a request of a couple of kilobytes, and only the download
         // waits for a free network.
+        let update_due = self.last_update_check.is_none()
+            || self
+                .next_update_check_at
+                .is_some_and(|at| Instant::now() >= at);
         if self.settings.check_for_updates
             && !self.offline
             && !self.no_connection()
-            && crate::updates::check_due(self.last_update_check)
+            && update_due
             && self
                 .update_retry_not_before
                 .is_none_or(|at| Instant::now() >= at)
@@ -4918,8 +5162,7 @@ impl App {
         }
 
         // The spinner appears once background work outlasts the quiet
-        // spell, even when nothing else repaints by then. Nobody sees it in a
-        // window that does not show, and showing one draws it anyway.
+        // spell, even when nothing else repaints by then (only when visible).
         if !self.window_hidden
             && !self.window_unseen
             && let Some(remaining) = self
@@ -5280,6 +5523,30 @@ impl App {
         }
     }
 
+    fn native_theme_key(&self, effective_dark: bool) -> Option<u64> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        if self.theme_studio.is_open()
+            && let Some(preview) = self.theme_studio.preview_theme()
+        {
+            1u8.hash(&mut h);
+            preview.id.hash(&mut h);
+            effective_dark.hash(&mut h);
+            self.theme_studio.preview_revision().hash(&mut h);
+            return Some(h.finish());
+        }
+        let id = self.settings.native_theme.as_deref()?;
+        if id == crate::native_theme::presets::DEFAULT_ID {
+            return None;
+        }
+        0u8.hash(&mut h);
+        id.hash(&mut h);
+        effective_dark.hash(&mut h);
+        self.native_themes.revision().hash(&mut h);
+        Some(h.finish())
+    }
+
     fn apply_theme(&mut self, ctx: &egui::Context) {
         // winit reports no system theme on Linux, so "Follow system" falls
         // back to what the desktop portal says.
@@ -5298,29 +5565,77 @@ impl App {
                 ctx.options_mut(|options| options.fallback_theme = theme);
             }
         }
-        let dark = ctx.theme() == egui::Theme::Dark;
-        let overlay_ver = crate::ui::plugin_dom::overlay().map(|o| o.version);
+        let system_dark = ctx.theme() == egui::Theme::Dark;
+        let studio_open = self.theme_studio.is_open();
+        let dark = self.theme_studio.preview_dark(system_dark);
+        let overlay = crate::ui::plugin_dom::overlay();
+        let overlay_root_ver = overlay.as_deref().map(|o| o.root_theme_version);
+        let overlay_scrollbar = overlay.as_deref().and_then(|o| o.scrollbar.as_ref());
+        let native_key = self.native_theme_key(dark);
         if self.applied_dark == Some(dark)
-            && self.applied_theme_key == Some((dark, overlay_ver, self.palette))
+            && self.applied_theme_key == Some((dark, overlay_root_ver, native_key, self.palette))
+            && self.applied_overlay_scrollbar.as_ref() == overlay_scrollbar
+            && self.prev_studio_open == studio_open
         {
             return;
         }
-        let palette = if dark {
-            Palette::dark()
+        let just_closed_studio = self.prev_studio_open && !studio_open;
+        let resolved = if studio_open {
+            let rev = self.theme_studio.preview_revision() | (1u64 << 63);
+            self.theme_studio
+                .preview_theme()
+                .and_then(|t| crate::native_theme::resolve(t, dark, rev))
         } else {
-            Palette::light()
-        };
-        // Luna theme plugins recolour it; unchanged while Luna is off.
-        let palette = crate::ui::plugin_dom::themed_palette(palette);
-        let mut theme_reapplied = false;
-        if self.applied_dark != Some(dark) || self.palette != palette {
-            // The first colours need no reveal.
-            if self.reveal_theme_changes && !self.motion.reduced() && self.applied_dark.is_some() {
-                self.theme_transition.begin(ctx);
-                if self.theme_transition.holding(ctx) {
-                    return;
-                }
+            let rev = self.native_themes.revision();
+            self.settings
+                .native_theme
+                .as_deref()
+                .and_then(|id| self.native_themes.find(id))
+                .and_then(|t| crate::native_theme::resolve(t, dark, rev))
+        }
+        .map(std::sync::Arc::new);
+
+        let mono = resolved
+            .as_ref()
+            .is_some_and(|r| r.font == crate::native_theme::FontStyle::Monospace);
+        let prev_mono = theme::monospace_override();
+
+        let base_palette = resolved.as_ref().map(|r| r.palette).unwrap_or_else(|| {
+            if dark {
+                Palette::dark()
+            } else {
+                Palette::light()
             }
+        });
+        // Check the reveal hold before updating `native_theme::ACTIVE` so the
+        // transition snapshot captures the previous theme untouched.
+        // Gate strictly on genuine user/system theme or font changes so scroll,
+        // Theme Studio edits/saves, and plugin DOM overlay ticks never wipe.
+        let will_reveal = self.reveal_theme_changes
+            && !self.motion.reduced()
+            && self.applied_dark.is_some()
+            && !studio_open
+            && !just_closed_studio
+            && (self.applied_dark != Some(dark)
+                || self.applied_native_key != native_key
+                || mono != prev_mono);
+        if will_reveal {
+            self.theme_transition.begin(ctx);
+            if self.theme_transition.holding(ctx) {
+                return;
+            }
+        }
+        theme::set_monospace_override(mono);
+        if resolved.is_some() {
+            crate::native_theme::set(resolved.clone());
+        } else {
+            crate::native_theme::clear();
+        }
+        // Non-theme Luna plugins may still tint the palette; `native_theme::is_active()`
+        // already reflects the target state so legacy CSS themes never leak over native themes.
+        let palette = crate::ui::plugin_dom::themed_palette(base_palette);
+        let mut theme_reapplied = false;
+        if self.applied_dark != Some(dark) || self.palette != palette || mono != prev_mono {
             self.palette = palette;
             theme::apply(ctx, &self.palette);
             crate::motion::apply(ctx, self.motion.reduced());
@@ -5329,14 +5644,55 @@ impl App {
             self.accent_pending.clear();
             theme_reapplied = true;
         }
-        let scroll = crate::ui::plugin_dom::themed_scroll_style(theme::default_scroll_style());
+        let base_scroll = resolved
+            .as_ref()
+            .map_or_else(theme::default_scroll_style, |r| {
+                native_scroll_style(theme::default_scroll_style(), r.scrollbar)
+            });
+        let scroll = crate::ui::plugin_dom::themed_scroll_style(base_scroll);
         if theme_reapplied || self.applied_scroll_style != Some(scroll) {
             let mut style = (*ctx.global_style()).clone();
             style.spacing.scroll = scroll;
             ctx.set_global_style(style);
             self.applied_scroll_style = Some(scroll);
         }
-        self.applied_theme_key = Some((dark, overlay_ver, self.palette));
+        self.applied_native_key = native_key;
+        self.prev_studio_open = studio_open;
+        self.applied_overlay_scrollbar = overlay_scrollbar.cloned();
+        self.applied_theme_key = Some((dark, overlay_root_ver, native_key, self.palette));
+    }
+
+    fn poll_native_themes(&mut self, ctx: &egui::Context) {
+        let (imp, exp) = self.native_themes.poll_dialogs();
+        if let Some(res) = imp {
+            match res {
+                Ok(Some(theme)) => {
+                    let name = theme.name.clone();
+                    match self.native_themes.save(theme) {
+                        Ok(saved_id) => {
+                            self.settings.native_theme = Some(saved_id);
+                            self.mark_settings_dirty();
+                            self.applied_theme_key = None;
+                            self.apply_theme(ctx);
+                            self.toast(format!("Imported theme {name}"));
+                        }
+                        Err(err) => self.toast_error(err),
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => self.toast_error(err),
+            }
+        }
+        if let Some(res) = exp {
+            match res {
+                Ok(Some(path)) => {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("theme");
+                    self.toast(format!("Exported {name}"));
+                }
+                Ok(None) => {}
+                Err(err) => self.toast_error(err),
+            }
+        }
     }
 
     fn handle_tray(&mut self) {
@@ -9027,6 +9383,7 @@ impl App {
                         if let Some(Dialog::CreatePlaylist { add_uris, .. }) = self.dialog.take()
                             && !add_uris.is_empty()
                         {
+                            self.record_pending_luna_playlist_add(&playlist.id, &add_uris);
                             self.playlist_write_sent();
                             self.backend.api(ApiRequest::AddToPlaylist {
                                 playlist_id: playlist.id.clone(),
@@ -9232,15 +9589,36 @@ impl App {
             },
             ApiResponse::PlaylistItemsChanged {
                 id,
-                message: _,
+                message,
                 result,
             } => {
                 self.playlist_write_answered();
+                let added_ids = if message.starts_with("Added to ") {
+                    let ids = self
+                        .pending_luna_playlist_adds
+                        .get_mut(&id)
+                        .and_then(|q| q.pop_front());
+                    if self
+                        .pending_luna_playlist_adds
+                        .get(&id)
+                        .is_some_and(std::collections::VecDeque::is_empty)
+                    {
+                        self.pending_luna_playlist_adds.remove(&id);
+                    }
+                    ids
+                } else {
+                    None
+                };
                 if let Some(page) = self.playlist_pages.get_mut(&id) {
                     page.pending_writes = page.pending_writes.saturating_sub(1);
                 }
                 match result {
                     Ok(snapshot) => {
+                        self.notify_luna_playlist_items_changed(
+                            &id,
+                            added_ids,
+                            Ok(snapshot.as_deref()),
+                        );
                         self.confirm_done(&format!("playlist:{id}"));
                         let mut generation = None;
                         if let Some(page) = self.playlist_pages.get_mut(&id) {
@@ -9271,11 +9649,13 @@ impl App {
                         }
                     }
                     Err(error) => {
+                        let error_text = error.to_string();
+                        self.notify_luna_playlist_items_changed(&id, added_ids, Err(&error_text));
                         self.confirm_failed(
                             &format!("playlist:{id}"),
                             // Translators: {error} is an error message.
                             gettext(self.locale, "Playlist change failed: {error}")
-                                .replace("{error}", &error.to_string()),
+                                .replace("{error}", &error_text),
                         );
                         if let Some(page) = self.playlist_pages.get_mut(&id) {
                             page.clear_optimistic();
@@ -10295,8 +10675,12 @@ impl App {
             self.actions.push(Action::ShowWindow);
             return;
         }
-        if plugins::is_luna_store_path(&url) && self.settings.plugins.luna_enabled {
+        if (plugins::is_luna_store_path(&url) || plugins::is_luna_plugins_path(&url))
+            && self.settings.plugins.luna_enabled
+        {
             self.open(Page::Plugins);
+        } else if plugins::is_luna_settings_path(&url) {
+            self.open(Page::Settings);
         }
         if let Some(luna) = self.plugins.luna.as_ref() {
             luna.event(crate::luna::LunaEvent::OpenUrl(url));
@@ -12518,12 +12902,27 @@ impl App {
             adjust_playlist_duration(playlist, added_secs);
         }
 
+        let uris: Vec<String> = items.iter().map(|item| item.uri().to_string()).collect();
+        self.record_pending_luna_playlist_add(&playlist_id, &uris);
         self.backend.api(ApiRequest::AddToPlaylist {
             playlist_id,
             playlist_name,
-            uris: items.iter().map(|item| item.uri().to_string()).collect(),
+            uris,
             position,
         });
+    }
+
+    fn record_pending_luna_playlist_add(&mut self, playlist_id: &str, uris: &[String]) {
+        let ids: Vec<String> = uris
+            .iter()
+            .filter_map(|uri| util::uri_id(uri).map(str::to_string))
+            .collect();
+        if !ids.is_empty() {
+            self.pending_luna_playlist_adds
+                .entry(playlist_id.to_string())
+                .or_default()
+                .push_back(ids);
+        }
     }
 
     /// Appends the songs linked in pasted text to an editable playlist.
@@ -12792,6 +13191,7 @@ impl App {
         self.request_wanted_user_names();
         self.poll_uploads(ctx);
         self.poll_studio(ctx);
+        self.poll_native_themes(ctx);
         self.poll_playlist_cover_pick();
         if self.actions.is_empty() {
             return;
@@ -14292,14 +14692,26 @@ impl App {
                     self.settings.update_channel = channel;
                     self.settings_dirty = true;
                     crate::updates::set_channel(channel);
+                    crate::updates::clear_latest_offer();
+                    crate::updates::clear_channel_backoff(channel);
+                    self.update_check_gen = self.update_check_gen.wrapping_add(1);
+                    self.update_checking = false;
+                    self.backend.send(Command::CancelUpdateSchedule);
                     // An offer from the old channel no longer applies unless
-                    // it is currently downloading or installing.
+                    // the helper has already started installing it.
                     let reset = match std::mem::replace(
                         &mut self.update_download,
                         crate::updates::DownloadState::Idle,
                     ) {
                         crate::updates::DownloadState::Idle
                         | crate::updates::DownloadState::Failed(_) => true,
+                        crate::updates::DownloadState::Downloading { .. } => {
+                            self.update_download_gen = self.update_download_gen.wrapping_add(1);
+                            self.update_progress = None;
+                            self.backend
+                                .send(Command::CancelUpdateDownload { generation: 0 });
+                            true
+                        }
                         crate::updates::DownloadState::Ready(prepared) => {
                             let _ = std::thread::Builder::new()
                                 .name("update-discard".into())
@@ -14313,8 +14725,17 @@ impl App {
                     };
                     if reset {
                         self.update = None;
+                        self.update_offer = None;
+                        self.update_notes_cache = None;
+                        self.update_prompted = None;
+                        self.update_last_error = None;
                         self.last_update_check = None;
+                        self.next_update_check_at = None;
                         self.update_retry_not_before = None;
+                        self.held_update = None;
+                        if !self.settings.skipped_update_version.is_empty() {
+                            self.settings.skipped_update_version.clear();
+                        }
                     }
                 }
             }
@@ -14330,13 +14751,32 @@ impl App {
                     crate::updates::DownloadState::Idle | crate::updates::DownloadState::Failed(_)
                 ) && let Some(release) = self.update.clone()
                 {
+                    self.update_download_gen = self.update_download_gen.wrapping_add(1);
+                    let generation = self.update_download_gen;
                     self.update_download = crate::updates::DownloadState::Downloading {
                         received: 0,
-                        total: 0,
+                        total: self
+                            .update_offer
+                            .as_ref()
+                            .and_then(|o| o.asset_size)
+                            .unwrap_or(0),
                     };
+                    self.update_progress = Some(crate::updates::DownloadProgress {
+                        received: 0,
+                        total: self
+                            .update_offer
+                            .as_ref()
+                            .and_then(|o| o.asset_size)
+                            .unwrap_or(0),
+                        speed_bps: 0.0,
+                        eta_secs: None,
+                        stage: crate::updates::DownloadStage::Downloading,
+                    });
                     self.backend.send(Command::DownloadUpdate {
                         release,
                         source: self.update_source.clone(),
+                        channel: self.settings.update_channel,
+                        generation,
                     });
                 }
             }
@@ -14417,6 +14857,138 @@ impl App {
                 self.mark_settings_dirty();
                 ctx.set_theme(self.theme_preference());
                 self.apply_theme(ctx);
+            }
+            Action::SetNativeTheme(id) => {
+                let normalized = id.filter(|s| {
+                    !s.trim().is_empty() && s != crate::native_theme::presets::DEFAULT_ID
+                });
+                self.settings.native_theme = normalized;
+                if self.settings.native_theme.is_none() && !self.theme_studio.is_dirty() {
+                    self.theme_studio.close();
+                }
+                self.mark_settings_dirty();
+                self.applied_theme_key = None;
+                self.apply_theme(ctx);
+                ctx.request_repaint();
+            }
+            Action::SaveNativeTheme(theme) => match self.native_themes.save(*theme) {
+                Ok(saved_id) => {
+                    self.settings.native_theme = Some(saved_id);
+                    self.mark_settings_dirty();
+                    self.applied_theme_key = None;
+                    self.apply_theme(ctx);
+                    self.toast("Theme saved");
+                    ctx.request_repaint();
+                }
+                Err(err) => self.toast_error(err),
+            },
+            Action::DeleteNativeTheme(id) => match self.native_themes.delete(&id) {
+                Ok(true) => {
+                    if self.settings.native_theme.as_deref() == Some(id.as_str()) {
+                        self.settings.native_theme = None;
+                        self.mark_settings_dirty();
+                    }
+                    if self.theme_studio.editing_id() == Some(id.as_str()) {
+                        self.theme_studio.close();
+                    }
+                    self.applied_theme_key = None;
+                    self.apply_theme(ctx);
+                    self.toast("Theme deleted");
+                    ctx.request_repaint();
+                }
+                Ok(false) => {}
+                Err(err) => self.toast_error(err),
+            },
+            Action::ConfirmDeleteTheme { id, luna_url } => {
+                self.dialog = None;
+                let mut deleted_any = false;
+                let resolved_id = id.or_else(|| {
+                    luna_url
+                        .as_deref()
+                        .and_then(|u| self.native_themes.find_by_source_url(u))
+                        .filter(|t| t.id.starts_with("luna:"))
+                        .map(|t| t.id.clone())
+                });
+                if let Some(tid) = resolved_id {
+                    match self.native_themes.delete(&tid) {
+                        Ok(true) => {
+                            deleted_any = true;
+                            if self.settings.native_theme.as_deref() == Some(tid.as_str()) {
+                                self.settings.native_theme = None;
+                                self.mark_settings_dirty();
+                            }
+                            if self.theme_studio.editing_id() == Some(tid.as_str()) {
+                                self.theme_studio.close();
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => self.toast_error(err),
+                    }
+                }
+                if let Some(url) = luna_url
+                    && let Some(luna) = &self.plugins.luna
+                {
+                    luna.uninstall_theme(&url);
+                    deleted_any = true;
+                }
+                if deleted_any {
+                    self.applied_theme_key = None;
+                    self.apply_theme(ctx);
+                    self.toast("Theme deleted");
+                }
+                ctx.request_repaint();
+            }
+            Action::ImportCssTheme {
+                id,
+                name,
+                author,
+                source_url,
+                css,
+                activate,
+            } => match self
+                .native_themes
+                .import_css(id, name, author, source_url, &css)
+            {
+                Ok((saved, report)) => {
+                    if activate {
+                        self.settings.native_theme = Some(saved.id.clone());
+                        self.mark_settings_dirty();
+                        self.applied_theme_key = None;
+                        self.apply_theme(ctx);
+                        let _ = report;
+                        self.toast(format!("Imported {}", saved.name));
+                    }
+                    ctx.request_repaint();
+                }
+                Err(err) => self.toast_error(err),
+            },
+            Action::ImportNativeThemeFile => {
+                self.native_themes.start_import_file_dialog(ctx.clone());
+            }
+            Action::ExportNativeTheme(id) => {
+                if let Err(err) = self
+                    .native_themes
+                    .start_export_file_dialog(ctx.clone(), &id)
+                {
+                    self.toast_error(err);
+                }
+            }
+            Action::OpenThemeStudio(id) => {
+                let target = id
+                    .as_deref()
+                    .or(self.settings.native_theme.as_deref())
+                    .and_then(|key| self.native_themes.find(key))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        crate::native_theme::presets::by_id(
+                            crate::native_theme::presets::DEFAULT_ID,
+                        )
+                        .cloned()
+                        .unwrap_or_default()
+                    });
+                self.theme_studio.open(target);
+                self.applied_theme_key = None;
+                ctx.request_repaint();
             }
             Action::SetLanguage(choice) => {
                 self.settings.language = choice;
@@ -14873,6 +15445,86 @@ impl App {
         self.toast_error(error);
     }
 
+    pub fn is_update_skipped(&self, version: &str) -> bool {
+        !self.settings.skipped_update_version.is_empty()
+            && self.settings.skipped_update_version == version
+    }
+
+    /// Cancels an active update download without wiping partial `.part` bytes.
+    pub fn cancel_update_download(&mut self) {
+        if matches!(
+            self.update_download,
+            crate::updates::DownloadState::Downloading { .. }
+        ) {
+            self.update_download_gen = self.update_download_gen.wrapping_add(1);
+            self.update_download = crate::updates::DownloadState::Idle;
+            self.update_progress = None;
+            self.held_update = None;
+            self.backend
+                .send(Command::CancelUpdateDownload { generation: 0 });
+        }
+    }
+
+    /// Marks `version` as skipped for automatic prompts and hides the modal.
+    pub fn skip_update_version(&mut self, version: String) {
+        self.cancel_update_download();
+        self.settings.skipped_update_version = version;
+        self.settings_dirty = true;
+        self.show_update = false;
+    }
+
+    /// True when a partial `.part` file exists on disk for `version`.
+    pub fn has_resumable_update_part(&self, version: &str) -> bool {
+        crate::updates::has_resumable_part(&self.dirs.update_cache_dir(), version)
+    }
+
+    /// Cached parsed release notes for the offered version so the update popup
+    /// never re-parses Markdown on every frame.
+    pub fn cached_update_notes(&mut self, version: &str) -> &[crate::whats_new::Entry] {
+        let hit = self
+            .update_notes_cache
+            .as_ref()
+            .is_some_and(|(cached_ver, _)| cached_ver == version);
+        if !hit {
+            let (own, history) = if let Some(offer) = self
+                .update_offer
+                .as_ref()
+                .filter(|offer| offer.release.version == version)
+            {
+                (offer.notes.clone(), offer.history.clone())
+            } else {
+                let own = crate::updates::latest_notes()
+                    .filter(|(found, _)| found == version)
+                    .map(|(_, notes)| notes)
+                    .unwrap_or_default();
+                (own, crate::updates::latest_history())
+            };
+            let current = crate::updates::running_version();
+            let entries: Vec<crate::whats_new::Entry> =
+                crate::updates::missed_notes(version, &own, &history, &current)
+                    .into_iter()
+                    .map(|entry| crate::whats_new::Entry {
+                        version: entry.version,
+                        date: (!entry.date.is_empty()).then_some(entry.date),
+                        blocks: crate::whats_new::parse(&entry.notes).blocks,
+                    })
+                    .filter(|entry| !entry.blocks.is_empty())
+                    .collect();
+            self.update_notes_cache = Some((version.to_owned(), entries));
+        }
+        self.update_notes_cache
+            .as_ref()
+            .map_or(&[], |(_, entries)| entries.as_slice())
+    }
+
+    fn schedule_next_update_check(&mut self, delay: Duration) {
+        self.next_update_check_at = Some(Instant::now() + delay);
+        self.backend.send(Command::ScheduleUpdateCheck {
+            delay,
+            generation: self.update_check_gen,
+        });
+    }
+
     fn check_for_updates(&mut self, manual: bool) {
         if self.settings.offline_mode {
             if manual {
@@ -14883,21 +15535,38 @@ impl App {
             }
             return;
         }
-        if self.update_checking
-            || (self.offline && self.update_source.is_github())
-            || !matches!(
-                self.update_download,
-                crate::updates::DownloadState::Idle | crate::updates::DownloadState::Failed(_)
-            )
-        {
+        if self.update_checking {
             return;
+        }
+        if self.offline && self.update_source.is_github() {
+            if manual {
+                self.toast_error(gettext(self.locale, "Couldn't reach the update server"));
+            }
+            return;
+        }
+        match &self.update_download {
+            crate::updates::DownloadState::Downloading { .. }
+            | crate::updates::DownloadState::Installing => {
+                if manual {
+                    self.actions.push(Action::ShowUpdate);
+                }
+                return;
+            }
+            crate::updates::DownloadState::Idle
+            | crate::updates::DownloadState::Failed(_)
+            | crate::updates::DownloadState::Ready(_) => {}
         }
         self.update_checking = true;
         self.last_update_check = Some(Instant::now());
-        crate::updates::set_channel(self.settings.update_channel);
+        self.next_update_check_at = None;
+        self.backend.send(Command::CancelUpdateSchedule);
+        let channel = self.settings.update_channel;
+        crate::updates::set_channel(channel);
         self.backend.send(Command::CheckForUpdates {
             manual,
             source: self.update_source.clone(),
+            channel,
+            generation: self.update_check_gen,
         });
     }
 
@@ -15693,10 +16362,12 @@ impl App {
             self.power
                 .set_background(budget == crate::power::Budget::Background);
         }
-        match self.rest.due(shown, Instant::now()) {
-            Some(Duration::ZERO) => crate::power::give_memory_back(),
-            Some(left) => ctx.request_repaint_after(left),
-            None => {}
+        if cfg!(windows) {
+            match self.rest.due(shown, Instant::now()) {
+                Some(Duration::ZERO) => crate::power::give_memory_back(),
+                Some(left) => ctx.request_repaint_after(left),
+                None => {}
+            }
         }
         // A window other windows fully cover draws for nobody: widgets get
         // the drawing budget of a hidden one, while polling, power and
@@ -16694,6 +17365,50 @@ pub fn percent_to_volume(percent: u8) -> u16 {
     ((u32::from(percent.min(100)) * u32::from(u16::MAX)) / 100) as u16
 }
 
+fn native_scroll_style(
+    mut style: egui::style::ScrollStyle,
+    sb: crate::native_theme::ScrollbarSpec,
+) -> egui::style::ScrollStyle {
+    if let Some(w) = sb.width {
+        let w = w.clamp(0.0, 16.0);
+        if w <= 0.05 {
+            style.bar_width = 0.0;
+            style.floating_width = 0.0;
+            style.dormant_handle_opacity = 0.0;
+            style.active_handle_opacity = 0.0;
+            style.interact_handle_opacity = 0.0;
+            return style;
+        }
+        style.bar_width = w;
+        style.floating_width = w.min(12.0);
+    }
+    if let Some(thumb) = sb.thumb {
+        let a = (f32::from(thumb.a()) / 255.0).clamp(0.0, 1.0);
+        style.active_handle_opacity = a;
+        style.interact_handle_opacity = sb.thumb_hover.map_or((a * 1.35).clamp(a, 1.0), |h| {
+            (f32::from(h.a()) / 255.0).clamp(0.0, 1.0)
+        });
+        if sb.always_visible || a >= 0.55 {
+            style.dormant_handle_opacity = (a * 0.65).clamp(0.0, 1.0);
+        }
+    }
+    if let Some(track) = sb.track {
+        let a = (f32::from(track.a()) / 255.0).clamp(0.0, 1.0);
+        style.dormant_background_opacity = if a > 0.0 {
+            (a * 0.5).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        style.active_background_opacity = (a * 0.8).clamp(0.0, 1.0);
+        style.interact_background_opacity = a;
+    }
+    if sb.always_visible {
+        style.floating = false;
+        style.dormant_handle_opacity = style.dormant_handle_opacity.max(0.55);
+    }
+    style
+}
+
 fn page_related_needs_load(pages: &HashMap<String, ArtistPage>, id: &str) -> bool {
     pages.get(id).is_some_and(|page| page.related.needs_load())
 }
@@ -16992,10 +17707,9 @@ mod tests {
         app.attach(&ctx);
         crate::demo::populate(&mut app);
         app.dialog = Some(Dialog::WhatsNew { since: None });
-        // Down the dialog's column, below its header row: text and gaps.
-        // (Lower down sits the 1.0.1 notes' changelog link, which rightly
-        // shows the hand: links in the notes open when clicked.)
-        for y in [300.0, 380.0, 450.0] {
+        // Down the dialog's column, below its header row: plain text and gaps.
+        // (Clickable #PR/@handle chips and changelog links rightly show the hand.)
+        for y in [350.0, 380.0, 450.0] {
             assert_eq!(
                 cursor_at(&mut app, &ctx, egui::pos2(500.0, y)),
                 egui::CursorIcon::Default,
@@ -26933,6 +27647,9 @@ mod tests {
             let check = |app: &mut App, version: &str| {
                 app.handle_backend_events(vec![Event::UpdateChecked {
                     manual,
+                    generation: app.update_check_gen,
+                    channel: app.settings.update_channel,
+                    offer: None,
                     result: Ok(Some(release(version))),
                 }]);
                 app.apply_actions(&ctx);
@@ -27002,6 +27719,9 @@ mod tests {
         app.update_checking = true;
         app.handle_backend_events(vec![Event::UpdateChecked {
             manual: true,
+            generation: app.update_check_gen,
+            channel: app.settings.update_channel,
+            offer: None,
             result: Ok(None),
         }]);
 
@@ -27016,6 +27736,9 @@ mod tests {
         app.update_checking = true;
         app.handle_backend_events(vec![Event::UpdateChecked {
             manual: true,
+            generation: app.update_check_gen,
+            channel: app.settings.update_channel,
+            offer: None,
             result: Err("GitHub is unavailable".into()),
         }]);
 
@@ -27073,6 +27796,9 @@ mod tests {
             app.update_checking = true;
             app.handle_backend_events(vec![Event::UpdateChecked {
                 manual: false,
+                generation: app.update_check_gen,
+                channel: app.settings.update_channel,
+                offer: None,
                 result: Err("The update server is busy".into()),
             }]);
         }
@@ -27084,6 +27810,9 @@ mod tests {
         app.update_checking = true;
         app.handle_backend_events(vec![Event::UpdateChecked {
             manual: false,
+            generation: app.update_check_gen,
+            channel: app.settings.update_channel,
+            offer: None,
             result: Ok(None),
         }]);
         assert_eq!(app.update_failures, 0);
@@ -27097,6 +27826,9 @@ mod tests {
             app.update_checking = true;
             app.handle_backend_events(vec![Event::UpdateChecked {
                 manual: true,
+                generation: app.update_check_gen,
+                channel: app.settings.update_channel,
+                offer: None,
                 result: Err(crate::updates::KEY_REJECTED.into()),
             }]);
         }
@@ -27107,6 +27839,9 @@ mod tests {
         app.update_checking = true;
         app.handle_backend_events(vec![Event::UpdateChecked {
             manual: true,
+            generation: app.update_check_gen,
+            channel: app.settings.update_channel,
+            offer: None,
             result: Ok(None),
         }]);
         assert_eq!(app.toasts.len(), 1);
@@ -27188,6 +27923,9 @@ mod tests {
         app.update_checking = true;
         app.handle_backend_events(vec![Event::UpdateChecked {
             manual: false,
+            generation: app.update_check_gen,
+            channel: app.settings.update_channel,
+            offer: None,
             result: Ok(None),
         }]);
         assert!(
@@ -27198,6 +27936,9 @@ mod tests {
         app.update_checking = true;
         app.handle_backend_events(vec![Event::UpdateChecked {
             manual: false,
+            generation: app.update_check_gen,
+            channel: app.settings.update_channel,
+            offer: None,
             result: Ok(Some(crate::updates::Release {
                 version: "1.2.3".into(),
                 url: "https://github.com/CIoudGuy/tidalfast/releases/tag/v1.2.3".into(),
@@ -34416,6 +35157,145 @@ mod equalizer_tests {
             app.update_checking,
             "manual update check must work right after channel switch"
         );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn stale_update_check_from_previous_channel_is_ignored() {
+        use crate::updates::{Release, UpdateChannel};
+        let mut app = app("stale-update-check");
+        let ctx = egui::Context::default();
+        app.settings.update_channel = UpdateChannel::Dev;
+        let old_gen = app.update_check_gen;
+        app.update_checking = true;
+
+        app.actions
+            .push(Action::SetUpdateChannel(UpdateChannel::Stable));
+        app.apply_actions(&ctx);
+        assert!(app.update_check_gen > old_gen);
+        assert!(!app.update_checking);
+
+        // A late result from the old Dev check must be discarded.
+        app.handle_backend_events(vec![Event::UpdateChecked {
+            manual: false,
+            generation: old_gen,
+            channel: UpdateChannel::Dev,
+            offer: None,
+            result: Ok(Some(Release {
+                version: "9.9.9-alpha.1".into(),
+                url: "https://example.invalid/v9.9.9-alpha.1".into(),
+            })),
+        }]);
+        assert!(app.update.is_none());
+        assert!(!app.show_update);
+
+        // Skipping a version suppresses automatic prompts, while a manual check surfaces it.
+        let new_gen = app.update_check_gen;
+        app.skip_update_version("2.0.0".into());
+        app.handle_backend_events(vec![Event::UpdateChecked {
+            manual: false,
+            generation: new_gen,
+            channel: UpdateChannel::Stable,
+            offer: None,
+            result: Ok(Some(Release {
+                version: "2.0.0".into(),
+                url: "https://example.invalid/v2.0.0".into(),
+            })),
+        }]);
+        assert!(!app.show_update);
+        assert!(app.toasts.is_empty());
+
+        app.handle_backend_events(vec![Event::UpdateChecked {
+            manual: true,
+            generation: new_gen,
+            channel: UpdateChannel::Stable,
+            offer: None,
+            result: Ok(Some(Release {
+                version: "2.0.0".into(),
+                url: "https://example.invalid/v2.0.0".into(),
+            })),
+        }]);
+        assert!(app.settings.skipped_update_version.is_empty());
+        assert_eq!(app.toasts.len(), 1);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn manual_check_works_when_an_older_update_is_already_ready() {
+        use crate::updates::{DownloadState, Installation, Kind, Prepared, Release, UpdateChannel};
+        let mut app = app("check-while-ready");
+        let ctx = egui::Context::default();
+        app.offline = false;
+        app.settings.update_channel = UpdateChannel::Dev;
+        app.update = Some(Release {
+            version: "1.5.4".into(),
+            url: "https://example.invalid/v1.5.4".into(),
+        });
+        app.update_prompted = Some("1.5.4".into());
+        app.update_download = DownloadState::Ready(Box::new(Prepared::sample(
+            Installation {
+                executable: PathBuf::from("tidalfast"),
+                kind: Kind::Portable,
+            },
+            "1.5.4",
+        )));
+
+        // Clicking "Check for updates" must actually start a check instead of
+        // silently returning because an older update is Ready.
+        app.check_for_updates(true);
+        assert!(
+            app.update_checking,
+            "manual check must run even when an earlier update is staged Ready"
+        );
+
+        // If the same version is still latest, keep it Ready and reopen the update modal.
+        let check_gen = app.update_check_gen;
+        app.handle_backend_events(vec![Event::UpdateChecked {
+            manual: true,
+            generation: check_gen,
+            channel: UpdateChannel::Dev,
+            offer: None,
+            result: Ok(Some(Release {
+                version: "1.5.4".into(),
+                url: "https://example.invalid/v1.5.4".into(),
+            })),
+        }]);
+        app.apply_actions(&ctx);
+        assert!(!app.update_checking);
+        assert!(matches!(app.update_download, DownloadState::Ready(_)));
+        assert!(app.show_update);
+
+        // If a newer version arrives, drop the stale Ready staging and offer the newer build.
+        app.show_update = false;
+        app.check_for_updates(true);
+        assert!(app.update_checking);
+        app.handle_backend_events(vec![Event::UpdateChecked {
+            manual: true,
+            generation: check_gen,
+            channel: UpdateChannel::Dev,
+            offer: None,
+            result: Ok(Some(Release {
+                version: "1.5.5-alpha.2".into(),
+                url: "https://example.invalid/v1.5.5-alpha.2".into(),
+            })),
+        }]);
+        app.apply_actions(&ctx);
+        assert!(matches!(app.update_download, DownloadState::Idle));
+        assert_eq!(
+            app.update.as_ref().map(|r| r.version.as_str()),
+            Some("1.5.5-alpha.2")
+        );
+        assert!(app.show_update);
+
+        // Mid-download manual clicks open the update dialog so the button always responds.
+        app.show_update = false;
+        app.update_download = DownloadState::Downloading {
+            received: 512,
+            total: 1024,
+        };
+        app.check_for_updates(true);
+        app.apply_actions(&ctx);
+        assert!(app.show_update);
         app.backend.shutdown();
     }
 

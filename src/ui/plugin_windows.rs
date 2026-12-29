@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use egui::{Color32, Rect, ViewportBuilder, ViewportCommand, ViewportId, WindowLevel};
+use egui::{Rect, ViewportBuilder, ViewportCommand, ViewportId, WindowLevel};
 
 use crate::luna::Luna;
 use crate::luna::dom::{DomEvent, DomOverlay, DomTarget, HostTree, Style, VNode};
@@ -445,12 +445,13 @@ fn key_events(ctx: &egui::Context) -> Vec<DomEvent> {
             .filter_map(|e| match e {
                 egui::Event::Key {
                     key,
+                    physical_key,
                     pressed,
                     repeat,
                     modifiers: m,
-                    ..
                 } => {
-                    let (dom_key, code) = plugin_dom::dom_key(*key, m.shift);
+                    let (dom_key, code) =
+                        plugin_dom::dom_key_event(*key, *physical_key, *pressed, m.shift);
                     Some(DomEvent {
                         target: DomTarget::Host(String::new()),
                         kind: if *pressed { "keydown" } else { "keyup" }.into(),
@@ -550,7 +551,8 @@ fn page_host_tree(
 ) -> HostTree {
     HostTree {
         viewport: [rect.width(), rect.height()],
-        light: ctx.theme() == egui::Theme::Light,
+        light: crate::native_theme::active()
+            .map_or_else(|| ctx.theme() == egui::Theme::Light, |nt| !nt.palette.dark),
         reduced_motion: crate::motion::reduced(ctx),
         laid_out,
         node_rects,
@@ -635,7 +637,17 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
             .background_color
             .as_deref()
             .and_then(css::color)
-            .unwrap_or(Color32::WHITE);
+            .unwrap_or_else(|| {
+                crate::native_theme::active()
+                    .map(|nt| nt.palette.window)
+                    .unwrap_or_else(|| {
+                        if ctx.theme() == egui::Theme::Light {
+                            crate::theme::Palette::light().window
+                        } else {
+                            crate::theme::Palette::dark().window
+                        }
+                    })
+            });
         ui.painter().rect_filled(rect, 0.0, back);
     }
     let overlay = w.overlay();

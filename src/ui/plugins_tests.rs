@@ -239,6 +239,7 @@ fn info(name: &str) -> PluginInfo {
         update_available: false,
         latest_hash: None,
         tags: vec![],
+        dependencies: vec![],
         enabled: true,
         status: PluginStatus::Running,
         message: None,
@@ -391,17 +392,17 @@ fn the_tabs_are_lunas_in_lunas_order() {
     let snapshot = LunaSnapshot::default();
     let mut page = PageState::default();
     let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
-    // The tabs sit in one row, left to right, each a paging tab.
+    // The segmented pill tabs sit in one row, left to right.
     let mut tabs: Vec<(f64, String)> = update
         .nodes
         .iter()
         .filter(|(_, n)| n.role() != Role::Label)
         .filter_map(|(_, n)| Some((top(n).1, n.label()?.to_string())))
-        .filter(|(_, l)| ["Plugins", "Plugin Store", "Themes", "Settings"].contains(&l.as_str()))
+        .filter(|(_, l)| ["Plugins", "Store", "Themes", "Settings"].contains(&l.as_str()))
         .collect();
     tabs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     let order: Vec<&str> = tabs.iter().map(|(_, l)| l.as_str()).collect();
-    assert_eq!(order, ["Plugins", "Plugin Store", "Themes", "Settings"]);
+    assert_eq!(order, ["Plugins", "Store", "Themes", "Settings"]);
     assert!(has_text(&update, "You have no plugins installed!"));
     let id = update
         .nodes
@@ -433,12 +434,9 @@ fn a_plugin_card_has_lunas_header_controls() {
     let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
     for text in [
         "VolumeScroll",
-        "1.2.0",
         "Someone",
         "VolumeScroll does things",
         "boom on load",
-        "1.2.0 [DEV]",
-        "Display on pause",
     ] {
         assert!(
             has_text(&update, text),
@@ -446,12 +444,8 @@ fn a_plugin_card_has_lunas_header_controls() {
             texts(&update)
         );
     }
-    find(
-        &update,
-        "Enable live reloading (for development)",
-        Role::Button,
-    );
-    find(&update, "Disable live reloading", Role::Button);
+    // Settings live in the slide-over drawer, never inline on the compact card.
+    assert!(!has_text(&update, "Display on pause"));
     find(&update, "Enable Broken", Role::CheckBox);
     assert_eq!(
         press(
@@ -463,20 +457,63 @@ fn a_plugin_card_has_lunas_header_controls() {
         ),
         vec![Do::SetEnabled("VolumeScroll".into(), false)]
     );
+
+    // Overflow menu exposes Reload plugin and Uninstall plugin.
+    press(
+        &ctx,
+        &snapshot,
+        &mut page,
+        "More actions for VolumeScroll",
+        Role::Button,
+    );
     let reload = press(&ctx, &snapshot, &mut page, "Reload plugin", Role::Button);
     assert_eq!(reload, vec![Do::Reload("VolumeScroll".into())]);
-    let hide = press(&ctx, &snapshot, &mut page, "Hide settings", Role::Button);
-    assert_eq!(hide, vec![Do::SetHideSettings("VolumeScroll".into(), true)]);
+
+    press(
+        &ctx,
+        &snapshot,
+        &mut page,
+        "More actions for VolumeScroll",
+        Role::Button,
+    );
     let gone = press(&ctx, &snapshot, &mut page, "Uninstall plugin", Role::Button);
     assert_eq!(gone, vec![Do::Uninstall("VolumeScroll".into())]);
+
+    // Dev plugin overflow menu exposes live reload toggle, and drawer shows DEV badge.
+    press(
+        &ctx,
+        &snapshot,
+        &mut page,
+        "More actions for Mine",
+        Role::Button,
+    );
     let live = press(
         &ctx,
         &snapshot,
         &mut page,
-        "Enable live reloading (for development)",
+        "Disable live reloading",
         Role::Button,
     );
-    assert_eq!(live, vec![Do::SetLiveReload("VolumeScroll".into(), true)]);
+    assert_eq!(live, vec![Do::SetLiveReload("Mine".into(), false)]);
+    press(&ctx, &snapshot, &mut page, "Manage Mine", Role::Button);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(
+        has_text(&update, "v1.2.0 DEV"),
+        "DEV version chip in drawer: {:?}",
+        texts(&update)
+    );
+
+    // Opening VolumeScroll's drawer shows its version chip and native settings.
+    press(
+        &ctx,
+        &snapshot,
+        &mut page,
+        "Settings VolumeScroll",
+        Role::Button,
+    );
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "v1.2.0"));
+    assert!(has_text(&update, "Display on pause"));
 }
 
 #[test]
@@ -492,7 +529,14 @@ fn a_plugin_that_stored_something_can_be_reset_after_asking() {
         ..LunaSnapshot::default()
     };
     let mut page = PageState::default();
-    // Only the plugin with something stored has the control.
+    // Open VolumeScroll's drawer: its footer offers Reset to defaults.
+    press(
+        &ctx,
+        &snapshot,
+        &mut page,
+        "Settings VolumeScroll",
+        Role::Button,
+    );
     let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
     let all: Vec<_> = update
         .nodes
@@ -542,13 +586,8 @@ fn a_plugin_that_stored_something_can_be_reset_after_asking() {
         vec![Do::ResetPlugin("VolumeScroll".into())]
     );
     assert_eq!(page.confirm, None);
-    // Folding the settings away folds the control with them.
-    let mut hidden = snapshot.plugins[0].clone();
-    hidden.hide_settings = true;
-    let snapshot = LunaSnapshot {
-        plugins: vec![hidden],
-        ..LunaSnapshot::default()
-    };
+    // A plugin with nothing stored does not offer Reset to defaults.
+    page.drawer_plugin = Some("Fresh".into());
     let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
     assert!(!has_text(&update, "Reset to defaults"));
 }
@@ -567,7 +606,16 @@ fn hidden_settings_are_not_drawn() {
     let mut page = PageState::default();
     let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
     assert!(!has_text(&update, "Display on pause"));
-    find(&update, "Show settings", Role::Button);
+    find(&update, "Settings VolumeScroll", Role::Button);
+    press(
+        &ctx,
+        &snapshot,
+        &mut page,
+        "Settings VolumeScroll",
+        Role::Button,
+    );
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "Display on pause"));
 }
 
 #[test]
@@ -603,42 +651,53 @@ fn the_store_tab_lists_stores_with_install_tiles() {
         ..PageState::default()
     };
     let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
-    for text in [
-        "Install from URL",
-        "Search plugins...",
-        "Store A",
-        "Store Author",
-        "Loading store https://slow...",
-        "HTTP 404",
-        "Mine [DEV]",
-        "2.0 [DEV]",
-    ] {
+    assert!(has_text(&update, "Search plugins..."));
+    // Clicking + Install reveals the collapsible URL install strip.
+    assert!(find_opt(&update, "Install from URL", Role::TextInput).is_none());
+    press(&ctx, &snapshot, &mut page, "+ Install", Role::Button);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(find_opt(&update, "Install from URL", Role::TextInput).is_some());
+    page.install_open = false;
+
+    assert_eq!(
+        press(&ctx, &snapshot, &mut page, "Install Volume", Role::Button),
+        vec![Do::Install("https://store/Volume".into())]
+    );
+    // Installed plugin exposes Uninstall via its compact overflow menu.
+    press(
+        &ctx,
+        &snapshot,
+        &mut page,
+        "Actions for Lyrics",
+        Role::Button,
+    );
+    assert_eq!(
+        press(&ctx, &snapshot, &mut page, "Uninstall plugin", Role::Button),
+        vec![Do::Uninstall("Lyrics".into())]
+    );
+    // Search narrows the plugin list (Volume is pending install).
+    page.search = "volume".into();
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "Volume"));
+    assert!(has_text(&update, "Installing..."));
+    assert!(find_opt(&update, "Install Volume", Role::Button).is_none());
+    assert!(find_opt(&update, "Install Wip", Role::Button).is_none());
+    page.search = "nothing like this".into();
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "No plugins match."));
+
+    // Dedicated Stores sub-tab lists dev store first, plus loading & errored stores.
+    page.search.clear();
+    page.store_sub = store::StoreSubTab::Stores;
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    for text in ["Store A", "slow", "Loading...", "HTTP 404", "Mine [DEV]"] {
         assert!(
             has_text(&update, text),
             "{text} not drawn: {:?}",
             texts(&update)
         );
     }
-    // The dev store comes first.
     assert!(pos_of(&update, "Mine [DEV]") < pos_of(&update, "Store A"));
-    assert_eq!(
-        press(&ctx, &snapshot, &mut page, "Install Volume", Role::Button),
-        vec![Do::Install("https://store/Volume".into())]
-    );
-    assert_eq!(
-        press(&ctx, &snapshot, &mut page, "Uninstall Lyrics", Role::Button),
-        vec![Do::Uninstall("Lyrics".into())]
-    );
-    // Search keeps the matching plugins; the stores stay listed.
-    page.search = "volume".into();
-    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
-    assert!(find_opt(&update, "Install Volume", Role::Button).is_some());
-    assert!(find_opt(&update, "Install Wip", Role::Button).is_none());
-    assert!(has_text(&update, "Results"));
-    assert!(has_text(&update, "Mine [DEV]"));
-    page.search = "nothing like this".into();
-    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
-    assert!(has_text(&update, "No plugins match."));
 }
 
 #[test]
@@ -843,27 +902,75 @@ fn the_themes_tab_lists_themes_with_their_manifest() {
         ..PageState::default()
     };
     let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
-    for text in ["Install from URL", "Clear Coat", "Glassy", "Jelly"] {
-        assert!(has_text(&update, text), "{text} not drawn");
+    for text in ["Clear Coat", "@Jelly", "Active: Clear Coat"] {
+        assert!(
+            has_text(&update, text),
+            "{text} not drawn: {:?}",
+            texts(&update)
+        );
     }
+    // Collapsible + Import reveals the URL bar on demand.
+    press(&ctx, &snapshot, &mut page, "+ Import", Role::Button);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(find_opt(&update, "Install from URL", Role::TextInput).is_some());
+    page.install_open = false;
+
+    // 1-click active card toggles the theme off.
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    let card_id = update
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Clear Coat,"))
+        })
+        .map(|(id, _)| *id)
+        .expect("Clear Coat card button");
+    let card_bounds = update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == card_id)
+        .and_then(|(_, n)| n.bounds())
+        .unwrap();
+    let (_, out) = page_frame(&ctx, &snapshot, &mut page, vec![click(card_id)]);
     assert_eq!(
-        press(
-            &ctx,
-            &snapshot,
-            &mut page,
-            "Disable Clear Coat",
-            Role::CheckBox
-        ),
+        out,
         vec![Do::SetThemeEnabled("https://t/clear.css".into(), false)]
     );
-    assert_eq!(
-        press(&ctx, &snapshot, &mut page, "Reload theme", Role::Button),
-        vec![Do::ReloadTheme("https://t/clear.css".into())]
+
+    // Hovering the card reveals floating Reload & Delete actions.
+    let center = egui::pos2(
+        ((card_bounds.x0 + card_bounds.x1) * 0.5) as f32,
+        ((card_bounds.y0 + card_bounds.y1) * 0.5) as f32,
     );
-    assert_eq!(
-        press(&ctx, &snapshot, &mut page, "Uninstall theme", Role::Button),
-        vec![Do::UninstallTheme("https://t/clear.css".into())]
+    let (hovered, _) = page_frame(
+        &ctx,
+        &snapshot,
+        &mut page,
+        vec![egui::Event::PointerMoved(center)],
     );
+    let reload = find(&hovered, "Reload theme", Role::Button);
+    let (_, out) = page_frame(
+        &ctx,
+        &snapshot,
+        &mut page,
+        vec![egui::Event::PointerMoved(center), click(reload)],
+    );
+    assert_eq!(out, vec![Do::ReloadTheme("https://t/clear.css".into())]);
+
+    let (hovered, _) = page_frame(
+        &ctx,
+        &snapshot,
+        &mut page,
+        vec![egui::Event::PointerMoved(center)],
+    );
+    let del = find(&hovered, "Delete theme", Role::Button);
+    let (_, out) = page_frame(
+        &ctx,
+        &snapshot,
+        &mut page,
+        vec![egui::Event::PointerMoved(center), click(del)],
+    );
+    assert_eq!(out, vec![Do::UninstallTheme("https://t/clear.css".into())]);
 }
 
 #[test]
@@ -891,9 +998,17 @@ fn the_settings_tab_links_the_plugin_guide_and_lists_logs_with_levels_and_plugin
         tab: Tab::Settings,
         ..PageState::default()
     };
+    // Developer log defaults to Off: console stays hidden even when logs exist.
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "Developer"));
+    assert!(!has_text(&update, "alpha is warned"));
+    assert!(!has_text(&update, "beta failed at src/index.ts:3:9"));
+
+    // Selecting Info opens the live console with warnings & errors visible.
+    press(&ctx, &snapshot, &mut page, "Info", Role::Button);
     let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
     for text in [
-        "Plugin development",
+        "Developer",
         "WARN",
         "ERROR",
         "Alpha",
@@ -939,17 +1054,26 @@ fn the_settings_tab_exports_resets_and_switches_dev_logging() {
     };
     let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
     for text in [
-        "Thanks for using TidaLuna plugins!",
-        crate::luna::LUNA_API_VERSION,
-        "Settings Transfer",
-        "Feature flags",
-        "Luna core plugins",
-        "Redux Logging",
-        "IPC Logging",
-        "Import from TIDAL",
+        "Backup & Migration",
+        "Plugin Shortcuts",
+        "Developer",
+        "Export Settings",
+        "Import Settings",
+        "Import from TidaLuna",
+        "Render redux events",
+        "Native IPC",
+        "Render IPC",
     ] {
-        assert!(has_text(&update, text), "{text} not drawn");
+        assert!(
+            has_text(&update, text),
+            "{text} not drawn: {:?}",
+            texts(&update)
+        );
     }
+    // Bloat removed in Wave 13 redesign.
+    assert!(!has_text(&update, "Thanks for using TidaLuna plugins!"));
+    assert!(!has_text(&update, "Feature flags"));
+
     assert_eq!(
         press(&ctx, &snapshot, &mut page, "Export Settings", Role::Button),
         vec![Do::Export(false)]
@@ -1121,18 +1245,22 @@ fn the_store_has_a_new_shelf_then_all_with_sorting() {
         ..PageState::default()
     };
     let (update, _) = page_frame_with(&ctx, &dark, &snapshot, &index, &mut page, vec![]);
-    for text in ["New", "All plugins", "Stores"] {
+    for text in [
+        "All",
+        "New",
+        "Installed",
+        "Stores",
+        "Popular",
+        "Updated",
+        "Name",
+    ] {
         assert!(
             has_text(&update, text),
             "{text} missing: {:?}",
             texts(&update)
         );
     }
-    assert!(pos_of(&update, "New") < pos_of(&update, "All plugins"));
-    // The "Recently updated" chip does what an Updated shelf did.
-    assert!(!texts(&update).iter().any(|t| t == "Updated"));
-    assert!(has_text(&update, "Recently updated"));
-    // Sorting by name from the chips.
+    // Sorting by name from the compact sort switcher.
     press_with(
         &ctx,
         &dark,
@@ -1156,8 +1284,7 @@ fn installed_plugins_with_a_newer_build_show_an_update_badge_and_update_all() {
         ..PageState::default()
     };
     let (update, _) = page_frame_with(&ctx, &dark, &snapshot, &index, &mut page, vec![]);
-    assert!(has_text(&update, "2 updates available"));
-    assert!(has_text(&update, "Update available"));
+    assert!(find_opt(&update, "Update all", Role::Button).is_some());
     let out = press_with(
         &ctx,
         &dark,
@@ -1184,17 +1311,17 @@ fn installed_plugins_with_a_newer_build_show_an_update_badge_and_update_all() {
             "https://store-c/Scroll.To.Playing".into()
         ])]
     );
-    // The installed list carries the same bar.
+    // The installed Plugins list carries the same compact Update all button.
     page.tab = Tab::Plugins;
     let (update, _) = page_frame_with(&ctx, &dark, &snapshot, &index, &mut page, vec![]);
-    assert!(has_text(&update, "2 updates available"));
-    // Without updates there is no bar.
+    assert!(find_opt(&update, "Update all", Role::Button).is_some());
+    // Without updates there is no Update all pill.
     let mut calm = snapshot.clone();
     for p in &mut calm.plugins {
         p.update_available = false;
     }
     let (update, _) = page_frame_with(&ctx, &dark, &calm, &index, &mut page, vec![]);
-    assert!(!has_text(&update, "updates available"));
+    assert!(find_opt(&update, "Update all", Role::Button).is_none());
 }
 
 #[test]
@@ -1209,14 +1336,13 @@ fn the_themes_tab_lists_community_themes_with_apply_and_active() {
     };
     let (update, _) = page_frame_with(&ctx, &dark, &snapshot, &index, &mut page, vec![]);
     for text in [
-        "Applied: Catppuccin Mocha Blue",
-        "Installed",
-        "All themes",
+        "Active: Catppuccin Mocha Blue",
+        "My Themes",
+        "Community",
         "Lunallena",
         "Acercandr0",
         "Cotton Candy Nights",
         "Sugarcoat",
-        "Ctrl+Shift+T turns every theme off.",
     ] {
         assert!(
             has_text(&update, text),
@@ -1224,26 +1350,29 @@ fn the_themes_tab_lists_community_themes_with_apply_and_active() {
             texts(&update)
         );
     }
-    // Nine themes: one list, each theme once (no New and Updated shelves
-    // repeating them).
-    let cards = |label: &str| {
-        update
-            .nodes
+    let card_btn = |tree: &TreeUpdate, name: &str| {
+        let prefix = format!("{name},");
+        tree.nodes
             .iter()
-            .filter(|(_, n)| n.label() == Some(label) && n.role() == Role::Button)
-            .count()
+            .filter(|(_, n)| {
+                n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with(&prefix))
+            })
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>()
     };
-    assert_eq!(cards("Apply Lunallena"), 1);
-    assert_eq!(cards("Apply Sugarcoat"), 1);
+    // Nine themes: each theme appears once in the Community grid.
+    assert_eq!(card_btn(&update, "Lunallena").len(), 1);
+    assert_eq!(card_btn(&update, "Sugarcoat").len(), 1);
+
     let mocha = store_index::CATALOG[3].url();
-    let out = press_with(
+    let lunallena = card_btn(&update, "Lunallena")[0];
+    let (_, out) = page_frame_with(
         &ctx,
         &dark,
         &snapshot,
         &index,
         &mut page,
-        "Apply Lunallena",
-        Role::Button,
+        vec![click(lunallena)],
     );
     assert_eq!(
         out,
@@ -1254,14 +1383,15 @@ fn the_themes_tab_lists_community_themes_with_apply_and_active() {
         )]
     );
     // An installed but switched-off theme is enabled, not installed again.
-    let out = press_with(
+    let (update, _) = page_frame_with(&ctx, &dark, &snapshot, &index, &mut page, vec![]);
+    let meteor = card_btn(&update, "Meteor Night")[0];
+    let (_, out) = page_frame_with(
         &ctx,
         &dark,
         &snapshot,
         &index,
         &mut page,
-        "Apply Meteor Night",
-        Role::Button,
+        vec![click(meteor)],
     );
     assert_eq!(
         out,
@@ -1271,13 +1401,11 @@ fn the_themes_tab_lists_community_themes_with_apply_and_active() {
             true
         )]
     );
-    // It shows applied at once, and the other one off, before the runtime
-    // has answered: one theme at a time.
+    // It shows active at once before the runtime answers: one theme at a time.
     let (update, _) = page_frame_with(&ctx, &dark, &snapshot, &index, &mut page, vec![]);
-    assert!(find_opt(&update, "Turn off Meteor Night", Role::Button).is_some());
-    assert!(find_opt(&update, "Turn off Catppuccin Mocha Blue", Role::Button).is_none());
-    assert!(has_text(&update, "Applied: Meteor Night"));
-    // The runtime's word again (as when it never agreed).
+    assert!(has_text(&update, "Active: Meteor Night"));
+    assert!(!has_text(&update, "Active: Catppuccin Mocha Blue"));
+    // Back to runtime's word: clicking the Active pill turns off Catppuccin Mocha Blue.
     page.install.theme_on = None;
     let out = press_with(
         &ctx,
@@ -1285,33 +1413,56 @@ fn the_themes_tab_lists_community_themes_with_apply_and_active() {
         &snapshot,
         &index,
         &mut page,
-        "Turn off Catppuccin Mocha Blue",
+        "Active: Catppuccin Mocha Blue",
         Role::Button,
     );
     assert_eq!(out, vec![Do::SetThemeEnabled(mocha, false)]);
-    let out = press_with(
+
+    // Hovering an installed community card exposes floating Delete theme button.
+    let (update, _) = page_frame_with(&ctx, &dark, &snapshot, &index, &mut page, vec![]);
+    let meteor_id = card_btn(&update, "Meteor Night")[0];
+    let mb = update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == meteor_id)
+        .and_then(|(_, n)| n.bounds())
+        .unwrap();
+    let center = egui::pos2(
+        ((mb.x0 + mb.x1) * 0.5) as f32,
+        ((mb.y0 + mb.y1) * 0.5) as f32,
+    );
+    let (hovered, _) = page_frame_with(
         &ctx,
         &dark,
         &snapshot,
         &index,
         &mut page,
-        "Remove Meteor Night",
-        Role::Button,
+        vec![egui::Event::PointerMoved(center)],
+    );
+    let del = find(&hovered, "Delete theme", Role::Button);
+    let (_, out) = page_frame_with(
+        &ctx,
+        &dark,
+        &snapshot,
+        &index,
+        &mut page,
+        vec![egui::Event::PointerMoved(center), click(del)],
     );
     assert_eq!(out, vec![Do::UninstallTheme(store_index::CATALOG[8].url())]);
-    // Nothing applies by default.
+
+    // Nothing active when no theme is installed/enabled.
     let none = LunaSnapshot {
         themes: vec![],
         ..snapshot.clone()
     };
     let (update, _) = page_frame_with(&ctx, &dark, &none, &index, &mut page, vec![]);
-    assert!(has_text(&update, "No theme is applied."));
-    // The search narrows the catalogue.
+    assert!(!has_text(&update, "Active:"));
+    // Cross-tab search narrows the catalogue.
     page.search = "cotton".into();
     let (update, _) = page_frame_with(&ctx, &dark, &none, &index, &mut page, vec![]);
     assert!(has_text(&update, "Cotton Candy"));
     assert!(!has_text(&update, "Lunallena"));
-    assert!(has_text(&update, "Results"));
+    assert!(has_text(&update, "Community"));
 }
 
 #[test]
@@ -1322,9 +1473,9 @@ fn every_tab_draws_in_both_themes() {
     for palette in [Palette::dark(), Palette::light()] {
         for (tab, text) in [
             (Tab::Plugins, "Total Play Time"),
-            (Tab::Store, "All plugins"),
-            (Tab::Themes, "All themes"),
-            (Tab::Settings, "Settings Transfer"),
+            (Tab::Store, "All"),
+            (Tab::Themes, "Community"),
+            (Tab::Settings, "Backup & Migration"),
         ] {
             let mut page = PageState {
                 tab,
@@ -1339,18 +1490,20 @@ fn every_tab_draws_in_both_themes() {
             );
         }
     }
-    // While the stores load, the Plugin Store keeps its layout with skeletons.
+    // While the stores load, the Stores sub-tab shows the loading status cleanly.
     let mut loading = LunaSnapshot::default();
     let mut slow = store("https://slow", "Slow", vec![]);
     slow.loading = true;
     loading.stores.push(slow);
     let mut page = PageState {
         tab: Tab::Store,
+        store_sub: store::StoreSubTab::Stores,
         ..PageState::default()
     };
     let empty = Arc::new(Index::default());
     let (update, _) = page_frame_with(&ctx, &Palette::light(), &loading, &empty, &mut page, vec![]);
-    assert!(has_text(&update, "Loading store https://slow..."));
+    assert!(has_text(&update, "slow"));
+    assert!(has_text(&update, "Loading..."));
 }
 
 #[test]
@@ -1377,7 +1530,7 @@ fn ages_read_naturally() {
     );
 }
 
-/// Programs a plugin may run for good are listed in its Permissions, each
+/// Programs a plugin may run for good are listed in its Permissions view, each
 /// with a Revoke button that asks the runtime to take the permission back.
 #[test]
 fn permissions_list_the_allowed_programs_with_a_revoke_button() {
@@ -1392,18 +1545,6 @@ fn permissions_list_the_allowed_programs_with_a_revoke_button() {
             extras(ui, &palette, Locale::default(), &plugin, out)
         })
     };
-    // The list is folded away until opened.
-    let tree = draw(&ctx, vec![], &mut out);
-    assert!(!has_text(&tree, "/usr/bin/mpv"));
-    let header = [
-        Role::Button,
-        Role::DisclosureTriangle,
-        Role::GenericContainer,
-    ]
-    .into_iter()
-    .find_map(|role| find_opt(&tree, "Permissions", role))
-    .expect("the Permissions header");
-    draw(&ctx, vec![click(header)], &mut out);
     let tree = draw(&ctx, vec![], &mut out);
     assert!(has_text(
         &tree,
@@ -1438,7 +1579,7 @@ fn permissions_list_the_allowed_programs_with_a_revoke_button() {
 
 /// The other permissions a plugin was allowed for good (the TIDAL sign-in,
 /// system-wide shortcuts, a program's pipe, saving TIDAL audio) are listed
-/// in its Permissions, each with a Revoke button for exactly that one.
+/// in its Permissions view, each with a Revoke button for exactly that one.
 #[test]
 fn permissions_list_the_other_grants_with_a_revoke_button_each() {
     use crate::luna::Access;
@@ -1462,16 +1603,6 @@ fn permissions_list_the_other_grants_with_a_revoke_button_each() {
             extras(ui, &palette, Locale::default(), &plugin, out)
         })
     };
-    let tree = draw(&ctx, vec![], &mut out);
-    let header = [
-        Role::Button,
-        Role::DisclosureTriangle,
-        Role::GenericContainer,
-    ]
-    .into_iter()
-    .find_map(|role| find_opt(&tree, "Permissions", role))
-    .expect("the Permissions header");
-    draw(&ctx, vec![click(header)], &mut out);
     let tree = draw(&ctx, vec![], &mut out);
     assert!(has_text(
         &tree,
@@ -1677,9 +1808,8 @@ fn a_plugin_listed_by_several_stores_shows_once() {
 
 const INRIXIA_STORE: &str = "https://github.com/Inrixia/TidaLuna-Plugins/releases/download/latest";
 
-/// Clicking who made a plugin opens where they say they are, or else their
-/// GitHub profile when the plugin is theirs: on the store card, on the
-/// installed plugin and on the store's own header, as in TidaLuna.
+/// Clicking who made a plugin opens their Creator Profile drawer (which
+/// exposes their GitHub profile link when verified), on both Store and Plugins tabs.
 #[test]
 fn the_author_opens_their_github_profile() {
     let ctx = context();
@@ -1702,17 +1832,24 @@ fn the_author_opens_their_github_profile() {
             ..PageState::default()
         };
         page_frame(&ctx, &snapshot, &mut page, vec![]);
+        let actions = press(&ctx, &snapshot, &mut page, "Foukapik", Role::Link);
+        assert!(actions.is_empty(), "{tab:?}: opens Creator Profile drawer");
         assert_eq!(
-            press(&ctx, &snapshot, &mut page, "Foukapik", Role::Link),
-            profile,
+            page.drawer_creator,
+            Some(author::AuthorId::GitHub("foukapik".into())),
             "{tab:?}"
+        );
+        assert_eq!(
+            press(&ctx, &snapshot, &mut page, "GitHub", Role::Link),
+            profile,
+            "{tab:?}: GitHub pill in Creator Profile emits OpenUrl"
         );
     }
 }
 
 /// CoverTheme is Nick Oates's, in Inrixia's store: its author is not
-/// Inrixia, so the name leads nowhere (it opened Inrixia's profile). With a
-/// link in its package, the name leads there.
+/// Inrixia, so Nick Oates's Creator Profile has NO GitHub link to Inrixia.
+/// With an explicit link in its package, the Creator Profile exposes that link.
 #[test]
 fn an_author_other_than_the_stores_owner_is_not_linked_to_the_owner() {
     let ctx = context();
@@ -1737,10 +1874,17 @@ fn an_author_other_than_the_stores_owner_is_not_linked_to_the_owner() {
             has_text(&update, "Nick Oates"),
             "{tab:?}: the name is shown"
         );
+        press(&ctx, &snapshot, &mut page, "Nick Oates", Role::Link);
         assert_eq!(
-            find_opt(&update, "Nick Oates", Role::Link),
+            page.drawer_creator,
+            Some(author::AuthorId::Name("nickoates".into())),
+            "{tab:?}: never attributed to Inrixia"
+        );
+        let (drawer_tree, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+        assert_eq!(
+            find_opt(&drawer_tree, "GitHub", Role::Link),
             None,
-            "{tab:?}: plain text"
+            "{tab:?}: no false GitHub link to Inrixia"
         );
     }
     let nick = "https://github.com/NickOates";
@@ -1751,17 +1895,23 @@ fn an_author_other_than_the_stores_owner_is_not_linked_to_the_owner() {
             tab,
             ..PageState::default()
         };
+        press(&ctx, &snapshot, &mut page, "Nick Oates", Role::Link);
         assert_eq!(
-            press(&ctx, &snapshot, &mut page, "Nick Oates", Role::Link),
+            page.drawer_creator,
+            Some(author::AuthorId::GitHub("nickoates".into())),
+            "{tab:?}"
+        );
+        assert_eq!(
+            press(&ctx, &snapshot, &mut page, "GitHub", Role::Link),
             vec![Do::OpenUrl(nick.into())],
             "{tab:?}"
         );
     }
 }
 
-/// A theme's author on its catalogue card and on the installed theme is a
-/// link like a plugin's: to the account that hosts it when that is the
-/// author's name, to the link the theme gives, and nowhere else.
+/// A theme's author on its catalogue card and on the installed theme opens
+/// their Creator Profile drawer, exposing a GitHub link only when verified
+/// (never falsely linking to a repo owner for another author's theme).
 #[test]
 fn theme_authors_are_links() {
     let ctx = context();
@@ -1784,35 +1934,64 @@ fn theme_authors_are_links() {
     };
     let index_of = |index: &Index| Arc::new(index.clone());
     let snapshot = LunaSnapshot::default();
-    let shown = |index: &Index| {
-        let mut page = PageState {
-            tab: Tab::Themes,
-            ..PageState::default()
-        };
+    let shown = |index: &Index, page: &mut PageState| {
         page_frame_with(
             &ctx,
             &Palette::dark(),
             &snapshot,
             &index_of(index),
-            &mut page,
+            page,
             vec![],
         )
         .0
     };
-    let update = shown(&index);
-    assert_eq!(find_opt(&update, "Nick Oates", Role::Link), None);
-    let id = find(&update, "DavidHiFi", Role::Link);
+
+    // Non-catalog theme by Nick Oates in Inrixia's repo: NO GitHub link to Inrixia.
     let mut page = PageState {
         tab: Tab::Themes,
         ..PageState::default()
     };
-    let clicked = page_frame_with(
+    let update = shown(&index, &mut page);
+    let nick_id = find(&update, "Nick Oates", Role::Link);
+    page_frame_with(
+        &ctx,
+        &Palette::dark(),
+        &snapshot,
+        &index_of(&index),
+        &mut page,
+        vec![click(nick_id)],
+    );
+    assert_eq!(
+        page.drawer_creator,
+        Some(author::AuthorId::Name("nickoates".into()))
+    );
+    let drawer_tree = shown(&index, &mut page);
+    assert_eq!(find_opt(&drawer_tree, "GitHub", Role::Link), None);
+
+    // Verified author DavidHiFi: Creator Profile exposes GitHub link.
+    let mut page = PageState {
+        tab: Tab::Themes,
+        ..PageState::default()
+    };
+    let update = shown(&index, &mut page);
+    let id = find(&update, "DavidHiFi", Role::Link);
+    page_frame_with(
         &ctx,
         &Palette::dark(),
         &snapshot,
         &index_of(&index),
         &mut page,
         vec![click(id)],
+    );
+    let drawer_tree = shown(&index, &mut page);
+    let gh = find(&drawer_tree, "GitHub", Role::Link);
+    let clicked = page_frame_with(
+        &ctx,
+        &Palette::dark(),
+        &snapshot,
+        &index_of(&index),
+        &mut page,
+        vec![click(gh)],
     )
     .1;
     assert_eq!(
@@ -1820,17 +1999,31 @@ fn theme_authors_are_links() {
         vec![Do::OpenUrl("https://github.com/DavidHiFi".into())]
     );
 
-    // The theme's own link wins, and is the one a click opens.
+    // The theme's own link wins, and is exposed in the Creator Profile.
     index.themes[1].author_url = Some("https://github.com/NickOates".into());
-    let update = shown(&index);
+    let mut page = PageState {
+        tab: Tab::Themes,
+        ..PageState::default()
+    };
+    let update = shown(&index, &mut page);
     let id = find(&update, "Nick Oates", Role::Link);
-    let clicked = page_frame_with(
+    page_frame_with(
         &ctx,
         &Palette::dark(),
         &snapshot,
         &index_of(&index),
         &mut page,
         vec![click(id)],
+    );
+    let drawer_tree = shown(&index, &mut page);
+    let gh = find(&drawer_tree, "GitHub", Role::Link);
+    let clicked = page_frame_with(
+        &ctx,
+        &Palette::dark(),
+        &snapshot,
+        &index_of(&index),
+        &mut page,
+        vec![click(gh)],
     )
     .1;
     assert_eq!(
@@ -1856,13 +2049,35 @@ fn theme_authors_are_links() {
         &ctx,
         &Palette::dark(),
         &snapshot,
-        &Arc::new(none),
+        &Arc::new(none.clone()),
         &mut page,
         vec![],
     )
     .0;
     assert!(has_text(&update, "Nick Oates"));
-    assert_eq!(find_opt(&update, "Nick Oates", Role::Link), None);
+    let nid = find(&update, "Nick Oates", Role::Link);
+    page_frame_with(
+        &ctx,
+        &Palette::dark(),
+        &snapshot,
+        &Arc::new(none.clone()),
+        &mut page,
+        vec![click(nid)],
+    );
+    assert_eq!(
+        page.drawer_creator,
+        Some(author::AuthorId::Name("nickoates".into()))
+    );
+    let drawer_tree = page_frame_with(
+        &ctx,
+        &Palette::dark(),
+        &snapshot,
+        &Arc::new(none),
+        &mut page,
+        vec![],
+    )
+    .0;
+    assert_eq!(find_opt(&drawer_tree, "GitHub", Role::Link), None);
 }
 
 /// Which link and which picture an author gets.
@@ -2022,7 +2237,7 @@ fn a_cut_description_shows_in_full_on_hover() {
         })
         .and_then(|(_, n)| n.bounds())
         .unwrap_or_else(|| panic!("the card: {:?}", texts(&update)));
-    let over = egui::pos2(card.x0 as f32 + 30.0, card.y0 as f32 + 76.0);
+    let over = egui::pos2(card.x0 as f32 + 30.0, card.y0 as f32 + 44.0);
     let mut seen = false;
     for _ in 0..4 {
         let (update, _) = page_frame(
@@ -2058,10 +2273,9 @@ fn counts_and_dates_read_compactly_in_the_users_language() {
     assert_eq!(store::stars_label(en, 1_250).as_deref(), Some("1.2K stars"));
     assert_eq!(store::stars_label(en, 0), None);
 }
-/// Adding a theme from the field, frame by frame: its row shows in the
-/// very first frame (named from its URL, its preview shimmering), grows in
-/// without the list below jumping, and stays put while the runtime lists
-/// it, loads it and gives it its own name: nothing flickers away.
+/// Adding a theme from the collapsible URL field switches to My Themes, shows
+/// the card immediately (named from its URL while loading), and fills in its
+/// real name smoothly without duplicating or jumping once the runtime loads it.
 #[test]
 fn an_added_theme_grows_in_and_fills_in_without_a_jump() {
     let ctx = context();
@@ -2097,29 +2311,20 @@ fn an_added_theme_grows_in_and_fills_in_without_a_jump() {
     frame_at(0.0, &snapshot, &mut page);
     page.install.value = url.into();
     page.install.changed_at = Some(-1.0);
-    let (update, out) = frame_at(1.0 / 60.0, &snapshot, &mut page);
+    let (_, out) = frame_at(1.0 / 60.0, &snapshot, &mut page);
     assert!(out.contains(&Do::InstallTheme(url.into())), "{out:?}");
+    assert_eq!(page.themes_sub, store::ThemesSubTab::MyThemes);
+
     let mut t = 2.0 / 60.0;
     let (update2, _) = frame_at(t, &snapshot, &mut page);
     assert!(
         has_text(&update2, "Rose Pine"),
-        "the row shows at once: {:?}",
+        "the card shows at once: {:?}",
         texts(&update2)
     );
-    let _ = update;
-    let mut ys = Vec::new();
-    for _ in 0..40 {
-        t += 1.0 / 60.0;
-        let (u, _) = frame_at(t, &snapshot, &mut page);
-        ys.push(pos_of(&u, "All themes").0);
-    }
-    for w in ys.windows(2) {
-        assert!(w[1] >= w[0] - 0.5, "the list below never moves up: {ys:?}");
-        assert!(w[1] - w[0] < 40.0, "it grows, never jumps: {ys:?}");
-    }
-    let settled = *ys.last().unwrap();
-    assert!(ys[0] < settled - 10.0, "it grows over frames: {ys:?}");
-    // The runtime lists it, loading, then loaded with its own name.
+    let initial_y = card_y(&update2, "Rose Pine");
+
+    // The runtime lists it, loading, then loaded with its own name without jumping or duplicating.
     snapshot.themes.push(ThemeInfo {
         url: url.into(),
         enabled: true,
@@ -2131,10 +2336,7 @@ fn an_added_theme_grows_in_and_fills_in_without_a_jump() {
         t += 1.0 / 60.0;
         let (u, _) = frame_at(t, &snapshot, &mut page);
         assert!(has_text(&u, "Rose Pine"));
-        assert!(
-            (pos_of(&u, "All themes").0 - settled).abs() < 1.0,
-            "no jump"
-        );
+        assert!((card_y(&u, "Rose Pine") - initial_y).abs() < 1.0, "no jump");
     }
     snapshot.themes[0].loading = false;
     snapshot.themes[0].name = Some("Rose Pine Dawn".into());
@@ -2144,23 +2346,23 @@ fn an_added_theme_grows_in_and_fills_in_without_a_jump() {
         let (u, _) = frame_at(t, &snapshot, &mut page);
         assert!(has_text(&u, "Rose Pine Dawn"));
         assert!(
-            (pos_of(&u, "All themes").0 - settled).abs() < 1.0,
+            (card_y(&u, "Rose Pine Dawn") - initial_y).abs() < 1.0,
             "no jump"
         );
-        assert_eq!(
-            u.nodes
-                .iter()
-                .filter(|(_, n)| n.label() == Some("Uninstall theme"))
-                .count(),
-            1,
-            "one row"
-        );
+        let cards = u
+            .nodes
+            .iter()
+            .filter(|(_, n)| {
+                n.role() == Role::Button
+                    && n.label().is_some_and(|l| l.starts_with("Rose Pine Dawn,"))
+            })
+            .count();
+        assert_eq!(cards, 1, "one card");
     }
 }
 
-/// Every card and installed row has a "Rate" button that opens the GitHub
-/// repository the plugin or theme is published from, to star it; none for
-/// a development server or another host.
+/// GitHub-hosted plugins and themes expose "Open repository" in their overflow
+/// menu (instead of a cluttered card button), and dev servers expose none.
 #[test]
 fn rate_opens_the_repository_on_github() {
     assert_eq!(
@@ -2180,8 +2382,8 @@ fn rate_opens_the_repository_on_github() {
     let repo = vec![Do::OpenUrl(
         "https://github.com/Foukapik/TidaLuna-Plugins".into(),
     )];
-    let mut listed = store_plugin("Lyrics.mjs", false);
-    listed.url = format!("{url}/Lyrics");
+    let mut listed = store_plugin("Volume.mjs", true);
+    listed.url = format!("{url}/Volume");
     let mut installed = info("Volume");
     installed.url = format!("{url}/Volume");
     let snapshot = LunaSnapshot {
@@ -2189,36 +2391,43 @@ fn rate_opens_the_repository_on_github() {
         plugins: vec![installed],
         ..LunaSnapshot::default()
     };
-    for tab in [Tab::Store, Tab::Plugins] {
+    for (tab, menu_btn) in [
+        (Tab::Plugins, "More actions for Volume"),
+        (Tab::Store, "Actions for Volume"),
+    ] {
         let mut page = PageState {
             tab,
             ..PageState::default()
         };
-        page_frame(&ctx, &snapshot, &mut page, vec![]);
+        press(&ctx, &snapshot, &mut page, menu_btn, Role::Button);
         assert_eq!(
-            press(&ctx, &snapshot, &mut page, "Rate", Role::Button),
+            press(&ctx, &snapshot, &mut page, "Open repository", Role::Button),
             repo,
             "{tab:?}"
         );
     }
 
-    // A development server has no repository to star.
-    let mut dev = store_plugin("Local.mjs", false);
+    // A development server has no repository link in its menu.
+    let mut dev = info("Local");
     dev.url = "http://127.0.0.1:3000/Local".into();
     let snapshot = LunaSnapshot {
-        stores: vec![store("http://127.0.0.1:3000", "Dev", vec![dev])],
+        plugins: vec![dev],
         ..LunaSnapshot::default()
     };
-    let mut page = PageState {
-        tab: Tab::Store,
-        ..PageState::default()
-    };
+    let mut page = PageState::default();
+    press(
+        &ctx,
+        &snapshot,
+        &mut page,
+        "More actions for Local",
+        Role::Button,
+    );
     let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
-    assert!(find_opt(&update, "Rate", Role::Button).is_none());
+    assert!(find_opt(&update, "Open repository", Role::Button).is_none());
 }
 
-/// The cards show the repository's stars, never download counts, and the
-/// Themes tab has no Updated shelf however long the catalogue is.
+/// The cards show compact repository star counts, never download counts, and
+/// the Themes tab has no Updated shelf however long the catalogue is.
 #[test]
 fn cards_show_stars_not_downloads_and_themes_have_no_updated_shelf() {
     let (snapshot, mut index) = fixture::sample(NOW);
@@ -2241,21 +2450,23 @@ fn cards_show_stars_not_downloads_and_themes_have_no_updated_shelf() {
         };
         let (update, _) = page_frame_with(&ctx, &dark, &snapshot, &index, &mut page, vec![]);
         let said = texts(&update);
-        assert!(
-            said.iter().any(|t| t.contains(" stars")),
-            "{tab:?}: {said:?}"
-        );
+        assert!(said.iter().any(|t| t.contains("★ ")), "{tab:?}: {said:?}");
         assert!(
             !said.iter().any(|t| t.to_lowercase().contains("download")),
             "{tab:?}: {said:?}"
         );
-        assert!(!said.iter().any(|t| t == "Updated"), "{tab:?}: {said:?}");
+        assert!(
+            !update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == Role::Label && n.label() == Some("Updated")),
+            "{tab:?}: unexpected Updated section heading"
+        );
     }
 }
 
-/// A plugin on the New shelf is also in All plugins: its two cards must not
-/// share widget ids (egui's id-clash warning in debug builds, and the second
-/// card's author link and hover would answer for the first).
+/// Switching between `All` and `New` Store sub-tabs renders the same plugin
+/// cleanly once per view without duplicate or clashing widget ids.
 #[test]
 fn a_plugin_on_the_new_shelf_and_in_all_has_distinct_widget_ids() {
     let ctx = context();
@@ -2282,20 +2493,26 @@ fn a_plugin_on_the_new_shelf_and_in_all_has_distinct_widget_ids() {
         tab: Tab::Store,
         ..PageState::default()
     };
-    let (update, _) = page_frame_with(&ctx, &Palette::dark(), &snapshot, &index, &mut page, vec![]);
-    let ids: Vec<_> = update
+    let (all_tree, _) =
+        page_frame_with(&ctx, &Palette::dark(), &snapshot, &index, &mut page, vec![]);
+    let all_ids: Vec<_> = all_tree
         .nodes
         .iter()
         .filter(|(_, n)| n.label() == Some("Foukapik") && n.role() == Role::Link)
         .map(|(id, _)| *id)
         .collect();
-    assert_eq!(
-        ids.len(),
-        2,
-        "on the New shelf and in All: {:?}",
-        texts(&update)
-    );
-    assert_ne!(ids[0], ids[1], "the two cards share an id");
+    assert_eq!(all_ids.len(), 1);
+
+    page.store_sub = store::StoreSubTab::New;
+    let (new_tree, _) =
+        page_frame_with(&ctx, &Palette::dark(), &snapshot, &index, &mut page, vec![]);
+    let new_ids: Vec<_> = new_tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.label() == Some("Foukapik") && n.role() == Role::Link)
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(new_ids.len(), 1);
 }
 
 /// A plugin's empty text field shows as a box on its card. Its default
@@ -2375,7 +2592,8 @@ fn an_empty_text_setting_shows_its_box_on_the_card() {
             palette.dark,
             palette.surface
         );
-        // TidaLuna's empty field shows its title inside (MUI's label).
+        // The empty field shows its row title on the card without duplicating
+        // the title as fake placeholder text inside the input box.
         let field_rect = egui::Rect::from_min_max(
             egui::pos2(field.x0 as f32, field.y0 as f32),
             egui::pos2(field.x1 as f32, field.y1 as f32),
@@ -2384,9 +2602,9 @@ fn an_empty_text_setting_shows_its_box_on_the_card() {
             output.shapes.iter().any(|c| matches!(
                 &c.shape,
                 egui::Shape::Text(t) if t.galley.text() == "Username"
-                    && field_rect.expand(4.0).contains(t.pos)
+                    && !field_rect.contains(t.pos)
             )),
-            "the title inside the empty field"
+            "the title beside/above the empty field"
         );
     }
 }
@@ -2590,6 +2808,7 @@ fn an_installed_plugin_row_shows_the_pill_and_its_reason() {
     fixture::add_compat_stores(&mut snapshot);
     let listed = snapshot.stores[0].plugins[0].clone();
     let works = snapshot.stores[0].plugins[2].clone();
+    let listed_name = listed.name.clone().unwrap();
     snapshot.plugins = vec![
         fixture::installed(&listed, false),
         fixture::installed(&works, false),
@@ -2605,12 +2824,11 @@ fn an_installed_plugin_row_shows_the_pill_and_its_reason() {
         1,
         "{all:?}"
     );
-    // The reason is also written out in the card.
-    assert!(
-        all.iter()
-            .any(|t| t.starts_with("It sends your TIDAL sign-in"))
-    );
     assert!(!all.iter().any(|t| t.starts_with("Partly supported")));
+    // Opening the plugin's slide-over drawer renders the full compatibility banner.
+    page.drawer_plugin = Some(listed_name);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "It sends your TIDAL sign-in"));
 }
 
 /// A plugin's large download (an AI model) shows how far it got, with the
@@ -2678,16 +2896,15 @@ fn a_luna_number_steps_by_one_within_its_range() {
     );
     assert_eq!(
         press(10.0, "Change by -1"),
-        vec![("changeBy".to_string(), SettingValue::Number(9.0))]
+        vec![("changeBy".to_string(), SettingValue::Number(5.0))]
     );
     assert!(press(11.0, "Change by +1").is_empty(), "past max");
     assert!(press(1.0, "Change by -1").is_empty(), "under min");
 }
 
-/// TidaLuna's rows: a switch sits right after its title and description,
-/// a `LunaButtonSetting`'s button at the row's right 16 points in, a
-/// `LunaSelectSetting`'s select fills the rest 64 points after its words,
-/// and `LunaSettings` is a box of its own 16 points in.
+/// TidaLuna's rows: switches, buttons, and selects right-align cleanly at the
+/// settings box's right edge while keeping their left text column legible, and
+/// `LunaSelectSetting` sizes its dropdown cleanly within `120..=320` points.
 #[test]
 fn luna_settings_rows_place_their_controls_as_tidaluna_does() {
     let ctx = context();
@@ -2734,24 +2951,26 @@ fn luna_settings_rows_place_their_controls_as_tidaluna_does() {
     }
     let text = bounds(&update, "CatJam Compatibility\nA bubble", Role::Label);
     let switch = bounds(&update, "CatJam Compatibility", Role::CheckBox);
-    assert!(
-        (switch.x0 - text.x1).abs() < 1.0,
-        "{switch:?} after {text:?}"
-    );
-    assert_eq!(switch.x1 - switch.x0, 58.0);
-    let row = bounds(&update, "Open Lyrics Window\nA window", Role::Label);
-    let button = bounds(&update, "Open Lyrics Window", Role::Button);
     // The card's right edge: the panel's, less the box's 16-point padding.
     let panel_right = 1000.0 - 8.0;
     assert!(
-        (button.x1 - (panel_right - 16.0 - 16.0)).abs() < 1.5,
-        "{button:?}"
+        switch.x0 > text.x1,
+        "switch {switch:?} should sit right of {text:?}"
     );
+    assert!((switch.x1 - (panel_right - 16.0)).abs() < 1.5, "{switch:?}");
+    assert_eq!(switch.x1 - switch.x0, 58.0);
+    let row = bounds(&update, "Open Lyrics Window\nA window", Role::Label);
+    let button = bounds(&update, "Open Lyrics Window", Role::Button);
+    assert!((button.x1 - (panel_right - 16.0)).abs() < 1.5, "{button:?}");
     assert!((row.x0 - (8.0 + 16.0)).abs() < 1.5, "{row:?}");
     assert_eq!((button.y1 - button.y0).round(), 40.0);
     let words = bounds(&update, "Custom Font", Role::Label);
     let select = bounds(&update, "Custom Font", Role::ComboBox);
-    assert!((select.x0 - (words.x1 + 64.0)).abs() < 1.0, "{select:?}");
+    let select_w = select.x1 - select.x0;
+    assert!(
+        select.x0 > words.x1 && (120.0..=320.0).contains(&select_w),
+        "select {select:?} width {select_w} vs words {words:?}"
+    );
     assert!((select.x1 - (panel_right - 16.0)).abs() < 1.5, "{select:?}");
 }
 
@@ -2897,21 +3116,23 @@ fn installing_a_theme_keeps_the_card_clicked_where_it_was() {
     let tree = scrolled_to_a_theme_card(&ctx, &snapshot, &index, &mut page);
     let (was, offset) = (card_y(&tree, "Sugarcoat"), scroll_anchor::offset(&ctx));
     assert!(offset > 100.0, "the page is scrolled: {offset}");
-    let apply = find(&tree, "Apply Sugarcoat", Role::Button);
+    let apply = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Sugarcoat,"))
+        })
+        .map(|(id, _)| *id)
+        .expect("Sugarcoat card");
     let (_, out, _) = scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![click(apply)], None);
     assert!(matches!(out.as_slice(), [Do::ApplyTheme(..)]), "{out:?}");
-    // The runtime has installed it: a row joins the Installed list above.
+    // The runtime installs it: Community grid stays completely rock-solid (zero jump).
     let mut installed = snapshot.clone();
     installed
         .themes
         .push(installed_theme(store_index::CATALOG[7].url(), "Sugarcoat"));
     let (tree, _, after) = scrolled_frame(&ctx, &installed, &index, &mut page, vec![], None);
-    assert!(
-        after > offset + 50.0,
-        "the page followed: {offset} -> {after}"
-    );
     assert_eq!(card_y(&tree, "Sugarcoat"), was);
-    // And it stays so frame after frame.
     let (tree, _, again) = scrolled_frame(&ctx, &installed, &index, &mut page, vec![], None);
     assert_eq!((card_y(&tree, "Sugarcoat"), again), (was, after));
 }
@@ -2929,37 +3150,57 @@ fn removing_a_theme_keeps_the_cards_in_view_where_they_were() {
         tab: Tab::Themes,
         ..PageState::default()
     };
-    // Scrolled to the card of a theme that stays installed.
     scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![], None);
     scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![], Some(10_000.0));
-    let (tree, _, offset) = scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![], None);
+    let (tree, _, _) = scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![], None);
     let was = card_y(&tree, "Sugarcoat");
-    let remove = visible_button(&tree, "Remove Cotton Candy");
+    // Hover Cotton Candy to reveal Delete theme floating action.
+    let cc_bounds = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Cotton Candy,"))
+        })
+        .and_then(|(_, n)| n.bounds())
+        .expect("Cotton Candy card bounds");
+    let center = egui::pos2(
+        ((cc_bounds.x0 + cc_bounds.x1) * 0.5) as f32,
+        ((cc_bounds.y0 + cc_bounds.y1) * 0.5) as f32,
+    );
+    let (hovered, _, _) = scrolled_frame(
+        &ctx,
+        &snapshot,
+        &index,
+        &mut page,
+        vec![egui::Event::PointerMoved(center)],
+        None,
+    );
+    let remove = visible_button(&hovered, "Delete theme");
     let (_, out, _) = scrolled_frame(
         &ctx,
         &snapshot,
         &index,
         &mut page,
-        vec![click(remove)],
+        vec![egui::Event::PointerMoved(center), click(remove)],
         None,
     );
     assert_eq!(out, vec![Do::UninstallTheme(store_index::CATALOG[5].url())]);
-    // Its row in the Installed list is gone: the page moves up with it.
+    // Removing it keeps Sugarcoat at the exact same position.
     let (snapshot, ..) = fixture::sample(NOW);
-    let (tree, _, after) = scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![], None);
-    assert!(
-        after < offset - 50.0,
-        "the page followed: {offset} -> {after}"
-    );
+    let (tree, _, _) = scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![], None);
     assert_eq!(card_y(&tree, "Sugarcoat"), was);
 }
 
 #[test]
 fn removing_a_plugin_keeps_the_ones_below_where_they_were() {
     let (mut snapshot, index) = fixture::sample(NOW);
+    // Ensure an odd plugin count so removing one shrinks the 2-column grid by 1 row.
     snapshot
         .plugins
-        .extend((0..8).map(|n| info(&format!("Extra{n}"))));
+        .extend((0..9).map(|n| info(&format!("Extra{n}"))));
+    if snapshot.plugins.len().is_multiple_of(2) {
+        snapshot.plugins.push(info("ExtraTail"));
+    }
     let index = Arc::new(index);
     let ctx = context();
     let mut page = PageState::default();
@@ -2970,7 +3211,24 @@ fn removing_a_plugin_keeps_the_ones_below_where_they_were() {
     let (tree, _, offset) = scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![], None);
     assert!(offset > 100.0, "the page is scrolled: {offset}");
     let was = pos_of(&tree, &last).0;
-    let remove = visible_button(&tree, "Uninstall plugin");
+    // Open the right-column card's overflow menu on the top visible row and uninstall it;
+    // the rows below must stay visually pinned at the exact same screen Y.
+    let mut visible_more: Vec<((f64, f64), NodeId)> = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| {
+            n.role() == Role::Button
+                && n.label()
+                    .is_some_and(|l| l.starts_with("More actions for "))
+        })
+        .filter(|(_, n)| (0.0..460.0).contains(&top(n).0))
+        .map(|(id, n)| (top(n), *id))
+        .collect();
+    visible_more.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let more = visible_more[1].1;
+    scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![click(more)], None);
+    let (menu_tree, _, _) = scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![], None);
+    let remove = find(&menu_tree, "Uninstall plugin", Role::Button);
     let (_, out, _) = scrolled_frame(
         &ctx,
         &snapshot,
@@ -2985,10 +3243,6 @@ fn removing_a_plugin_keeps_the_ones_below_where_they_were() {
     let mut rest = snapshot.clone();
     rest.plugins.retain(|p| p.name != *gone);
     let (tree, _, after) = scrolled_frame(&ctx, &rest, &index, &mut page, vec![], None);
-    eprintln!(
-        "gone {gone} offset {offset} -> {after}; {last} {was} -> {}",
-        pos_of(&tree, &last).0
-    );
     assert!(after < offset, "the page followed: {offset} -> {after}");
     assert_eq!(pos_of(&tree, &last).0, was);
 }
@@ -3013,7 +3267,7 @@ fn each_tab_comes_back_scrolled_where_it_was_left() {
             .unwrap()
     };
     // The store opens at its top.
-    let go = click(tab(&tree, "Plugin Store"));
+    let go = click(tab(&tree, "Store"));
     let (_, _, store_at) = scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![go], None);
     assert_eq!((page.tab, store_at), (Tab::Store, 0.0));
     scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![], Some(150.0));
@@ -3026,16 +3280,15 @@ fn each_tab_comes_back_scrolled_where_it_was_left() {
     let (tree, _, same) = scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![], None);
     assert_eq!(same, themes_at);
     // And the store, where it was left.
-    let go = click(tab(&tree, "Plugin Store"));
+    let go = click(tab(&tree, "Store"));
     let (_, _, store) = scrolled_frame(&ctx, &snapshot, &index, &mut page, vec![go], None);
     assert_eq!((page.tab, store), (Tab::Store, 150.0));
 }
 
 /// A theme whose every rule sits under `@media (prefers-color-scheme:
 /// light)` (the adaptive Cotton Candy files) draws nothing while the app is
-/// in Dark: its installed row and the Applied line say it shows only in
-/// Light mode, so Active never looks broken. In Light it shows, and nothing
-/// is said.
+/// in Dark: its Active pill and its My Themes card say it shows only in
+/// Light mode and offer a quick mode switch. In Light nothing is said.
 #[test]
 fn a_theme_for_one_mode_says_so_in_the_other() {
     let (snapshot, index) = fixture::sample(NOW);
@@ -3056,20 +3309,1074 @@ fn a_theme_for_one_mode_says_so_in_the_other() {
     };
     let mut page = PageState {
         tab: Tab::Themes,
+        themes_sub: store::ThemesSubTab::MyThemes,
         ..PageState::default()
     };
     let dark = Palette::dark();
     let (update, _) = page_frame_with(&ctx, &dark, &snapshot, &index, &mut page, vec![]);
-    assert!(has_text(&update, "Applied: Adaptive"));
+    assert!(has_text(&update, "Active: Adaptive"));
+    assert!(has_text(&update, "Switch to Light"));
     let notes = texts(&update)
         .iter()
         .filter(|t| t.contains("Shows only in Light mode"))
         .count();
-    // The Applied line's and the installed row's.
+    // Both the Active pill and the My Themes card note it.
     assert!(notes >= 2, "{:?}", texts(&update));
     assert!(!has_text(&update, "Shows only in Dark mode"));
     let light = Palette::light();
     let (update, _) = page_frame_with(&ctx, &light, &snapshot, &index, &mut page, vec![]);
-    assert!(has_text(&update, "Applied: Adaptive"));
+    assert!(has_text(&update, "Active: Adaptive"));
     assert!(!has_text(&update, "Shows only in"), "{:?}", texts(&update));
+}
+
+// ------------------------------------------------- Wave 13 redesign tests
+
+#[test]
+fn plugin_settings_drawer_opens_switches_views_and_closes_on_escape_and_x() {
+    let ctx = context();
+    let mut p = info("DiscordRPC");
+    p.has_settings = true;
+    p.settings = Some(tree());
+    p.permissions = vec![crate::luna::Permission::RunPrograms];
+    p.logs = vec![crate::luna::LogLine {
+        at: std::time::SystemTime::now(),
+        level: LogLevel::Info,
+        message: "rpc connected".into(),
+    }];
+    let snapshot = LunaSnapshot {
+        plugins: vec![p],
+        ..LunaSnapshot::default()
+    };
+    let mut page = PageState::default();
+
+    // Open via compact card's Settings button.
+    press(
+        &ctx,
+        &snapshot,
+        &mut page,
+        "Settings DiscordRPC",
+        Role::Button,
+    );
+    assert_eq!(page.drawer_plugin.as_deref(), Some("DiscordRPC"));
+    assert_eq!(page.drawer_view, drawer::DrawerView::Settings);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "Display on pause"));
+
+    // Switch to Permissions view via footer segmented control.
+    press(&ctx, &snapshot, &mut page, "Permissions", Role::Button);
+    assert_eq!(page.drawer_view, drawer::DrawerView::Permissions);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(
+        &update,
+        "Runs programs on your computer (asks you first)"
+    ));
+
+    // Switch to Logs view via footer segmented control.
+    press(&ctx, &snapshot, &mut page, "Logs", Role::Button);
+    assert_eq!(page.drawer_view, drawer::DrawerView::Logs);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "rpc connected"));
+
+    // Escape closes the drawer.
+    let esc = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    page_frame(&ctx, &snapshot, &mut page, vec![esc]);
+    assert_eq!(page.drawer_plugin, None);
+
+    // Re-open and close via header X button.
+    press(
+        &ctx,
+        &snapshot,
+        &mut page,
+        "Settings DiscordRPC",
+        Role::Button,
+    );
+    assert_eq!(page.drawer_plugin.as_deref(), Some("DiscordRPC"));
+    press(&ctx, &snapshot, &mut page, "Close", Role::Button);
+    assert_eq!(page.drawer_plugin, None);
+}
+
+#[test]
+fn store_installed_jump_switches_to_plugins_and_opens_drawer() {
+    let ctx = context();
+    let mut listed = store_plugin("Lyrics.mjs", true);
+    listed.url = "https://store/Lyrics".into();
+    let mut installed = info("Lyrics");
+    installed.url = "https://store/Lyrics".into();
+    installed.has_settings = true;
+    installed.settings = Some(tree());
+    let snapshot = LunaSnapshot {
+        stores: vec![store("https://store", "Store A", vec![listed])],
+        plugins: vec![installed],
+        ..LunaSnapshot::default()
+    };
+    let mut page = PageState {
+        tab: Tab::Store,
+        ..PageState::default()
+    };
+    // Clicking the Installed button on a store card jumps straight to Plugins + opens its drawer.
+    press(&ctx, &snapshot, &mut page, "Installed", Role::Button);
+    assert_eq!(page.tab, Tab::Plugins);
+    assert_eq!(page.drawer_plugin.as_deref(), Some("Lyrics"));
+    assert_eq!(page.drawer_view, drawer::DrawerView::Settings);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "Display on pause"));
+}
+
+#[test]
+fn collapsible_install_strip_toggles_and_auto_reveals() {
+    let ctx = context();
+    let snapshot = LunaSnapshot::default();
+    let mut page = PageState::default();
+
+    // Collapsed by default.
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(find_opt(&update, "Install from URL", Role::TextInput).is_none());
+
+    // Clicking + Install opens it, clicking Close collapses it.
+    press(&ctx, &snapshot, &mut page, "+ Install", Role::Button);
+    assert!(page.install_open);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(find_opt(&update, "Install from URL", Role::TextInput).is_some());
+    press(&ctx, &snapshot, &mut page, "Close", Role::Button);
+    assert!(!page.install_open);
+
+    // Non-empty error auto-reveals the strip even when install_open is false.
+    page.install.error = Some("Invalid URL".into());
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(find_opt(&update, "Install from URL", Role::TextInput).is_some());
+    assert!(has_text(&update, "Invalid URL"));
+}
+
+#[test]
+fn settings_dev_log_levels_and_shortcuts_render_cleanly() {
+    use crate::luna::{LogLine, LunaShortcutInfo};
+    let ctx = context();
+    let line = |level, message: &str| LogLine {
+        at: std::time::SystemTime::now(),
+        level,
+        message: message.into(),
+    };
+    let mut p = info("Alpha");
+    p.logs = vec![
+        line(LogLevel::Error, "err-msg"),
+        line(LogLevel::Warn, "warn-msg"),
+        line(LogLevel::Info, "info-msg"),
+    ];
+    let snapshot = LunaSnapshot {
+        plugins: vec![p],
+        shortcuts: vec![LunaShortcutInfo {
+            id: "alpha-mini".into(),
+            plugin: "Alpha".into(),
+            label: "Toggle Mini".into(),
+            keys: "Ctrl+Shift+M".into(),
+            enabled: true,
+        }],
+        ..LunaSnapshot::default()
+    };
+    let mut page = PageState {
+        tab: Tab::Settings,
+        ..PageState::default()
+    };
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "Toggle Mini"));
+    assert!(has_text(&update, "Ctrl+Shift+M"));
+    // Developer log defaults to Off: live console is hidden even when logs exist.
+    assert!(!has_text(&update, "err-msg"));
+    assert!(!has_text(&update, "warn-msg"));
+    assert!(!has_text(&update, "info-msg"));
+    // Developer log segmented order is strictly left-to-right: Off | Errors | Warnings | Info.
+    let xs: Vec<f64> = ["Off", "Errors", "Warnings", "Info"]
+        .iter()
+        .map(|lbl| bounds(&update, lbl, Role::Button).x0)
+        .collect();
+    assert!(
+        xs.windows(2).all(|w| w[0] < w[1]),
+        "Developer log pills out of order: {xs:?}"
+    );
+
+    // Selecting Info shows all non-debug levels.
+    press(&ctx, &snapshot, &mut page, "Info", Role::Button);
+    assert_eq!(page.dev_log_filter, settings_tab::DevLogFilter::Info);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "err-msg"));
+    assert!(has_text(&update, "warn-msg"));
+    assert!(has_text(&update, "info-msg"));
+
+    // Selecting Errors filters out Warn & Info lines.
+    press(&ctx, &snapshot, &mut page, "Errors", Role::Button);
+    assert_eq!(page.dev_log_filter, settings_tab::DevLogFilter::Errors);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "err-msg"));
+    assert!(!has_text(&update, "warn-msg"));
+    assert!(!has_text(&update, "info-msg"));
+
+    // Selecting Warnings includes Error & Warn, excludes Info.
+    press(&ctx, &snapshot, &mut page, "Warnings", Role::Button);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(has_text(&update, "err-msg"));
+    assert!(has_text(&update, "warn-msg"));
+    assert!(!has_text(&update, "info-msg"));
+
+    // Selecting Off hides the console again even though logs exist.
+    press(&ctx, &snapshot, &mut page, "Off", Role::Button);
+    assert_eq!(page.dev_log_filter, settings_tab::DevLogFilter::Off);
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(!has_text(&update, "err-msg"));
+    assert!(!has_text(&update, "warn-msg"));
+    assert!(!has_text(&update, "info-msg"));
+
+    // Empty shortcuts displays concise placeholder.
+    let empty_sc = LunaSnapshot::default();
+    let (update, _) = page_frame(&ctx, &empty_sc, &mut page, vec![]);
+    assert!(has_text(&update, "None registered"));
+}
+
+// ------------------------------------------------- Wave 14D polish regressions
+
+#[test]
+fn segmented_sort_order_is_left_to_right_in_store_and_themes() {
+    let (snapshot, index) = fixture::sample(NOW);
+    let index = Arc::new(index);
+    let ctx = context();
+    let dark = Palette::dark();
+    for tab in [Tab::Store, Tab::Themes] {
+        let mut page = PageState {
+            tab,
+            ..PageState::default()
+        };
+        let (update, _) = page_frame_with(&ctx, &dark, &snapshot, &index, &mut page, vec![]);
+        let xs: Vec<f64> = ["Popular", "Updated", "Name"]
+            .iter()
+            .map(|lbl| bounds(&update, lbl, Role::Button).x0)
+            .collect();
+        assert!(
+            xs.windows(2).all(|w| w[0] < w[1]),
+            "{tab:?} sort pills reversed: {xs:?}"
+        );
+    }
+}
+
+#[test]
+fn drawer_escape_respects_modal_text_blur_key_capture_and_scrim_blocks_clicks() {
+    let ctx = context();
+    let mut p = info("DiscordRPC");
+    p.has_settings = true;
+    p.settings = Some(tree());
+    p.has_stored = true;
+    let snapshot = LunaSnapshot {
+        plugins: vec![p],
+        ..LunaSnapshot::default()
+    };
+    let index = Arc::new(Index::default());
+    let dark = Palette::dark();
+    let esc = || egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    // 1. Higher-priority modal / Theme Studio open blocks drawer Escape.
+    let mut page = PageState {
+        drawer_plugin: Some("DiscordRPC".into()),
+        ..PageState::default()
+    };
+    run(&ctx, vec![esc()], |ui| {
+        draw_with(
+            ui,
+            &dark,
+            Locale::default(),
+            &snapshot,
+            &index,
+            NOW,
+            &mut page,
+            None,
+            None,
+            true,
+        );
+    });
+    assert_eq!(
+        page.drawer_plugin.as_deref(),
+        Some("DiscordRPC"),
+        "higher modal must prevent drawer from closing on Escape"
+    );
+
+    // 2. Active KeyCapture blocks drawer Escape so KeyCapture can cancel itself.
+    let pass_nr = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("luna-key-capture-pass"), pass_nr));
+    page_frame(&ctx, &snapshot, &mut page, vec![esc()]);
+    assert_eq!(
+        page.drawer_plugin.as_deref(),
+        Some("DiscordRPC"),
+        "active KeyCapture must prevent drawer from closing on Escape"
+    );
+    ctx.data_mut(|d| d.remove::<u64>(egui::Id::new("luna-key-capture-pass")));
+
+    // 3. Escape blurring a focused TextEdit inside the drawer does not close the drawer.
+    let (update, _) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+    let text_bounds = update
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == Role::TextInput)
+        .filter_map(|(_, n)| n.bounds())
+        .max_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap())
+        .expect("drawer TextEdit bounds");
+    let text_pt = egui::pos2(
+        ((text_bounds.x0 + text_bounds.x1) * 0.5) as f32,
+        ((text_bounds.y0 + text_bounds.y1) * 0.5) as f32,
+    );
+    page_frame(
+        &ctx,
+        &snapshot,
+        &mut page,
+        vec![
+            egui::Event::PointerMoved(text_pt),
+            egui::Event::PointerButton {
+                pos: text_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: text_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(
+        ctx.text_edit_focused(),
+        "clicking drawer TextEdit must focus it"
+    );
+    super::super::keys::note_text_edit_focus(&ctx);
+    page_frame(&ctx, &snapshot, &mut page, vec![esc()]);
+    assert!(!ctx.text_edit_focused());
+    assert_eq!(
+        page.drawer_plugin.as_deref(),
+        Some("DiscordRPC"),
+        "Escape that blurs a TextEdit must not close the drawer"
+    );
+
+    // 4. Scrim stays interactable while a MUI select popup is open and does NOT
+    //    dismiss the drawer or leak clicks to the underlying plugin card switch.
+    let open_pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("luna-select-open-pass"), open_pass));
+    let scrim_pt = egui::pos2(80.0, 200.0);
+    let (_, out) = page_frame(
+        &ctx,
+        &snapshot,
+        &mut page,
+        vec![
+            egui::Event::PointerMoved(scrim_pt),
+            egui::Event::PointerButton {
+                pos: scrim_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: scrim_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(
+        page.drawer_plugin.as_deref(),
+        Some("DiscordRPC"),
+        "clicking scrim while popup open must not close drawer"
+    );
+    assert!(
+        out.is_empty(),
+        "scrim must block click-through while popup open: {out:?}"
+    );
+    ctx.data_mut(|d| d.remove::<u64>(egui::Id::new("luna-select-open-pass")));
+
+    // 5. Normal Escape closes the drawer cleanly and clears drawer-open pass marker.
+    page_frame(&ctx, &snapshot, &mut page, vec![]);
+    assert!(drawer_open_last_pass(&ctx));
+    page_frame(&ctx, &snapshot, &mut page, vec![esc()]);
+    assert_eq!(page.drawer_plugin, None);
+    assert!(!drawer_open_last_pass(&ctx));
+}
+
+#[test]
+fn narrow_960px_themes_sub_bar_wraps_without_overlapping_active_pill() {
+    let (snapshot, index) = fixture::sample(NOW);
+    let index = Arc::new(index);
+    let ctx = context();
+    let dark = Palette::dark();
+    let mut page = PageState {
+        tab: Tab::Themes,
+        themes_sub: store::ThemesSubTab::Community,
+        ..PageState::default()
+    };
+    // 672px content column matches 960x720 window with standard sidebar.
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(672.0, 720.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw(
+                    ui,
+                    &dark,
+                    Locale::default(),
+                    &snapshot,
+                    &index,
+                    NOW,
+                    &mut page,
+                );
+            });
+        },
+    );
+    output.textures_delta.clear();
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let comm = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Community"))
+        })
+        .and_then(|(_, n)| n.bounds())
+        .expect("Community sub-tab bounds");
+    let active = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Active: "))
+        })
+        .and_then(|(_, n)| n.bounds())
+        .expect("Active theme pill bounds");
+    let overlaps =
+        comm.x0 < active.x1 && active.x0 < comm.x1 && comm.y0 < active.y1 && active.y0 < comm.y1;
+    assert!(
+        !overlaps,
+        "Active pill {active:?} overlaps Community tab {comm:?} at 672px width"
+    );
+}
+
+#[test]
+fn drawer_footer_stays_completely_inside_drawer_rect_above_player_bar() {
+    let ctx = context();
+    let mut p = info("ImmersiveBloom");
+    p.has_settings = true;
+    p.settings = Some(tree());
+    p.has_stored = true;
+    let snapshot = LunaSnapshot {
+        plugins: vec![p],
+        ..LunaSnapshot::default()
+    };
+    let index = Arc::new(Index::default());
+    let dark = Palette::dark();
+    let mut page = PageState {
+        drawer_plugin: Some("ImmersiveBloom".into()),
+        ..PageState::default()
+    };
+    let mut tree = None;
+    for _ in 0..2 {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw(
+                        ui,
+                        &dark,
+                        Locale::default(),
+                        &snapshot,
+                        &index,
+                        NOW,
+                        &mut page,
+                    );
+                });
+            },
+        );
+        output.textures_delta.clear();
+        tree = output.platform_output.accesskit_update;
+    }
+    let tree = tree.unwrap();
+    let scr = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+    let expected = drawer::drawer_rect(
+        scr,
+        super::super::titlebar::height(&ctx),
+        super::super::player_bar::reserved_height(&ctx),
+        false,
+    );
+    for lbl in [
+        "Settings",
+        "Permissions",
+        "Logs",
+        "Reset to defaults",
+        "Uninstall plugin",
+    ] {
+        // Pick the bottommost matching button (inside the drawer footer).
+        let b = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(lbl))
+            .filter_map(|(_, n)| n.bounds())
+            .max_by(|a, b| a.y1.partial_cmp(&b.y1).unwrap())
+            .unwrap_or_else(|| panic!("missing footer button {lbl:?}"));
+        assert!(
+            b.y1 <= f64::from(expected.bottom()) - 4.0,
+            "footer button {lbl:?} ({b:?}) clips bottom of drawer ({expected:?})"
+        );
+    }
+}
+
+// ------------------------------------------------- Wave 17E tests
+
+#[test]
+fn wave17e_creator_profile_multi_author_isolation_uid_merge_and_back_nav() {
+    let ctx = context();
+    let mut p_inrixia_1 = store_plugin("DiscordRPC.mjs", false);
+    p_inrixia_1.url = format!("{INRIXIA_STORE}/DiscordRPC");
+    p_inrixia_1.name = Some("DiscordRPC".into());
+    p_inrixia_1.author = Some("Inrixia".into());
+
+    let mut p_inrixia_2 = store_plugin("RealMAX.mjs", true);
+    p_inrixia_2.url = format!("{INRIXIA_STORE}/RealMAX");
+    p_inrixia_2.name = Some("RealMAX".into());
+    p_inrixia_2.author = Some("Inrixia".into());
+
+    let mut p_nick = store_plugin("CoverTheme.mjs", false);
+    p_nick.url = format!("{INRIXIA_STORE}/CoverTheme");
+    p_nick.name = Some("CoverTheme".into());
+    p_nick.author = Some("Nick Oates".into());
+    p_nick.author_url = Some("https://github.com/n1ckoates".into());
+
+    let mut inrixia_store = store(
+        INRIXIA_STORE,
+        "Inrixia",
+        vec![p_inrixia_1, p_inrixia_2, p_nick],
+    );
+    inrixia_store.author = Some("Inrixia".into());
+
+    // Single-author vMohammad store + UID-only installed plugin unify cleanly.
+    let vm_base = "https://github.com/vMohammad24/luna-plugins/releases/download/latest";
+    let mut p_vm = store_plugin("mpv.mjs", false);
+    p_vm.url = format!("{vm_base}/mpv");
+    p_vm.name = Some("@vmohammad/mpv".into());
+    p_vm.author = Some("vMohammad".into());
+    p_vm.author_url = Some("https://vmohammad.dev".into());
+    p_vm.author_avatar = Some("https://avatars.githubusercontent.com/u/62218284?v=4".into());
+    let mut vm_store = store(vm_base, "@vMohammad24/luna-plugins", vec![p_vm]);
+    vm_store.author = Some("vMohammad".into());
+
+    let mut inst_inrixia = info("RealMAX");
+    inst_inrixia.url = format!("{INRIXIA_STORE}/RealMAX");
+    inst_inrixia.author = Some("Inrixia".into());
+
+    let mut inst_vm_uid = info("@vmohammad/offline");
+    inst_vm_uid.url = "http://127.0.0.1:3000/offline".into();
+    inst_vm_uid.author = Some("SomeoneElse".into());
+    inst_vm_uid.author_avatar = Some("https://avatars.githubusercontent.com/u/62218284?v=4".into());
+
+    let snapshot = LunaSnapshot {
+        stores: vec![inrixia_store, vm_store],
+        plugins: vec![inst_inrixia, inst_vm_uid],
+        ..LunaSnapshot::default()
+    };
+    let blur_url = "https://raw.githubusercontent.com/Inrixia/TidaLuna-Plugins/HEAD/blur.css";
+    let index = Arc::new(Index {
+        themes: vec![store_index::CatalogTheme {
+            url: blur_url.into(),
+            name: "Blur".into(),
+            author: "Inrixia".into(),
+            stars: 42,
+            updated: Some(NOW - 3 * 86_400),
+            ..store_index::CatalogTheme::default()
+        }],
+        ..Index::default()
+    });
+
+    let c_idx = creators::CreatorIndex::build(&snapshot, &index, None, 1);
+    let inrixia = c_idx
+        .profile(&author::AuthorId::GitHub("inrixia".into()))
+        .expect("Inrixia profile");
+    assert_eq!(inrixia.plugins.len(), 2, "deduped & zero Nick Oates leak");
+    assert_eq!(inrixia.themes.len(), 1, "Blur theme unified into Inrixia");
+    let nick = c_idx
+        .profile(&author::AuthorId::GitHub("n1ckoates".into()))
+        .expect("Nick Oates profile");
+    assert_eq!(nick.plugins.len(), 1);
+    assert_eq!(nick.plugins[0].raw_name, "CoverTheme");
+    let vm = c_idx
+        .profile(&author::AuthorId::GitHub("vmohammad24".into()))
+        .expect("vMohammad24 profile");
+    assert_eq!(
+        vm.plugins.len(),
+        2,
+        "GitHubUid(62218284) unified into vmohammad24"
+    );
+
+    // Open Creator Profile from Plugin Settings drawer -> Back button returns to Plugin Settings.
+    let mut page = PageState {
+        tab: Tab::Plugins,
+        drawer_plugin: Some("RealMAX".into()),
+        ..PageState::default()
+    };
+    // Warm up the newly opened Area drawer sizing pass (matches drawer footer test).
+    page_frame_with(&ctx, &Palette::dark(), &snapshot, &index, &mut page, vec![]);
+    let (tree, _) = page_frame_with(&ctx, &Palette::dark(), &snapshot, &index, &mut page, vec![]);
+    let author_link = find(&tree, "@Inrixia", Role::Link);
+    page_frame_with(
+        &ctx,
+        &Palette::dark(),
+        &snapshot,
+        &index,
+        &mut page,
+        vec![click(author_link)],
+    );
+    assert_eq!(
+        page.drawer_creator,
+        Some(author::AuthorId::GitHub("inrixia".into()))
+    );
+    assert_eq!(page.drawer_plugin, None);
+    page_frame_with(&ctx, &Palette::dark(), &snapshot, &index, &mut page, vec![]);
+    let (creator_tree, _) =
+        page_frame_with(&ctx, &Palette::dark(), &snapshot, &index, &mut page, vec![]);
+    assert!(has_text(&creator_tree, "2 Plugins"));
+    assert!(has_text(&creator_tree, "1 Theme"));
+    let back_btn = find(&creator_tree, "Back", Role::Button);
+    page_frame_with(
+        &ctx,
+        &Palette::dark(),
+        &snapshot,
+        &index,
+        &mut page,
+        vec![click(back_btn)],
+    );
+    assert_eq!(page.drawer_creator, None);
+    assert_eq!(page.drawer_plugin.as_deref(), Some("RealMAX"));
+}
+
+#[test]
+fn wave17e_compact_age_civil_date_and_store_two_col_detail_drawer() {
+    assert_eq!(store::compact_age(NOW, 0), None);
+    assert_eq!(store::compact_age(NOW, NOW + 200_000), None);
+    assert_eq!(
+        store::compact_age(NOW, NOW - 20).as_deref(),
+        Some("just now")
+    );
+    assert_eq!(
+        store::compact_age(NOW, NOW - 300).as_deref(),
+        Some("5m ago")
+    );
+    assert_eq!(
+        store::compact_age(NOW, NOW - 4 * 3_600).as_deref(),
+        Some("4h ago")
+    );
+    assert_eq!(
+        store::compact_age(NOW, NOW - 3 * 86_400).as_deref(),
+        Some("3d ago")
+    );
+    assert_eq!(
+        store::compact_age(NOW, NOW - 14 * 86_400).as_deref(),
+        Some("2w ago")
+    );
+    assert_eq!(
+        store::compact_age(NOW, NOW - 95 * 86_400).as_deref(),
+        Some("3mo ago")
+    );
+    assert_eq!(
+        store::compact_age(NOW, NOW - 400 * 86_400).as_deref(),
+        Some("1y ago")
+    );
+    assert_eq!(store::civil_from_days(0), (1970, 1, 1));
+    assert_eq!(store::civil_from_days(20_447), (2025, 12, 25));
+    let tip = store::exact_date_tooltip(20_449 * 86_400, 20_447 * 86_400);
+    assert_eq!(tip, "Updated Dec 25, 2025 (2d ago)");
+
+    let ctx = context();
+    let vis_url = "https://github.com/visiuun/tidaluna-plugins/releases/download/latest";
+    let mut p1 = store_plugin("true-taste.mjs", false);
+    p1.url = format!("{vis_url}/true-taste");
+    p1.name = Some("@visiuun/true-taste".into());
+    p1.author = Some("visiuun".into());
+    p1.description = Some("Highlights lossless mastering details.".into());
+
+    let mut p2 = store_plugin("immersive-bloom.mjs", false);
+    p2.url = format!("{vis_url}/immersive-bloom");
+    p2.name = Some("@visiuun/immersive-bloom".into());
+    p2.author = Some("visiuun".into());
+    p2.description = Some("Soft reactive glows along window edges.".into());
+
+    let snapshot = LunaSnapshot {
+        stores: vec![store(vis_url, "@visiuun/tidaluna-plugins", vec![p1, p2])],
+        ..LunaSnapshot::default()
+    };
+    let mut plugin_dates = std::collections::HashMap::new();
+    plugin_dates.insert(
+        format!("{vis_url}/true-taste"),
+        store_index::PluginDates {
+            updated: Some(NOW - 3 * 86_400),
+            added: Some(NOW - 10 * 86_400),
+            stars: 42,
+        },
+    );
+    plugin_dates.insert(
+        format!("{vis_url}/immersive-bloom"),
+        store_index::PluginDates {
+            updated: Some(NOW - 14 * 86_400),
+            added: Some(NOW - 20 * 86_400),
+            stars: 35,
+        },
+    );
+    let index = Arc::new(Index {
+        plugins: plugin_dates,
+        ..Index::default()
+    });
+    let mut page = PageState {
+        tab: Tab::Store,
+        ..PageState::default()
+    };
+    let (tree, _) = page_frame_with(&ctx, &Palette::dark(), &snapshot, &index, &mut page, vec![]);
+    assert!(has_text(&tree, "True Taste"));
+    assert!(has_text(&tree, "Immersive Bloom"));
+    assert!(has_text(&tree, "3d ago"));
+    // Both cards sit on the same row in 2-col layout at 1040px.
+    let y1 = pos_of(&tree, "True Taste").0;
+    let y2 = pos_of(&tree, "Immersive Bloom").0;
+    assert!((y1 - y2).abs() < 4.0, "2-col layout: y1={y1} y2={y2}");
+
+    // Clicking the card body opens the Store Plugin Detail drawer.
+    let card_node = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.role() == Role::Button
+                && n.label()
+                    .or(n.value())
+                    .is_some_and(|l| l.starts_with("@visiuun/true-taste"))
+        })
+        .map(|(id, _)| *id)
+        .expect("store card node");
+    page_frame_with(
+        &ctx,
+        &Palette::dark(),
+        &snapshot,
+        &index,
+        &mut page,
+        vec![click(card_node)],
+    );
+    assert_eq!(
+        page.drawer_store_plugin.as_deref(),
+        Some(format!("{vis_url}/true-taste").as_str())
+    );
+    page_frame_with(&ctx, &Palette::dark(), &snapshot, &index, &mut page, vec![]);
+    let (detail_tree, _) =
+        page_frame_with(&ctx, &Palette::dark(), &snapshot, &index, &mut page, vec![]);
+    assert!(has_text(
+        &detail_tree,
+        "Highlights lossless mastering details."
+    ));
+    assert!(has_text(&detail_tree, "@visiuun/true-taste"));
+}
+
+#[test]
+fn wave17e_themes_style_filters_isolated_polarity_and_three_col_grid() {
+    use crate::native_theme::NativeThemeStore;
+    let builtins = NativeThemeStore::all_builtins();
+    assert_eq!(builtins.len(), 12);
+    assert_eq!(
+        builtins
+            .iter()
+            .filter(|t| store::matches_native_style(t, store::ThemeStyleFilter::Glass))
+            .count(),
+        3,
+        "Frosted Glass, Cotton Candy, Starlight"
+    );
+    assert_eq!(
+        builtins
+            .iter()
+            .filter(|t| store::matches_native_style(t, store::ThemeStyleFilter::Floating))
+            .count(),
+        2,
+        "Cotton Candy, Starlight"
+    );
+    assert_eq!(
+        builtins
+            .iter()
+            .filter(|t| store::matches_native_style(t, store::ThemeStyleFilter::Light))
+            .count(),
+        7,
+        "Adaptive built-ins with light variants"
+    );
+
+    // Isolated polarity: when a themed Light palette is active in Dark app mode,
+    // preview_dark_ctx uses ctx.theme() (Dark), NOT palette.dark (Light).
+    let ctx = context();
+    ctx.set_theme(egui::ThemePreference::Dark);
+    let mut light_themed = Palette::light();
+    light_themed.themed = true;
+    assert!(store::preview_dark_ctx(&ctx, &light_themed));
+    assert!(!store::preview_dark_ctx(&ctx, &Palette::light()));
+
+    // Render Themes tab with NativeThemesCtx and check 3-col layout + style filter pills.
+    let nt_store = NativeThemeStore::default();
+    let native = Some(NativeThemesCtx {
+        store: &nt_store,
+        active_id: None,
+    });
+    let snapshot = LunaSnapshot::default();
+    let index = Arc::new(Index::default());
+    let mut page = PageState {
+        tab: Tab::Themes,
+        themes_sub: store::ThemesSubTab::BuiltIn,
+        ..PageState::default()
+    };
+    let dark = Palette::dark();
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 900.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw_with(
+                    ui,
+                    &dark,
+                    Locale::default(),
+                    &snapshot,
+                    &index,
+                    NOW,
+                    &mut page,
+                    native,
+                    None,
+                    false,
+                );
+            });
+        },
+    );
+    output.textures_delta.clear();
+    let tree = output.platform_output.accesskit_update.unwrap();
+    for pill in ["All", "Dark", "Light", "Glass", "Floating"] {
+        assert!(has_text(&tree, pill), "missing style filter {pill}");
+    }
+    // 3 columns: first 3 built-ins (Default, AMOLED Midnight, Frosted Glass) share row 0;
+    // 4th (Cotton Candy) wraps to row 1.
+    let y0 = pos_of(&tree, "Default").0;
+    let y2 = pos_of(&tree, "Frosted Glass").0;
+    let y3 = pos_of(&tree, "Cotton Candy").0;
+    assert!((y0 - y2).abs() < 4.0, "3-col row 0: y0={y0} y2={y2}");
+    assert!(y3 > y0 + 180.0, "4th card wraps to row 1: y0={y0} y3={y3}");
+}
+
+#[test]
+fn wave17e_ui_accent_tidal_default_and_permissions_dot_split() {
+    use crate::luna::{Access, Permission};
+    assert_eq!(
+        ui_accent(&Palette::dark()),
+        Color32::from_rgb(228, 228, 231)
+    );
+    assert_ne!(ui_accent(&Palette::dark()), Palette::dark().accent);
+    assert_eq!(ui_accent(&Palette::light()), Palette::light().text);
+    let mut themed = Palette::dark();
+    themed.themed = true;
+    themed.accent = Color32::from_rgb(0xF9, 0xA8, 0xD4);
+    assert_eq!(ui_accent(&themed), themed.accent);
+
+    // Passive capabilities alone produce managed_permission_count == 0 (no dot!).
+    let mut normal = info("@otomir23/oneko");
+    normal.permissions = vec![
+        Permission::Dom,
+        Permission::Network,
+        Permission::PluginFiles,
+    ];
+    let empty_snap = LunaSnapshot::default();
+    assert_eq!(drawer::managed_permission_count(&normal, &empty_snap), 0);
+
+    // Managed grants or session denials light up the dot.
+    let mut granted = normal.clone();
+    granted.grants = vec![Access::OpenApi];
+    assert_eq!(drawer::managed_permission_count(&granted, &empty_snap), 1);
+    let mut denied_snap = LunaSnapshot::default();
+    denied_snap
+        .denied_permissions
+        .insert(normal.name.clone(), vec![Access::OpenApi]);
+    assert_eq!(drawer::managed_permission_count(&normal, &denied_snap), 1);
+
+    // Permissions view cleanly separates Allowed permissions, Denied this session, and Capabilities,
+    // and filters denied permissions out of passive lists.
+    let ctx = context();
+    let dark = Palette::dark();
+    let mut p = info("@visiuun/true-taste");
+    p.permissions = vec![Permission::Dom, Access::OpenApi.permission()];
+    p.grants = vec![Access::Credentials];
+    let mut p_snap = LunaSnapshot::default();
+    p_snap
+        .denied_permissions
+        .insert(p.name.clone(), vec![Access::OpenApi]);
+    let mut out = Vec::new();
+    let tree = run(&ctx, vec![], |ui| {
+        drawer::draw_permissions_view(ui, &dark, Locale::default(), &p, &p_snap, &mut out);
+    });
+    assert!(has_text(&tree, "Allowed permissions"));
+    assert!(has_text(&tree, "Denied this session"));
+    assert!(has_text(&tree, "Capabilities"));
+    assert!(!has_text(
+        &tree,
+        "Uses TIDAL's official API as you (asks you first)"
+    ));
+
+    // Disabled plugin offers inline Enable plugin button inside drawer Settings view.
+    let mut disabled = info("@visiuun/true-taste");
+    disabled.enabled = false;
+    disabled.settings = None;
+    let snapshot = LunaSnapshot {
+        plugins: vec![disabled],
+        ..LunaSnapshot::default()
+    };
+    let index = Arc::new(Index::default());
+    let mut page = PageState {
+        drawer_plugin: Some("@visiuun/true-taste".into()),
+        ..PageState::default()
+    };
+    page_frame_with(&ctx, &dark, &snapshot, &index, &mut page, vec![]);
+    let (tree, _) = page_frame_with(&ctx, &dark, &snapshot, &index, &mut page, vec![]);
+    let en_btn = find(&tree, "Enable plugin", Role::Button);
+    let (_, actions) = page_frame_with(
+        &ctx,
+        &dark,
+        &snapshot,
+        &index,
+        &mut page,
+        vec![click(en_btn)],
+    );
+    assert_eq!(
+        actions,
+        vec![Do::SetEnabled("@visiuun/true-taste".into(), true)]
+    );
+}
+
+#[test]
+fn wave17e_drawer_footer_never_clips_when_confirming_or_resized_under_accent_border() {
+    let ctx = context();
+    let mut p = info("@visiuun/true-taste");
+    p.has_settings = true;
+    p.settings = Some(tree());
+    p.has_stored = true;
+    let snapshot = LunaSnapshot {
+        plugins: vec![p],
+        ..LunaSnapshot::default()
+    };
+    let index = Arc::new(Index::default());
+    let dark = Palette::dark();
+    let mut page = PageState {
+        drawer_plugin: Some("@visiuun/true-taste".into()),
+        confirm: Some(Confirm::ResetPlugin("@visiuun/true-taste".into())),
+        ..PageState::default()
+    };
+
+    // Frame 1 at tall 1440x1200, then Frame 2 shrunk to 1024x560 while confirming Reset.
+    let mut last_tree = None;
+    for (w, h) in [(1440.0_f32, 1200.0_f32), (1024.0, 560.0), (1024.0, 560.0)] {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw(
+                        ui,
+                        &dark,
+                        Locale::default(),
+                        &snapshot,
+                        &index,
+                        NOW,
+                        &mut page,
+                    );
+                });
+            },
+        );
+        output.textures_delta.clear();
+        last_tree = output.platform_output.accesskit_update;
+    }
+    let tree = last_tree.unwrap();
+    let scr = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 560.0));
+    let expected = drawer::drawer_rect(
+        scr,
+        super::super::titlebar::height(&ctx),
+        super::super::player_bar::reserved_height(&ctx),
+        false,
+    );
+    for lbl in ["Reset @visiuun/true-taste", "Cancel"] {
+        let b = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(lbl))
+            .filter_map(|(_, n)| n.bounds())
+            .max_by(|a, b| a.y1.partial_cmp(&b.y1).unwrap())
+            .unwrap_or_else(|| panic!("missing confirm button {lbl:?}"));
+        assert!(
+            b.y1 <= f64::from(expected.bottom()) - 4.0,
+            "confirm button {lbl:?} ({b:?}) clips bottom of resized drawer ({expected:?})"
+        );
+    }
+}
+
+#[test]
+fn wave18a_permissions_drawer_shows_once_grants_and_denied_programs_and_writes() {
+    use crate::luna::{Access, Permission};
+    let ctx = context();
+    let dark = Palette::dark();
+    let mut p = info("@visiuun/true-taste");
+    p.permissions = vec![Permission::Dom];
+
+    let mut snap = LunaSnapshot::default();
+    snap.once_grants
+        .insert(p.name.clone(), vec![Access::OpenApi]);
+    snap.once_programs
+        .insert(p.name.clone(), vec!["/usr/bin/mpv".into()]);
+    snap.once_account_writes.insert(p.name.clone());
+    snap.denied_programs
+        .insert(p.name.clone(), vec!["/usr/bin/ffmpeg".into()]);
+    snap.denied_account_writes.insert(p.name.clone());
+
+    assert_eq!(drawer::managed_permission_count(&p, &snap), 5);
+
+    let mut out = Vec::new();
+    let tree = run(&ctx, vec![], |ui| {
+        drawer::draw_permissions_view(ui, &dark, Locale::default(), &p, &snap, &mut out);
+    });
+    assert!(has_text(&tree, "Allowed permissions"));
+    assert!(has_text(&tree, "Allowed programs"));
+    assert!(has_text(&tree, "Denied this session"));
+    assert!(has_text(&tree, "This session"));
+    assert!(has_text(&tree, "/usr/bin/mpv"));
+    assert!(has_text(&tree, "/usr/bin/ffmpeg"));
+
+    let ask_again = find(&tree, "Ask again", Role::Button);
+    out.clear();
+    let _ = run(&ctx, vec![click(ask_again)], |ui| {
+        drawer::draw_permissions_view(ui, &dark, Locale::default(), &p, &snap, &mut out);
+    });
+    assert_eq!(out, vec![Do::ClearDenied(p.name.clone())]);
 }

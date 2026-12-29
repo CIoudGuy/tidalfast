@@ -42,6 +42,37 @@ pub(crate) fn fixed_width(ui: &mut Ui, width: f32) {
     ui.spacing_mut().item_spacing.y = 0.0;
 }
 
+/// Bounds a context menu inside the viewport vertically ONLY when its natural
+/// content height actually exceeds the viewport (e.g. a plugin injecting many
+/// async rows). Normal menus render unwrapped so egui's `Popup` measures their
+/// true height and automatically flips upwards when opened near the bottom.
+fn menu_scroll(ui: &mut Ui, width: f32, body: impl FnOnce(&mut Ui)) {
+    let max_h = (ui.ctx().content_rect().height() - 24.0).max(200.0);
+    let scroll_id = ui.id().with("menu-overflow-h");
+    let overflow = ui.data(|d| d.get_temp::<bool>(scroll_id)).unwrap_or(false);
+    if overflow {
+        let out = egui::ScrollArea::vertical()
+            .max_height(max_h)
+            .auto_shrink([true, true])
+            .show(ui, |ui| {
+                fixed_width(ui, width);
+                body(ui);
+            });
+        let still_overflow = out.content_size.y > max_h + 1.0;
+        if !still_overflow {
+            ui.data_mut(|d| d.insert_temp(scroll_id, false));
+        }
+    } else {
+        let top = ui.cursor().top();
+        fixed_width(ui, width);
+        body(ui);
+        let h = ui.cursor().top() - top;
+        if h > max_h + 1.0 {
+            ui.data_mut(|d| d.insert_temp(scroll_id, true));
+        }
+    }
+}
+
 /// What a menu opens with: the item's cover, title and subtitle.
 pub struct MenuHead {
     pub image: Option<String>,
@@ -538,12 +569,15 @@ fn forget_add_to_playlist(ui: &Ui, all_id: egui::Id, query_id: egui::Id) {
 pub fn add_to_playlist_menu(ui: &mut Ui, app: &mut App, items: &[PlayableItem]) {
     let all_id = ui.make_persistent_id("add-to-playlist-all");
     let query_id = ui.make_persistent_id("add-to-playlist-query");
-    add_to_playlist_content(ui, app, items, all_id, query_id);
-    let target = match items {
-        [item] => util::uri_id(item.uri()).map(|id| ContextTarget::AddTo(id.to_string())),
-        _ => None,
-    };
-    plugin_entries(ui, app, target);
+    menu_scroll(ui, SUBMENU_WIDTH, |ui| {
+        menu_dom_start(ui);
+        add_to_playlist_content(ui, app, items, all_id, query_id);
+        let target = match items {
+            [item] => util::uri_id(item.uri()).map(|id| ContextTarget::AddTo(id.to_string())),
+            _ => None,
+        };
+        plugin_entries(ui, app, target);
+    });
 }
 
 fn add_to_playlist_content(
@@ -838,18 +872,38 @@ pub(crate) fn plugin_entries(ui: &mut Ui, app: &mut App, target: Option<ContextT
     menu_dom_end(ui);
 }
 
+/// What plugins prepended to `[data-test=contextmenu]` (drawn at the top
+/// of the menu, mirroring [`menu_dom_end`]).
+fn menu_dom_start(ui: &mut Ui) {
+    menu_dom_edge(ui, crate::luna::dom::Position::Prepend);
+}
+
 /// What plugins appended to `[data-test=contextmenu]`. That element is the
 /// menu's whole box in TIDAL, its rows' 4 points inside it their own, so
 /// what is appended is laid out from the menu's edges: element-hider's
 /// buttons, padded 16, put their labels where the rows' are (4 and 12 in),
 /// and its divider 8 in from each edge.
 fn menu_dom_end(ui: &mut Ui) {
+    menu_dom_edge(ui, crate::luna::dom::Position::Append);
+}
+
+fn menu_dom_edge(ui: &mut Ui, position: crate::luna::dom::Position) {
     let inset = f32::from(widgets::MENU_INSET);
     let rows = ui.min_rect();
+    let left = if rows.width() > 0.0 {
+        rows.left()
+    } else {
+        ui.max_rect().left()
+    };
+    let right = if rows.width() > 0.0 {
+        rows.right()
+    } else {
+        ui.max_rect().right()
+    };
     let top = ui.cursor().top();
     let box_rect = Rect::from_min_max(
-        pos2(rows.left() - inset, top),
-        pos2(rows.right() + inset, ui.max_rect().bottom().max(top)),
+        pos2(left - inset, top),
+        pos2(right + inset, ui.max_rect().bottom().max(top)),
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -864,7 +918,7 @@ fn menu_dom_end(ui: &mut Ui) {
     super::plugin_slots::column(
         &mut child,
         crate::luna::dom_anchors::keys::CONTEXT_MENU,
-        crate::luna::dom::Position::Append,
+        position,
     );
     let height = child.min_rect().height();
     if height > 0.0 {
@@ -881,25 +935,27 @@ fn luna_entries(ui: &mut Ui, app: &mut App, target: Option<ContextTarget>) {
         Some((asked, version)) if *asked == target => {
             let snapshot = luna.snapshot();
             if snapshot.version > *version {
-                for entry in snapshot.context_menu {
-                    // What the plugin did to its element that the row can
-                    // show: hidden, or the label in its colour.
-                    if entry.hidden {
-                        continue;
-                    }
+                let visible: Vec<_> = snapshot
+                    .context_menu
+                    .into_iter()
+                    .filter(|entry| !entry.hidden)
+                    .collect();
+                if !visible.is_empty() {
+                    widgets::menu_separator(ui, &palette);
+                }
+                for entry in visible {
                     let tint = plugin_entry_tint(entry.color.as_deref(), &palette);
+                    let enabled = !entry.disabled;
                     ui.push_id(("luna-menu", entry.id), |ui| {
-                        let clicked = super::widgets::menu_row_tinted(
+                        let clicked = luna_menu_row(
                             ui,
                             &palette,
-                            None,
                             &entry.text,
-                            true,
-                            false,
-                            true,
+                            enabled,
                             tint,
-                        )
-                        .1;
+                            entry.progress,
+                            entry.icon_svg.as_deref(),
+                        );
                         if clicked {
                             app.actions.push(Action::LunaMenuClick(entry.id));
                         }
@@ -913,6 +969,166 @@ fn luna_entries(ui: &mut Ui, app: &mut App, target: Option<ContextTarget>) {
         }
         _ => app.actions.push(Action::OpenLunaMenu(target)),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn luna_menu_row(
+    ui: &mut Ui,
+    palette: &Palette,
+    label: &str,
+    enabled: bool,
+    tint: Option<Color32>,
+    progress: Option<f32>,
+    icon_svg: Option<&str>,
+) -> bool {
+    let progress = progress.filter(|p| p.is_finite() && *p > 0.0);
+    let bg_slot = progress.map(|_| ui.painter().add(egui::Shape::Noop));
+    let icon_color = if !enabled {
+        widgets::menu_disabled_color(palette)
+    } else {
+        tint.unwrap_or_else(|| widgets::menu_text_color(palette))
+    };
+    let svg_icon = icon_svg.and_then(|svg| luna_menu_svg_image(svg, icon_color));
+    let leading_pad = if svg_icon.is_some() { 24.0 } else { 0.0 };
+    let (response, clicked) = widgets::menu_row_tinted_with_pad(
+        ui,
+        palette,
+        None,
+        label,
+        enabled,
+        false,
+        true,
+        tint,
+        leading_pad,
+    );
+    if let (Some(slot), Some(p)) = (bg_slot, progress)
+        && ui.is_rect_visible(response.rect)
+    {
+        let frac = p.clamp(0.0, 1.0);
+        let fill_rect = Rect::from_min_size(
+            response.rect.min,
+            vec2(response.rect.width() * frac, response.rect.height()),
+        );
+        let corner = crate::native_theme::active().map_or(egui::CornerRadius::same(9), |nt| {
+            egui::CornerRadius::same(nt.corners.button.clamp(0.0, 9.0).round() as u8)
+        });
+        ui.painter().set(
+            slot,
+            egui::Shape::rect_filled(fill_rect, corner, palette.accent.gamma_multiply(0.22)),
+        );
+    }
+    if let Some((uri, bytes)) = svg_icon
+        && ui.is_rect_visible(response.rect)
+    {
+        let icon_rect = Rect::from_center_size(
+            pos2(response.rect.left() + 20.0, response.rect.center().y),
+            egui::Vec2::splat(16.0),
+        );
+        egui::Image::from_bytes(uri, bytes)
+            .fit_to_exact_size(egui::Vec2::splat(16.0))
+            .maintain_aspect_ratio(true)
+            .paint_at(ui, icon_rect);
+    }
+    clicked
+}
+
+/// Returns `true` if `lower` (ASCII-lowercased SVG markup) contains any
+/// `href` or `*:href` attribute (allowing whitespace around `=`) whose value
+/// is not a quoted same-document `#fragment` reference.
+fn has_unsafe_svg_href(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 4] == b"href" {
+            let boundary_before = i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes[i - 1] != b'_'
+                    && bytes[i - 1] != b'-');
+            if boundary_before {
+                let mut j = i + 4;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let Some(&quote) = bytes.get(j) else {
+                        return true;
+                    };
+                    if quote != b'"' && quote != b'\'' {
+                        return true;
+                    }
+                    j += 1;
+                    let start = j;
+                    while j < bytes.len() && bytes[j] != quote {
+                        j += 1;
+                    }
+                    if j >= bytes.len() {
+                        return true;
+                    }
+                    let val = &bytes[start..j];
+                    if val.len() < 2 || val[0] != b'#' {
+                        return true;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn luna_menu_svg_image(svg: &str, color: Color32) -> Option<(String, Vec<u8>)> {
+    let trimmed = svg.trim();
+    if trimmed.len() > 32 * 1024 || !trimmed.starts_with("<svg") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("<image")
+        || lower.contains(":image")
+        || lower.contains("<feimage")
+        || lower.contains(":feimage")
+        || lower.contains("<!doctype")
+        || lower.contains("<!entity")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("file://")
+        || has_unsafe_svg_href(&lower)
+    {
+        return None;
+    }
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    let hex = format!("#{r:02x}{g:02x}{b:02x}");
+    let mut out = String::with_capacity(trimmed.len() + 48);
+    let bytes = trimmed.as_bytes();
+    let needle = b"currentcolor";
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + needle.len() <= bytes.len()
+            && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            out.push_str(&hex);
+            i += needle.len();
+        } else {
+            let Some(ch) = trimmed[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if !lower.contains("xmlns=") {
+        out = out.replacen("<svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"", 1);
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    out.hash(&mut hasher);
+    let uri = format!("bytes://luna-menu-icon-{:016x}.svg", hasher.finish());
+    Some((uri, out.into_bytes()))
 }
 
 /// The label colour a plugin gave its menu entry, when it can be read
@@ -969,6 +1185,46 @@ mod plugin_entry_tests {
             Some(egui::Color32::from_rgb(0x1d, 0x4e, 0xd8))
         );
         crate::ui::plugin_dom::test_overlay(None);
+    }
+
+    #[test]
+    fn luna_menu_svg_image_blocks_external_and_local_refs() {
+        let color = Color32::WHITE;
+        // Safe inline icons and same-document `#fragment` refs are allowed.
+        for ok in [
+            r##"<svg viewBox="0 0 24 24"><path fill="currentColor" d="M0 0h24v24H0z"/></svg>"##,
+            r##"<svg viewBox="0 0 24 24"><defs><path id="p" d="M0 0"/></defs><use href="#p"/><use xlink:href = '#p'/></svg>"##,
+            r##"<svg viewBox="0 0 24 24"><title>日本語</title><path d="M0 0"/></svg>"##,
+        ] {
+            assert!(
+                luna_menu_svg_image(ok, color).is_some(),
+                "expected ok: {ok}"
+            );
+        }
+        // Namespaced image tags, feImage, DTD/ENTITY, and any non-fragment href
+        // (including UNC paths, Windows paths, file/http URLs, or data URIs) are rejected.
+        for bad in [
+            r##"<svg><image href="\\attacker\share\x.png"/></svg>"##,
+            r##"<svg><svg:image href="\\attacker\share\x.png"/></svg>"##,
+            r##"<svg><SVG:IMAGE xlink:href="C:\Windows\win.ini"/></svg>"##,
+            r##"<svg><feImage href="\\attacker\share\x.png"/></svg>"##,
+            r##"<svg><svg:feImage href="#p"/></svg>"##,
+            r##"<svg><!DOCTYPE svg [<!ENTITY x SYSTEM "file:///etc/passwd">]><path/></svg>"##,
+            r##"<svg><!ENTITY a "b"><path/></svg>"##,
+            r##"<svg><use href="\\attacker\share\x.svg#p"/></svg>"##,
+            r##"<svg><use xlink:href = "C:\Windows\win.ini"/></svg>"##,
+            r##"<svg><use href = '/etc/passwd'/></svg>"##,
+            r##"<svg><use href="data:image/png;base64,AA=="/></svg>"##,
+            r##"<svg><use href=""/></svg>"##,
+            r##"<svg><use href="#"/></svg>"##,
+            r##"<svg><use href = unquoted/></svg>"##,
+            r##"<svg><use href="#ok"/><use href="\\evil\share\a"/></svg>"##,
+        ] {
+            assert!(
+                luna_menu_svg_image(bad, color).is_none(),
+                "expected reject: {bad}"
+            );
+        }
     }
 }
 
@@ -1235,10 +1491,24 @@ fn track_menu(
     playlist_index: Option<u32>,
     play_next: bool,
 ) {
+    menu_scroll(ui, MENU_WIDTH, |ui| {
+        track_menu_inner(ui, app, item, context, index, playlist_index, play_next);
+    });
+}
+
+fn track_menu_inner(
+    ui: &mut Ui,
+    app: &mut App,
+    item: &PlayableItem,
+    context: Option<&RowContext>,
+    index: Option<usize>,
+    playlist_index: Option<u32>,
+    play_next: bool,
+) {
     let palette = app.palette;
     let locale = app.locale;
     super::plugin_dom::menu_subject("track");
-    fixed_width(ui, MENU_WIDTH);
+    menu_dom_start(ui);
     let uri = item.uri().to_string();
     let is_video = crate::tidal_engine::video::is_video_uri(&uri);
     let PlayableItem::Track(track) = item;
@@ -1395,9 +1665,21 @@ pub(crate) fn picked_menu_at(
     editable_playlist: Option<&(String, Option<String>)>,
     playlist_indices: Option<&[u32]>,
 ) {
+    menu_scroll(ui, MENU_WIDTH, |ui| {
+        picked_menu_at_inner(ui, app, songs, editable_playlist, playlist_indices);
+    });
+}
+
+fn picked_menu_at_inner(
+    ui: &mut Ui,
+    app: &mut App,
+    songs: &[PlayableItem],
+    editable_playlist: Option<&(String, Option<String>)>,
+    playlist_indices: Option<&[u32]>,
+) {
     let palette = app.palette;
     let locale = app.locale;
-    fixed_width(ui, MENU_WIDTH);
+    menu_dom_start(ui);
     let count = songs.len();
     let uris: Vec<String> = songs.iter().map(|item| item.uri().to_string()).collect();
     let (rect, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, MENU_ITEM_HEIGHT), Sense::hover());
@@ -1702,9 +1984,22 @@ pub fn context_menu_with_head(
     owned_playlist: Option<&Playlist>,
     head_data: Option<MenuHead>,
 ) {
+    menu_scroll(ui, MENU_WIDTH, |ui| {
+        context_menu_with_head_inner(ui, app, uri, name, owned_playlist, head_data);
+    });
+}
+
+fn context_menu_with_head_inner(
+    ui: &mut Ui,
+    app: &mut App,
+    uri: &str,
+    name: &str,
+    owned_playlist: Option<&Playlist>,
+    head_data: Option<MenuHead>,
+) {
     let palette = app.palette;
     let locale = app.locale;
-    fixed_width(ui, MENU_WIDTH);
+    menu_dom_start(ui);
     let head_data = head_data.map(|mut data| {
         if data.artists.is_empty()
             && let Some(known) = lookup_head(app, uri)

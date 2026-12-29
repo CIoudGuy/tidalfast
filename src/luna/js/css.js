@@ -499,6 +499,7 @@
 			super();
 			this._id = nextSheetId++;
 			this._ver = 1;
+			this._by = L.currentPlugin?.();
 			this.cssRules = [];
 			this._disabled = !!opts.disabled;
 			this.ownerNode = null;
@@ -652,11 +653,16 @@
 	// out. The search pill's frosted glass (TIDAL 2.47.0's rule, three
 	// classes deep) is drawn under a theme alone, the maintainer's decision;
 	// its colour there is what a theme's lighter rule for the pill loses to.
+	const makeInternalSheet = (text) => {
+		const sh = new CSSStyleSheet();
+		sh._src = text;
+		sh.cssRules = parseRules(text, sh, null);
+		return sh;
+	};
 	let themedTidal = null;
 	const themedTidalSheet = () => {
 		if (!themedTidal) {
-			themedTidal = new CSSStyleSheet();
-			themedTidal.replaceSync(
+			themedTidal = makeInternalSheet(
 				":is(._container_cb5cbe4 ._searchFieldWithPopover_267e090) .searchFieldWithinSearchFieldWithPopover { backdrop-filter: var(--frosted-glass-nav-blur, blur(20px) saturate(180%)); background: var(--frosted-glass-floating-surface, #282828bf); }\n" +
 					// The header pills' hover fill (TIDAL 2.47.0's `._primary_1d16h_6:not(
 					// ._disabledFunctionally_1d16h_1):hover`, its dark-mode tokens): a
@@ -765,8 +771,7 @@
 	let mainUa = null;
 	const mainUaSheet = () => {
 		if (!mainUa) {
-			mainUa = new CSSStyleSheet();
-			mainUa.replaceSync(
+			mainUa = makeInternalSheet(
 				":where([popover]:not(:popover-open)) { display: none; }\n" +
 					":where(dialog:not([open])) { display: none; }\n" +
 					":where([popover]:popover-open) { position: fixed; }\n" +
@@ -778,8 +783,7 @@
 	let tidal = null;
 	const tidalSheet = () => {
 		if (!tidal) {
-			tidal = new CSSStyleSheet();
-			tidal.replaceSync(
+			tidal = makeInternalSheet(
 				TIDAL_ROOT +
 					// TIDAL 2.46.0's fullscreen now-playing section, in the root:
 					// it covers the window, black, and shows only while the root
@@ -806,8 +810,7 @@
 	let tidalAuthor = null;
 	const tidalAuthorSheet = () => {
 		if (!tidalAuthor) {
-			tidalAuthor = new CSSStyleSheet();
-			tidalAuthor.replaceSync(
+			tidalAuthor = makeInternalSheet(
 				// TIDAL's own `withBackground` buttons (the queue button) keep
 				// their disc: the bare button's look is for plugin buttons
 				// that copy its class. Its padding, border and fill weigh
@@ -861,12 +864,6 @@
 					"._contentItem_684cbbe._selected_ae83ba5 { color: revert; }\n" +
 					"._submenuItem_3d0e609 { color: revert; }\n" +
 					"._submenuItem_3d0e609._active_c099c70 { color: revert; }\n" +
-					// TIDAL's hover-only card/tile/cover/row play overlays stay
-					// invisible until their card or row is hovered, so theme
-					// rules that paint their fill or shadow (MochaTidal's blue
-					// circles, Tidal Light's white circles) only show on hover.
-					"._overlay_91ba65b, ._fxHoverControls_cb86dc6, ._overlay_aab3645, ._overlay_e10407a, ._playButton_4942431, ._playButton_19e2b1e, ._invisiblePlayButton_53eb685 { opacity: 0; }\n" +
-					':where([class*="_imageContainer_"]:hover, [data-test="tile"]:hover, ._card_38c6c04:hover, ._cellContainer_19b23ad:hover) :is(._overlay_91ba65b, ._fxHoverControls_cb86dc6, ._overlay_aab3645, ._overlay_e10407a, ._playButton_19e2b1e), :where(._tableRow_299a426:hover, tr._rowContainer_ebb4cfc:hover, [data-test="tracklist-row"]:hover) :is(._playButton_4942431, ._playButton_19e2b1e), ._overlay_91ba65b:hover, ._fxHoverControls_cb86dc6:hover, ._overlay_aab3645:hover, ._overlay_e10407a:hover, ._playButton_4942431:hover, ._playButton_19e2b1e:hover { opacity: 1; }\n' +
 					// TIDAL centres the artist backdrop with `left: 50%; transform:
 					// translateX(-50%)`; recording `left: 50%` lets box_transform
 					// cancel a theme's matching `-50%` centering translate.
@@ -875,6 +872,22 @@
 			);
 		}
 		return tidalAuthor;
+	};
+	// TIDAL's hover-only card/tile/cover/row play overlays stay invisible
+	// until their card or row is hovered, so theme rules that paint their
+	// fill or shadow only show on hover. Kept out of `tidalAuthorSheet()` so
+	// widget-only plugin CSS never activates host `:hover` tracking.
+	let tidalHover = null;
+	const tidalHoverSheet = () => {
+		if (!tidalHover) {
+			const cardHover = ':where([class*="_imageContainer_"]:hover, [data-test="tile"]:hover, ._card_38c6c04:hover, ._cellContainer_19b23ad:hover)';
+			const rowHover = ':where(._tableRow_299a426:hover, tr._rowContainer_ebb4cfc:hover, [data-test="tracklist-row"]:hover)';
+			tidalHover = makeInternalSheet(
+				"._overlay_91ba65b, ._fxHoverControls_cb86dc6, ._overlay_aab3645, ._overlay_e10407a, ._playButton_4942431, ._playButton_19e2b1e, ._invisiblePlayButton_53eb685 { opacity: 0; }\n" +
+					`${cardHover} ._overlay_91ba65b, ${cardHover} ._fxHoverControls_cb86dc6, ${cardHover} ._overlay_aab3645, ${cardHover} ._overlay_e10407a, ${cardHover} ._playButton_19e2b1e, ${rowHover} ._playButton_4942431, ${rowHover} ._playButton_19e2b1e, ._overlay_91ba65b:hover, ._fxHoverControls_cb86dc6:hover, ._overlay_aab3645:hover, ._overlay_e10407a:hover, ._playButton_4942431:hover, ._playButton_19e2b1e:hover { opacity: 1; }`,
+			);
+		}
+		return tidalHover;
 	};
 	// TIDAL's look of its own elements, for plugin elements that copy their
 	// class (AltPlay's sidebar link takes `a[data-test=sidebar-music]`'s
@@ -891,8 +904,7 @@
 	let looks = null;
 	const looksSheet = () => {
 		if (!looks) {
-			looks = new CSSStyleSheet();
-			looks.replaceSync(
+			looks = makeInternalSheet(
 				'[class*="_navigationItem_"] { display: flex; align-items: center; gap: 8px; padding: 8px; margin: 0 16px; width: 192px; height: 24px; border-radius: 12px; font-size: 14px; font-weight: 600; color: rgba(255, 255, 255, 0.55); }' +
 					'[class*="_navigationItem_"][class*="_selected_"] { color: rgb(255, 255, 255); background-color: rgba(255, 255, 255, 0.1); }' +
 					'[class*="_toggleButton_934359e"] { display: flex; align-items: center; height: 30px; padding: 0 11px; border-radius: 15px; font-size: 14px; font-weight: 600; color: #b4b4b8; }' +
@@ -1015,6 +1027,7 @@
 		let empty = false;
 		let author = false;
 		let authorVars = false;
+		let hasStyleContainer = false;
 		let localOrder = 0;
 		const readsVars = (v) => {
 			if (v.includes("var(")) for (const m of v.matchAll(/var\(\s*(--[\w-]+)/g)) varNames.add(m[1]);
@@ -1171,6 +1184,7 @@
 					walk(r.cssRules, containers, nextLayer);
 				} else if (r instanceof CSSContainerRule) {
 					hasMedia = true;
+					if (/style\s*\(/i.test(String(r.containerQuery ?? ""))) hasStyleContainer = true;
 					const nextContainers = containers ? [...containers, { name: r.containerName, query: r.containerQuery }] : [{ name: r.containerName, query: r.containerQuery }];
 					walk(r.cssRules, nextContainers, layerPath);
 				} else if (r instanceof CSSGroupingRule) {
@@ -1225,6 +1239,7 @@
 			pluginOnly,
 			themeDefault,
 			hasMedia,
+			hasStyleContainer,
 			sizeKey,
 			localOrder,
 			rules,
@@ -1263,15 +1278,44 @@
 	const buildIndex = () => {
 		const at = indexAt;
 		const dpr = Number(g.devicePixelRatio) || 1;
-		if (index && at[0] === D.domGen() && at[1] === g.innerWidth && at[2] === g.innerHeight && at[3] === D.colorScheme && at[4] === !!D.reducedMotion && at[5] === D.cssVersion() && at[6] === dpr) return index;
-		indexAt = [D.domGen(), g.innerWidth, g.innerHeight, D.colorScheme, !!D.reducedMotion, D.cssVersion(), dpr];
+		const hv = D.hostVocabVer?.() ?? 0;
+		if (index && at[0] === D.domGen() && at[1] === g.innerWidth && at[2] === g.innerHeight && at[3] === D.colorScheme && at[4] === !!D.reducedMotion && at[5] === D.cssVersion() && at[6] === dpr && (index.hasHostAuthor || at[7] === hv)) return index;
+		indexAt = [D.domGen(), g.innerWidth, g.innerHeight, D.colorScheme, !!D.reducedMotion, D.cssVersion(), dpr, hv];
 		const size = `${g.innerWidth}x${g.innerHeight}|${D.colorScheme}|${D.reducedMotion ? "reduce" : ""}|${dpr}`;
 		const els = styleElements();
 		// A plugin window's page has only its own sheets: TIDAL's are the
 		// app page's.
 		const themed = !L.page && els.some((el) => el.hasAttribute?.("data-luna-theme"));
-		const hasAuthor = !L.page && (els.length > 0 || (g.document.adoptedStyleSheets?.length ?? 0) > 0);
-		const sheets = [...(L.page ? [userAgentSheet].filter(Boolean) : [mainUaSheet(), tidalSheet(), looksSheet()]), ...(hasAuthor ? [tidalAuthorSheet()] : []), ...(themed ? [themedTidalSheet()] : []), ...els.map(sheetOf), ...(g.document.adoptedStyleSheets ?? [])];
+		const docAuthorSheets = [...els.map(sheetOf), ...(g.document.adoptedStyleSheets ?? [])];
+		const hasAuthor = !L.page && docAuthorSheets.length > 0;
+		const hostIds = D.hostIds;
+		const hostClasses = D.hostClasses;
+		const keyTargetsHost = (k) => {
+			if (!k || k[0] === "root" || k[0] === "byTag" || k[0] === "byAttr") return true;
+			if (k[0] === "byId") return !hostIds || hostIds.has(k[1]);
+			if (k[0] === "byClass") return !hostClasses || hostClasses.has(k[1]);
+			return true;
+		};
+		const ruleTargetsHost = (item) => {
+			if (item.kind === "pseudo") {
+				const pkind = item.targetKey?.[0];
+				return pkind === "selection" || String(pkind ?? "").startsWith("scrollbar");
+			}
+			if (item.kind !== "reg") return false;
+			if (item.targetKey) return keyTargetsHost(item.targetKey);
+			if (item.scope?.kind === "match" && item.scope.list?.length) {
+				return item.scope.list.some(keyTargetsHost);
+			}
+			return true;
+		};
+		const sheetTargetsHost = (sh) => {
+			if (!sh || sh.disabled) return false;
+			if (sh._media && !D.evalMedia(sh._media)) return false;
+			const cs = compileSheet(sh, null, false, false, size, false);
+			return cs.authorVars || cs.fonts.length > 0 || cs.userSelect || cs.rules.some(ruleTargetsHost);
+		};
+		const hasHostAuthor = !L.page && (themed || docAuthorSheets.some(sheetTargetsHost));
+		const sheets = [...(L.page ? [userAgentSheet].filter(Boolean) : [mainUaSheet(), tidalSheet(), looksSheet()]), ...(hasAuthor ? [tidalAuthorSheet()] : []), ...(hasHostAuthor ? [tidalHoverSheet()] : []), ...(themed ? [themedTidalSheet()] : []), ...docAuthorSheets];
 		// The sheets of each shadow tree in the document, whose rules match
 		// in that tree alone (and its host, slotted nodes and parts).
 		const treeOfSheet = new Map();
@@ -1280,7 +1324,7 @@
 				treeOfSheet.set(sh, root);
 				sheets.push(sh);
 			}
-		const srcKey = `${size}|${els.length}|${sheets.map((s) => `${s._id}:${s._ver}:${s._disabled ? 1 : 0}:${s._media}:${treeIdOf(treeOfSheet.get(s))}`).join(",")}`;
+		const srcKey = `${size}|${els.length}|ha:${hasHostAuthor ? 1 : 0}|th:${themed ? 1 : 0}|${sheets.map((s) => `${s._id}:${s._ver}:${s._disabled ? 1 : 0}:${s._media}:${treeIdOf(treeOfSheet.get(s))}`).join(",")}`;
 		if (index && srcKey === indexKey) return index;
 		indexKey = srcKey;
 		D.cssIndexBuilds = (D.cssIndexBuilds ?? 0) + 1;
@@ -1345,6 +1389,7 @@
 		let bytes = 0;
 		let author = false;
 		let authorVars = false;
+		let hasStyleContainer = false;
 		const hostRules = [];
 		const slotted = [];
 		const parts = [];
@@ -1371,8 +1416,8 @@
 			if (sh._media && !D.evalMedia(sh._media)) continue;
 			const pluginOnly = sh === looks;
 			const tree = treeOfSheet.get(sh) ?? null;
-			const own = sh === mainUa || sh === tidal || sh === tidalAuthor || sh === themedTidal || sh === looks || sh === userAgentSheet;
-			if (sh !== mainUa && sh !== tidal && sh !== tidalAuthor && sh !== themedTidal && sh !== looks) {
+			const own = sh === mainUa || sh === tidal || sh === tidalAuthor || sh === tidalHover || sh === themedTidal || sh === looks || sh === userAgentSheet;
+			if (sh !== mainUa && sh !== tidal && sh !== tidalAuthor && sh !== tidalHover && sh !== themedTidal && sh !== looks) {
 				const sz = sheetSize(sh);
 				if (bytes + sz > MAX_CSS_BYTES) {
 					skipped++;
@@ -1465,8 +1510,9 @@
 			if (cs.empty) empty = true;
 			if (cs.author) author = true;
 			if (cs.authorVars) authorVars = true;
+			if (cs.hasStyleContainer) hasStyleContainer = true;
 		}
-		if (author && !L.page) {
+		if (hasHostAuthor && !L.page) {
 			tidalHoverItems ??= buildTidalStateItems("hover", [
 				["hover", "self"],
 				["^hover", "down"],
@@ -1492,7 +1538,7 @@
 		const regSig = registered.size || initials.size ? `${[...registered].sort().join("\0")}\u0001${[...initials].map(([k, v]) => `${k}=${v}`).sort().join("\0")}` : "";
 		const pseudoSig = compiledList.filter((s) => s.cs.pseudoSig).map((s) => `${s.sh._id}:${treeIdOf(s.tree)}:${s.cs.pseudoSig}`).join("\u0003");
 		const hasSig = compiledList.filter((s) => s.cs.hasSig).map((s) => `${s.sh._id}:${treeIdOf(s.tree)}:${s.cs.hasSig}`).join("\u0003");
-		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], active, activeHas, activeReach: [...activeReach.values()], activeSubjects: [...new Map([...activeReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page, authorVars, regSig, pseudoSig, hasSig, hasLayers, layerSig, sheets: compiledList };
+		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], active, activeHas, activeReach: [...activeReach.values()], activeSubjects: [...new Map([...activeReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page, hasHostAuthor, themed, authorVars, hasStyleContainer, regSig, pseudoSig, hasSig, hasLayers, layerSig, sheets: compiledList };
 		return index;
 	};
 	// `@keyframes` body -> [[offset 0..1, Map name -> value]], sorted.
@@ -2361,6 +2407,7 @@
 			}
 		}
 		if (fullDoc) return false;
+		if (docRoot && (prevIx.hasStyleContainer || ix.hasStyleContainer)) return false;
 		if (pseudoFullDoc) pmemo = new WeakMap();
 		if (docRoot || pseudoDocRoot) {
 			const de = g.document.documentElement;
@@ -2418,8 +2465,9 @@
 		// `:active` with it is handed over with the state changes (below).
 		D.loseHover(ix.hover && !ix.hoverHas ? ix.hoverSubjects : null);
 		D.loseActive(ix.active && !ix.activeHas ? ix.activeSubjects : null);
-		const mustReset = !memoIx || memoGen !== D.domGen() || (memoStructGen !== D.structGen() && (ix.hasSiblings || memoIx.hasSiblings)) || (memoIx !== ix && (memoIx.regSig !== ix.regSig || memoIx.layerSig !== ix.layerSig || memoIx.tidalRules !== ix.tidalRules || !invalidateRuleDiff(memoIx, ix)));
+		const mustReset = !memoIx || memoGen !== D.domGen() || (memoStructGen !== D.structGen() && (ix.hasSiblings || memoIx.hasSiblings)) || (memoIx !== ix && (memoIx.regSig !== ix.regSig || memoIx.layerSig !== ix.layerSig || memoIx.tidalRules !== ix.tidalRules || memoIx.themed !== ix.themed || !invalidateRuleDiff(memoIx, ix)));
 		if (mustReset) {
+			rootMemo = null;
 			hostForgetSeq++;
 			if (L.stat) L.stat(memoIx !== ix ? "recascade: css" : memoGen !== D.domGen() ? "recascade: dom" : "recascade: structure", Date.now());
 			D.cascadeResets = (D.cascadeResets ?? 0) + 1;

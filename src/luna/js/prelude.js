@@ -110,6 +110,361 @@
 			if (hasTime(o)) parts.push(timeOf(p, o));
 			return parts.join(", ");
 		});
+		// Lightweight Intl shim for QuickJS (NumberFormat, DateTimeFormat,
+		// RelativeTimeFormat, Collator, Segmenter, DisplayNames, PluralRules, ListFormat).
+		if (typeof g.Intl === "undefined") {
+			const canonicalLocale = (loc) => {
+				if (!loc) return "en-US";
+				const raw = Array.isArray(loc) ? loc[0] : loc;
+				const s = String(raw ?? "en-US").replace(/_/g, "-").trim();
+				if (!s) return "en-US";
+				const segs = s.split("-");
+				return segs
+					.map((p, i) => (i === 0 ? p.toLowerCase() : p.length === 2 ? p.toUpperCase() : p.length === 4 ? p[0].toUpperCase() + p.slice(1).toLowerCase() : p))
+					.join("-");
+			};
+			const CURRENCY_SYM = { USD: "$", EUR: "€", GBP: "£", JPY: "¥", CNY: "¥", CAD: "CA$", AUD: "A$", KRW: "₩", INR: "₹", BRL: "R$", CHF: "CHF\u00a0", SEK: "kr\u00a0", NOK: "kr\u00a0", PLN: "zł\u00a0" };
+			const UNIT_LABEL = {
+				second: ["second", "seconds", "sec", "s"],
+				minute: ["minute", "minutes", "min", "m"],
+				hour: ["hour", "hours", "hr", "h"],
+				day: ["day", "days", "day", "d"],
+				week: ["week", "weeks", "wk", "w"],
+				month: ["month", "months", "mo", "mo"],
+				quarter: ["quarter", "quarters", "qtr", "q"],
+				year: ["year", "years", "yr", "y"],
+				byte: ["byte", "bytes", "byte", "B"],
+				kilobyte: ["kilobyte", "kilobytes", "kB", "kB"],
+				megabyte: ["megabyte", "megabytes", "MB", "MB"],
+				gigabyte: ["gigabyte", "gigabytes", "GB", "GB"],
+				percent: ["percent", "percent", "%", "%"],
+			};
+			class NumberFormat {
+				constructor(locales, options = {}) {
+					this._locale = canonicalLocale(locales);
+					this._opts = { style: "decimal", useGrouping: true, ...options };
+				}
+				static supportedLocalesOf(locales) {
+					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
+				}
+				resolvedOptions() {
+					const o = this._opts;
+					return {
+						locale: this._locale,
+						numberingSystem: "latn",
+						style: o.style ?? "decimal",
+						currency: o.currency,
+						unit: o.unit,
+						useGrouping: o.useGrouping !== false,
+						minimumIntegerDigits: o.minimumIntegerDigits ?? 1,
+						minimumFractionDigits: o.minimumFractionDigits ?? (o.style === "currency" ? 2 : 0),
+						maximumFractionDigits: o.maximumFractionDigits ?? (o.style === "currency" ? 2 : o.style === "percent" ? 0 : 3),
+						notation: o.notation ?? "standard",
+						signDisplay: o.signDisplay ?? "auto",
+					};
+				}
+				format(value) {
+					let n = Number(value);
+					if (Number.isNaN(n)) return "NaN";
+					if (!Number.isFinite(n)) return n > 0 ? "∞" : "-∞";
+					const o = this._opts;
+					if (o.style === "percent") n *= 100;
+					let suffix = "";
+					if (o.notation === "compact") {
+						const abs = Math.abs(n);
+						if (abs >= 1e12) { n /= 1e12; suffix = o.compactDisplay === "long" ? " trillion" : "T"; }
+						else if (abs >= 1e9) { n /= 1e9; suffix = o.compactDisplay === "long" ? " billion" : "B"; }
+						else if (abs >= 1e6) { n /= 1e6; suffix = o.compactDisplay === "long" ? " million" : "M"; }
+						else if (abs >= 1e3) { n /= 1e3; suffix = o.compactDisplay === "long" ? " thousand" : "K"; }
+					} else if (o.notation === "scientific") {
+						return n.toExponential(o.maximumFractionDigits ?? 3).replace("e", "E");
+					}
+					const defaultMin = o.style === "currency" ? 2 : 0;
+					const defaultMax = o.style === "currency" ? 2 : o.style === "percent" ? 0 : o.notation === "compact" ? 1 : 3;
+					const minF = Math.min(20, Math.max(0, Number(o.minimumFractionDigits ?? defaultMin) || 0));
+					const maxF = Math.min(20, Math.max(minF, Number(o.maximumFractionDigits ?? Math.max(minF, defaultMax)) || 0));
+					const fixed = Math.abs(n).toFixed(maxF);
+					let [whole, frac = ""] = fixed.split(".");
+					frac = frac.replace(/0+$/, "");
+					while (frac.length < minF) frac += "0";
+					const minInt = Math.max(1, Number(o.minimumIntegerDigits ?? 1) || 1);
+					while (whole.length < minInt) whole = `0${whole}`;
+					if (o.useGrouping !== false) whole = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+					const isNeg = n < 0 && Number(fixed) !== 0;
+					const sign = o.signDisplay === "never" ? "" : isNeg ? "-" : o.signDisplay === "always" || (o.signDisplay === "exceptZero" && Number(fixed) !== 0) ? "+" : "";
+					const body = whole + (frac ? `.${frac}` : "") + suffix;
+					if (o.style === "percent") return `${sign}${body}%`;
+					if (o.style === "currency") {
+						const code = String(o.currency ?? "USD").toUpperCase();
+						const sym = o.currencyDisplay === "code" ? `${code}\u00a0` : (CURRENCY_SYM[code] ?? `${code}\u00a0`);
+						return `${sign}${sym}${body}`;
+					}
+					if (o.style === "unit" && o.unit) {
+						const info = UNIT_LABEL[String(o.unit).toLowerCase()];
+						const disp = o.unitDisplay ?? "short";
+						const u = info ? (disp === "long" ? (Math.abs(n) === 1 ? info[0] : info[1]) : disp === "narrow" ? info[3] : info[2]) : String(o.unit);
+						return disp === "narrow" ? `${sign}${body}${u}` : `${sign}${body} ${u}`;
+					}
+					return `${sign}${body}`;
+				}
+				formatToParts(value) {
+					const formatted = this.format(value);
+					return [{ type: "literal", value: formatted }];
+				}
+			}
+			class DateTimeFormat {
+				constructor(locales, options = {}) {
+					this._locale = canonicalLocale(locales);
+					const o = { ...options };
+					if (o.dateStyle) {
+						if (o.dateStyle === "full") Object.assign(o, { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+						else if (o.dateStyle === "long") Object.assign(o, { year: "numeric", month: "long", day: "numeric" });
+						else if (o.dateStyle === "medium") Object.assign(o, { year: "numeric", month: "short", day: "numeric" });
+						else if (o.dateStyle === "short") Object.assign(o, { year: "2-digit", month: "numeric", day: "numeric" });
+					}
+					if (o.timeStyle) {
+						if (o.timeStyle === "short") Object.assign(o, { hour: "numeric", minute: "2-digit" });
+						else Object.assign(o, { hour: "numeric", minute: "2-digit", second: "2-digit" });
+					}
+					this._opts = o;
+				}
+				static supportedLocalesOf(locales) {
+					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
+				}
+				resolvedOptions() {
+					return {
+						locale: this._locale,
+						calendar: "gregory",
+						numberingSystem: "latn",
+						timeZone: this._opts.timeZone ?? "UTC",
+						...this._opts,
+					};
+				}
+				format(date = Date.now()) {
+					const d = date instanceof Date ? date : new Date(date);
+					if (Number.isNaN(d.getTime())) throw new RangeError("Invalid time value");
+					const p = parts(d, this._opts);
+					const o = this._opts;
+					if (!hasTime(o) && !hasDate(o)) return dateOf(p, { month: "numeric", day: "numeric", year: "numeric" });
+					const out = [];
+					if (hasDate(o)) out.push(dateOf(p, o));
+					if (hasTime(o)) out.push(timeOf(p, o));
+					return out.join(", ");
+				}
+				formatRange(start, end) {
+					return `${this.format(start)} – ${this.format(end)}`;
+				}
+				formatToParts(date = Date.now()) {
+					return [{ type: "literal", value: this.format(date) }];
+				}
+			}
+			class RelativeTimeFormat {
+				constructor(locales, options = {}) {
+					this._locale = canonicalLocale(locales);
+					this._opts = { numeric: options.numeric ?? "always", style: options.style ?? "long" };
+				}
+				static supportedLocalesOf(locales) {
+					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
+				}
+				resolvedOptions() {
+					return { locale: this._locale, style: this._opts.style, numeric: this._opts.numeric, numberingSystem: "latn" };
+				}
+				format(value, unit) {
+					const v = Number(value);
+					const u = String(unit).replace(/s$/, "").toLowerCase();
+					if (this._opts.numeric === "auto" && v === 0) {
+						if (u === "day") return "today";
+						if (u === "second") return "now";
+						return `this ${u}`;
+					}
+					if (this._opts.numeric === "auto" && Math.abs(v) === 1) {
+						if (u === "day") return v < 0 ? "yesterday" : "tomorrow";
+						return v < 0 ? `last ${u}` : `next ${u}`;
+					}
+					const info = UNIT_LABEL[u] ?? [u, `${u}s`, u, u[0] ?? u];
+					const abs = Math.abs(v);
+					const label = this._opts.style === "narrow" ? info[3] : this._opts.style === "short" ? `${info[2]}.` : abs === 1 ? info[0] : info[1];
+					const numStr = this._opts.style === "narrow" ? `${abs}${label}` : `${abs} ${label}`;
+					return v < 0 ? `${numStr} ago` : `in ${numStr}`;
+				}
+				formatToParts(value, unit) {
+					return [{ type: "literal", value: this.format(value, unit) }];
+				}
+			}
+			class Collator {
+				constructor(locales, options = {}) {
+					this._locale = canonicalLocale(locales);
+					this._opts = { usage: "sort", sensitivity: "variant", ignorePunctuation: false, numeric: false, caseFirst: "false", ...options };
+					this.compare = this.compare.bind(this);
+				}
+				static supportedLocalesOf(locales) {
+					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
+				}
+				resolvedOptions() {
+					return { locale: this._locale, collation: "default", ...this._opts };
+				}
+				compare(a, b) {
+					let sa = String(a ?? "");
+					let sb = String(b ?? "");
+					const { sensitivity, ignorePunctuation, numeric } = this._opts;
+					const norm = (s) => {
+						if (ignorePunctuation) s = s.replace(/[\p{P}\p{S}\s]+/gu, "");
+						if (sensitivity === "base" || sensitivity === "case") s = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+						if (sensitivity === "base" || sensitivity === "accent") s = s.toLowerCase();
+						return s;
+					};
+					sa = norm(sa);
+					sb = norm(sb);
+					if (numeric) {
+						const pa = sa.split(/(\d+)/);
+						const pb = sb.split(/(\d+)/);
+						const len = Math.max(pa.length, pb.length);
+						for (let i = 0; i < len; i++) {
+							const xa = pa[i] ?? "";
+							const xb = pb[i] ?? "";
+							if (xa === xb) continue;
+							if (/^\d+$/.test(xa) && /^\d+$/.test(xb)) {
+								const diff = Number(xa) - Number(xb);
+								if (diff !== 0) return diff < 0 ? -1 : 1;
+							}
+							return xa < xb ? -1 : 1;
+						}
+						return 0;
+					}
+					return sa < sb ? -1 : sa > sb ? 1 : 0;
+				}
+			}
+			class Segmenter {
+				constructor(locales, options = {}) {
+					this._locale = canonicalLocale(locales);
+					this._granularity = options.granularity ?? "grapheme";
+				}
+				static supportedLocalesOf(locales) {
+					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
+				}
+				resolvedOptions() {
+					return { locale: this._locale, granularity: this._granularity };
+				}
+				segment(input) {
+					const str = String(input ?? "");
+					const g = this._granularity;
+					const list = [];
+					if (g === "word") {
+						const re = /[\p{L}\p{N}_]+|[^\p{L}\p{N}_]+/gu;
+						for (let m; (m = re.exec(str)); ) {
+							list.push({ segment: m[0], index: m.index, input: str, isWordLike: /[\p{L}\p{N}]/u.test(m[0]) });
+						}
+					} else if (g === "sentence") {
+						const re = /[^.!?]+[.!?]*\s*/g;
+						for (let m; (m = re.exec(str)); ) {
+							list.push({ segment: m[0], index: m.index, input: str });
+						}
+					} else {
+						let idx = 0;
+						for (const ch of str) {
+							list.push({ segment: ch, index: idx, input: str });
+							idx += ch.length;
+						}
+					}
+					return {
+						[Symbol.iterator]() {
+							return list[Symbol.iterator]();
+						},
+						containing(i) {
+							const pos = Math.trunc(Number(i) || 0);
+							if (pos < 0 || pos >= str.length) return undefined;
+							return list.find((s) => pos >= s.index && pos < s.index + s.segment.length);
+						},
+					};
+				}
+			}
+			const DISPLAY_LANG = { en: "English", es: "Spanish", fr: "French", de: "German", it: "Italian", pt: "Portuguese", ja: "Japanese", ko: "Korean", zh: "Chinese", ru: "Russian", pl: "Polish", nl: "Dutch", sv: "Swedish", no: "Norwegian", da: "Danish", fi: "Finnish", tr: "Turkish", ar: "Arabic", hi: "Hindi", uk: "Ukrainian" };
+			const DISPLAY_REGION = { US: "United States", GB: "United Kingdom", CA: "Canada", AU: "Australia", NZ: "New Zealand", DE: "Germany", FR: "France", JP: "Japan", KR: "South Korea", CN: "China", BR: "Brazil", ES: "Spain", IT: "Italy", NL: "Netherlands", SE: "Sweden", NO: "Norway", PL: "Poland", MX: "Mexico" };
+			class DisplayNames {
+				constructor(locales, options) {
+					if (!options || !options.type) throw new TypeError("Intl.DisplayNames requires options.type");
+					this._locale = canonicalLocale(locales);
+					this._opts = { style: "long", fallback: "code", ...options };
+				}
+				static supportedLocalesOf(locales) {
+					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
+				}
+				resolvedOptions() {
+					return { locale: this._locale, ...this._opts };
+				}
+				of(code) {
+					const s = String(code ?? "").trim();
+					if (!s) return this._opts.fallback === "none" ? undefined : s;
+					if (this._opts.type === "language") {
+						const base = s.split(/[-_]/)[0].toLowerCase();
+						if (DISPLAY_LANG[base]) return DISPLAY_LANG[base];
+					} else if (this._opts.type === "region") {
+						const upper = s.toUpperCase();
+						if (DISPLAY_REGION[upper]) return DISPLAY_REGION[upper];
+					} else if (this._opts.type === "currency") {
+						return s.toUpperCase();
+					}
+					return this._opts.fallback === "none" ? undefined : s;
+				}
+			}
+			class PluralRules {
+				constructor(locales, options = {}) {
+					this._locale = canonicalLocale(locales);
+					this._opts = { type: options.type ?? "cardinal", ...options };
+				}
+				static supportedLocalesOf(locales) {
+					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
+				}
+				resolvedOptions() {
+					return { locale: this._locale, type: this._opts.type, pluralCategories: this._opts.type === "ordinal" ? ["one", "two", "few", "other"] : ["one", "other"] };
+				}
+				select(value) {
+					const n = Math.abs(Number(value));
+					if (this._opts.type === "ordinal") {
+						const m10 = n % 10, m100 = n % 100;
+						if (m10 === 1 && m100 !== 11) return "one";
+						if (m10 === 2 && m100 !== 12) return "two";
+						if (m10 === 3 && m100 !== 13) return "few";
+						return "other";
+					}
+					return n === 1 ? "one" : "other";
+				}
+			}
+			class ListFormat {
+				constructor(locales, options = {}) {
+					this._locale = canonicalLocale(locales);
+					this._opts = { type: options.type ?? "conjunction", style: options.style ?? "long" };
+				}
+				static supportedLocalesOf(locales) {
+					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
+				}
+				resolvedOptions() {
+					return { locale: this._locale, ...this._opts };
+				}
+				format(list) {
+					const arr = Array.from(list ?? [], String);
+					if (arr.length <= 1) return arr[0] ?? "";
+					const conj = this._opts.type === "disjunction" ? "or" : this._opts.type === "unit" ? "" : this._opts.style === "short" ? "&" : "and";
+					if (arr.length === 2) return conj ? `${arr[0]} ${conj} ${arr[1]}` : `${arr[0]}, ${arr[1]}`;
+					const tail = conj ? `, ${conj} ${arr[arr.length - 1]}` : `, ${arr[arr.length - 1]}`;
+					return `${arr.slice(0, -1).join(", ")}${tail}`;
+				}
+				formatToParts(list) {
+					return [{ type: "element", value: this.format(list) }];
+				}
+			}
+			g.Intl = {
+				NumberFormat,
+				DateTimeFormat,
+				RelativeTimeFormat,
+				Collator,
+				Segmenter,
+				DisplayNames,
+				PluralRules,
+				ListFormat,
+				getCanonicalLocales: (locales) => (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale),
+			};
+		}
 	}
 	const native = {
 		op: g.__op,
@@ -185,6 +540,9 @@
 		}
 		return undefined;
 	};
+	// Active plugin identity: live stack first, falling back to `L.running`
+	// across async continuations (timers, rAF, Workers, observers, listeners).
+	lunaInternal.currentPlugin = () => lunaInternal.pluginFromStack() ?? lunaInternal.running;
 
 	// ---------------------------------------------------------------- bytes
 	const toU8 = (v) => {
@@ -373,7 +731,7 @@
 		const rawEvery = repeat ? Math.max(1, delay) : 0;
 		const nesting = internal ? 0 : nestNow + 1;
 		if (!internal && (repeat || nesting > NEST_LEVELS)) delay = Math.max(delay, clampFloor());
-		const plugin = internal || shared ? undefined : (lunaInternal.running ?? lunaInternal.pluginFromStack());
+		const plugin = internal || shared ? undefined : lunaInternal.currentPlugin();
 		timers.set(id, { cb, args, due: Date.now() + delay, every: rawEvery, plugin, internal: !!internal, nesting });
 		return id;
 	};
@@ -2183,7 +2541,11 @@
 		transformPoint(p = {}) {
 			const [x, y, z, w] = [p.x ?? 0, p.y ?? 0, p.z ?? 0, p.w ?? 1];
 			const m = this._m;
-			return { x: m[0] * x + m[4] * y + m[8] * z + m[12] * w, y: m[1] * x + m[5] * y + m[9] * z + m[13] * w, z: m[2] * x + m[6] * y + m[10] * z + m[14] * w, w: m[3] * x + m[7] * y + m[11] * z + m[15] * w };
+			const rx = m[0] * x + m[4] * y + m[8] * z + m[12] * w;
+			const ry = m[1] * x + m[5] * y + m[9] * z + m[13] * w;
+			const rz = m[2] * x + m[6] * y + m[10] * z + m[14] * w;
+			const rw = m[3] * x + m[7] * y + m[11] * z + m[15] * w;
+			return g.DOMPoint ? new g.DOMPoint(rx, ry, rz, rw) : { x: rx, y: ry, z: rz, w: rw };
 		}
 		toFloat32Array() {
 			return Float32Array.from(this._m);
@@ -2302,6 +2664,161 @@
 	}
 	g.DOMRectReadOnly ??= DOMRectReadOnly;
 	g.DOMRect ??= DOMRect;
+
+	// ---------------------------------------------------------------- DOMPoint
+	class DOMPointReadOnly {
+		constructor(x = 0, y = 0, z = 0, w = 1) {
+			Object.defineProperty(this, "_p", { value: [+x, +y, +z, +w] });
+		}
+		static fromPoint(o = {}) {
+			return new this(o.x ?? 0, o.y ?? 0, o.z ?? 0, o.w ?? 1);
+		}
+		get x() { return this._p[0]; }
+		get y() { return this._p[1]; }
+		get z() { return this._p[2]; }
+		get w() { return this._p[3]; }
+		matrixTransform(matrix) {
+			const m = matrix instanceof DOMMatrixReadOnly ? matrix : DOMMatrixReadOnly.fromMatrix(matrix);
+			return m.transformPoint(this);
+		}
+		toJSON() {
+			return { x: this.x, y: this.y, z: this.z, w: this.w };
+		}
+	}
+	class DOMPoint extends DOMPointReadOnly {
+		get x() { return this._p[0]; }
+		set x(v) { this._p[0] = +v; }
+		get y() { return this._p[1]; }
+		set y(v) { this._p[1] = +v; }
+		get z() { return this._p[2]; }
+		set z(v) { this._p[2] = +v; }
+		get w() { return this._p[3]; }
+		set w(v) { this._p[3] = +v; }
+	}
+	g.DOMPointReadOnly ??= DOMPointReadOnly;
+	g.DOMPoint ??= DOMPoint;
+
+	// ---------------------------------------------------------------- FileReader
+	class FileReader extends g.EventTarget {
+		static EMPTY = 0;
+		static LOADING = 1;
+		static DONE = 2;
+		EMPTY = 0;
+		LOADING = 1;
+		DONE = 2;
+		constructor() {
+			super();
+			this.readyState = 0;
+			this.result = null;
+			this.error = null;
+			this.onloadstart = null;
+			this.onprogress = null;
+			this.onload = null;
+			this.onabort = null;
+			this.onerror = null;
+			this.onloadend = null;
+			this._aborted = false;
+			this._seq = 0;
+		}
+		_fire(type, loaded = 0, total = 0) {
+			const ev = new g.Event(type);
+			Object.defineProperties(ev, {
+				loaded: { value: loaded, enumerable: true },
+				total: { value: total, enumerable: true },
+				lengthComputable: { value: total > 0, enumerable: true },
+			});
+			this[`on${type}`]?.(ev);
+			this.dispatchEvent(ev);
+		}
+		_read(blob, mode, encoding) {
+			if (this.readyState === 1) throw new g.DOMException("The object is already busy reading Blobs.", "InvalidStateError");
+			if (!blob || typeof blob.arrayBuffer !== "function") throw new TypeError("Failed to execute read on 'FileReader': parameter 1 is not of type 'Blob'.");
+			const seq = ++this._seq;
+			this._aborted = false;
+			this.readyState = 1;
+			this.result = null;
+			this.error = null;
+			Promise.resolve()
+				.then(async () => {
+					if (this._aborted || seq !== this._seq) return;
+					const total = Number(blob.size) || 0;
+					this._fire("loadstart", 0, total);
+					const buf = await blob.arrayBuffer();
+					if (this._aborted || seq !== this._seq) return;
+					const bytes = new Uint8Array(buf);
+					if (mode === "arrayBuffer") this.result = buf;
+					else if (mode === "text") this.result = new g.TextDecoder(encoding || "utf-8").decode(bytes);
+					else if (mode === "dataURL") {
+						const mime = blob.type || "application/octet-stream";
+						this.result = `data:${mime};base64,${lunaInternal.b64enc(bytes)}`;
+					} else if (mode === "binaryString") {
+						let s = "";
+						for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+						this.result = s;
+					}
+					this.readyState = 2;
+					this._fire("progress", bytes.byteLength, total || bytes.byteLength);
+					this._fire("load", bytes.byteLength, total || bytes.byteLength);
+					this._fire("loadend", bytes.byteLength, total || bytes.byteLength);
+				})
+				.catch((err) => {
+					if (this._aborted || seq !== this._seq) return;
+					this.error = err instanceof g.DOMException ? err : new g.DOMException(String(err?.message ?? err), "NotReadableError");
+					this.readyState = 2;
+					this._fire("error");
+					this._fire("loadend");
+				});
+		}
+		readAsArrayBuffer(blob) {
+			this._read(blob, "arrayBuffer");
+		}
+		readAsText(blob, encoding = "utf-8") {
+			this._read(blob, "text", encoding);
+		}
+		readAsDataURL(blob) {
+			this._read(blob, "dataURL");
+		}
+		readAsBinaryString(blob) {
+			this._read(blob, "binaryString");
+		}
+		abort() {
+			if (this.readyState !== 1) return;
+			this._aborted = true;
+			this._seq++;
+			this.readyState = 2;
+			this.result = null;
+			this._fire("abort");
+			this._fire("loadend");
+		}
+	}
+	g.FileReader ??= FileReader;
+
+	// ---------------------------------------------------------------- IDBKeyRange
+	class IDBKeyRange {
+		constructor(lower, upper, lowerOpen = false, upperOpen = false) {
+			this.lower = lower;
+			this.upper = upper;
+			this.lowerOpen = !!lowerOpen;
+			this.upperOpen = !!upperOpen;
+		}
+		static only(value) {
+			return new IDBKeyRange(value, value, false, false);
+		}
+		static lowerBound(lower, open = false) {
+			return new IDBKeyRange(lower, undefined, open, false);
+		}
+		static upperBound(upper, open = false) {
+			return new IDBKeyRange(undefined, upper, false, open);
+		}
+		static bound(lower, upper, lowerOpen = false, upperOpen = false) {
+			return new IDBKeyRange(lower, upper, lowerOpen, upperOpen);
+		}
+		includes(key) {
+			if (typeof lunaInternal.idbInRange === "function") return lunaInternal.idbInRange(key, this);
+			return true;
+		}
+	}
+	g.IDBKeyRange ??= IDBKeyRange;
 
 	// WebAssembly: js/wasm.js (on src/luna/wasm.rs).
 

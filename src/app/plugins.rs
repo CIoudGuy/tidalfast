@@ -78,22 +78,61 @@ fn cached_route_payload(
 
 /// Whether `raw` points at TidaLuna's `settings/store` route.
 pub(super) fn is_luna_store_path(raw: &str) -> bool {
+    luna_route_path(raw).is_some_and(|p| p.eq_ignore_ascii_case("settings/store"))
+}
+
+/// Whether `raw` points at TidaLuna's `settings/plugins` route.
+pub(super) fn is_luna_plugins_path(raw: &str) -> bool {
+    luna_route_path(raw).is_some_and(|p| p.eq_ignore_ascii_case("settings/plugins"))
+}
+
+/// Whether `raw` points at TidaLuna's `settings` route.
+pub(super) fn is_luna_settings_path(raw: &str) -> bool {
+    luna_route_path(raw).is_some_and(|p| p.eq_ignore_ascii_case("settings"))
+}
+
+fn luna_route_path(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    let Some(rest) = trimmed
+    let rest = trimmed
         .get(..11)
         .filter(|scheme| scheme.eq_ignore_ascii_case("tidaluna://"))
-        .map(|_| &trimmed[11..])
-    else {
+        .map(|_| &trimmed[11..])?;
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    Some(path.trim_matches('/'))
+}
+
+/// Whether an HTTPS `installFromURL` target points at a TidaLuna store
+/// (`.../store.json` or a store base URL) rather than a single plugin module.
+pub(super) fn is_store_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
         return false;
     };
-    let path = rest.split(['?', '#']).next().unwrap_or_default();
-    path.trim_matches('/')
-        .eq_ignore_ascii_case("settings/store")
+    let path = parsed.path();
+    let lower = path.to_ascii_lowercase();
+    if lower == "/store.json" || lower.ends_with("/store.json") {
+        return true;
+    }
+    if lower.ends_with(".mjs")
+        || lower.ends_with(".mjs.map")
+        || lower.ends_with(".js")
+        || lower.ends_with(".cjs")
+        || lower.ends_with(".json")
+        || lower.ends_with(".css")
+    {
+        return false;
+    }
+    let trimmed = lower.trim_end_matches('/');
+    path == "/"
+        || path.ends_with('/')
+        || trimmed.ends_with("/store")
+        || trimmed.ends_with("/stores")
+        || trimmed.ends_with("-store")
+        || trimmed.ends_with("_store")
 }
 
 /// Parses a TidaLuna store install deep link
 /// (`tidaluna://settings/store?installFromURL=<https-url>`), returning the
-/// validated HTTPS plugin URL to show in a confirmation prompt. Bare
+/// validated HTTPS plugin or store URL to show in a confirmation prompt. Bare
 /// `tidaluna://settings/store` links without an `installFromURL` query key
 /// return `false` so they are not rejected as malformed install requests.
 pub(super) fn is_luna_store_install_link(raw: &str) -> bool {
@@ -146,7 +185,12 @@ pub(super) fn parse_luna_store_install_url(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(crate::luna::normalize_plugin_url(parsed.as_str()))
+    let lower_path = parsed.path().to_ascii_lowercase();
+    if lower_path == "/store.json" || lower_path.ends_with("/store.json") {
+        Some(parsed.as_str().to_string())
+    } else {
+        Some(crate::luna::normalize_plugin_url(parsed.as_str()))
+    }
 }
 
 /// Per-frame cache keeping `luna_sync` allocation-free when nothing changed.
@@ -154,6 +198,16 @@ pub(super) fn parse_luna_store_install_url(raw: &str) -> Option<String> {
 pub(super) struct LunaSyncCache {
     /// Fingerprint of the last snapshot handed to `host.replace_snapshot`.
     pub(super) snapshot_sig: Option<u64>,
+    /// Plugin-controlled `player.forceVolume` override.
+    pub(super) force_volume: bool,
+    /// Cached `favorites.playlists` ids, rebuilt only when `favorites_print` changes.
+    pub(super) favorite_playlists: Vec<String>,
+    /// Last synced `(tidal_quality, normalisation, autoplay, allow_explicit, force_volume, locale)`.
+    pub(super) settings_synced: Option<(String, bool, bool, bool, bool, &'static str)>,
+    /// Last synced `(entity_kind, entity_id, fingerprint)` for active content records.
+    pub(super) active_content_synced: Option<(u8, String, u64)>,
+    /// Last synced `(playlist_id, fingerprint)` for the currently playing playlist context.
+    pub(super) playing_playlist_synced: Option<(String, u64)>,
 }
 
 /// How long after the user's queue edit the rows it makes are taken for it.
@@ -471,27 +525,12 @@ impl App {
                             });
                         }
                     }
-                    if let (
-                        Action::AddToPlaylist {
-                            playlist_id, items, ..
-                        },
-                        Some(luna),
-                    ) = (&action, &self.plugins.luna)
-                    {
-                        luna.event(LunaEvent::Action {
-                            kind: "content/ADD_MEDIA_ITEMS_TO_PLAYLIST_SUCCESS".into(),
-                            payload: json!({
-                                "playlistUUID": playlist_id,
-                                "mediaItemIdsToAdd": items
-                                    .iter()
-                                    .filter_map(|i| tidal_id(i.uri(), "track"))
-                                    .map(|id| id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n)))
-                                    .collect::<Vec<_>>(),
-                            }),
-                        });
-                    }
                     // An add as TIDAL's saga sends it: the add's own action
                     // before the queue changes, the success after.
+                    // (`content/ADD_MEDIA_ITEMS_TO_PLAYLIST_SUCCESS`/`_FAIL`
+                    // and `etag/SET_PLAYLIST_ETAG` are emitted on real backend
+                    // completion in `notify_luna_playlist_items_changed` so
+                    // both UI and plugin-originated writes report truth.)
                     let added = self.plugins.luna.is_some().then(|| {
                         let list = match &action {
                             Action::PlayNextContext { uri, .. } => {
@@ -677,9 +716,18 @@ impl App {
             .collect()
     }
 
+    /// Number of played history items preceding the current track in the
+    /// Luna play queue (`playQueue.currentIndex`).
+    fn luna_history_len(&self) -> usize {
+        self.queue_history
+            .iter()
+            .filter(|t| media_id_kind(&t.uri).is_some())
+            .count()
+    }
+
     /// The item `(id, kind)` pairs of [`Self::luna_queue`]'s rows in order,
-    /// read from the app's queue without making anything: a pass compares them
-    /// with the rows plugins have.
+    /// read from the app's queue without making anything: played history,
+    /// then the playing item, then Next up.
     fn luna_queue_ids<'a>(
         &'a self,
         playing_uri: Option<&'a str>,
@@ -697,11 +745,16 @@ impl App {
             })
             .into_iter()
             .flatten();
+        let history = playing_uri
+            .is_some()
+            .then(|| self.queue_history.iter().map(|t| t.uri.as_str()))
+            .into_iter()
+            .flatten();
         let next_up = loaded
             .into_iter()
             .flat_map(|q| q.queue.iter().map(PlayableItem::uri));
-        playing_uri
-            .into_iter()
+        history
+            .chain(playing_uri)
             .chain(next_up)
             .chain(resumed)
             .filter_map(|uri| media_id_kind(uri))
@@ -767,18 +820,19 @@ impl App {
                 && was.is_empty()
                 && self.queue.get().is_none_or(|q| q.queue.is_empty())
                 && self.resume_only();
+            let cur_idx = self.luna_history_len();
             // Nor are the rows between that song being started and its queue
-            // loading: the song alone, for as long as it takes to load.
+            // loading: history + the song alone, for as long as it takes to load.
             let unloaded = now.is_some()
                 && !matches!(self.queue, Loadable::Loaded(_))
-                && was.len() > 1
-                && rows.len() == 1
-                && same_ids(&was[..1], &rows);
+                && was.len() > cur_idx + 1
+                && rows.len() == cur_idx + 1
+                && same_ids(&was[..cur_idx + 1], &rows);
             // Nor is the queue the user's own edit made: plugins heard
             // TIDAL's action for it (ADD_*, REMOVE_ELEMENT, MOVE_TRACK,
             // CLEAR_*), which TIDAL does not follow with a RESET. The song
-            // playing stays the same one; another head is something else
-            // (a remote play, a loaded queue) and is announced.
+            // playing stays the same one; another playing track is something
+            // else (a remote play, a loaded queue) and is announced.
             let edited = self
                 .plugins
                 .seen
@@ -786,7 +840,7 @@ impl App {
                 .take_if(|at| at.elapsed() < QUEUE_EDIT_WINDOW)
                 .is_some()
                 && now.is_some()
-                && was.first().map(|row| &row.id) == rows.first().map(|row| &row.id);
+                && was.get(cur_idx).map(|row| &row.id) == rows.get(cur_idx).map(|row| &row.id);
             let told = self.plugins.seen.queue == Some(self.plugins.seen.queue_made);
             self.plugins.seen.queue_rows = Arc::new(rows);
             self.plugins.seen.queue_made += 1;
@@ -804,6 +858,7 @@ impl App {
         let print = self.favorites_print();
         if self.plugins.seen.favorites_key != Some(print) {
             self.plugins.seen.favorite_lists = self.luna_favorites().map(Arc::new);
+            self.luna_sync_cache.favorite_playlists = self.luna_favorite_playlists();
             self.plugins
                 .host
                 .set_favorite_videos(self.luna_favorite_videos());
@@ -863,6 +918,27 @@ impl App {
         ]
     }
 
+    /// Favourite playlist UUIDs from the library list plus local saved flags.
+    fn luna_favorite_playlists(&self) -> Vec<String> {
+        let mut playlists: std::collections::BTreeSet<String> = self
+            .library
+            .playlists
+            .get()
+            .into_iter()
+            .flat_map(|list| list.iter().map(|p| p.id.clone()))
+            .collect();
+        for (uri, saved) in &self.saved {
+            if let Some(id) = tidal_id(uri, "playlist") {
+                if *saved {
+                    playlists.insert(id);
+                } else {
+                    playlists.remove(&id);
+                }
+            }
+        }
+        playlists.into_iter().filter(|id| !id.is_empty()).collect()
+    }
+
     /// Favourite video ids from the library list plus local saved flags.
     fn luna_favorite_videos(&self) -> Vec<String> {
         let mut videos: std::collections::BTreeSet<String> = self
@@ -917,6 +993,14 @@ impl App {
             artists[artists.len() - 1].id.hash(&mut h);
         }
         self.library.videos.revision.hash(&mut h);
+        self.library.playlists_generation.hash(&mut h);
+        if let Some(playlists) = self.library.playlists.get() {
+            playlists.len().hash(&mut h);
+            if let (Some(first), Some(last)) = (playlists.first(), playlists.last()) {
+                first.id.hash(&mut h);
+                last.id.hash(&mut h);
+            }
+        }
         let videos = &self.library.videos.items;
         videos.len().hash(&mut h);
         if videos.len() <= 8 {
@@ -939,13 +1023,20 @@ impl App {
     /// of order, so the sum jumps between the queue as it was and as it is.
     fn luna_queue_items(&self, queue: &[QueueEntry]) -> std::collections::BTreeMap<String, Value> {
         let rows: HashMap<(String, &'static str), &Track> = self
-            .queue
-            .get()
-            .into_iter()
-            .flat_map(|q| q.queue.iter())
-            .filter_map(|item| {
-                let PlayableItem::Track(track) = item;
-                media_id_kind(&track.uri).map(|(id, kind)| ((id.to_string(), kind), track.as_ref()))
+            .queue_history
+            .iter()
+            .chain(
+                self.queue
+                    .get()
+                    .into_iter()
+                    .flat_map(|q| q.queue.iter())
+                    .map(|item| {
+                        let PlayableItem::Track(track) = item;
+                        track.as_ref()
+                    }),
+            )
+            .filter_map(|track| {
+                media_id_kind(&track.uri).map(|(id, kind)| ((id.to_string(), kind), track))
             })
             .collect();
         queue
@@ -971,8 +1062,129 @@ impl App {
         self.plugins.gate_cleared = false;
     }
 
+    /// Resolve a human-readable theme display name and author for `url`,
+    /// preferring explicit CSS manifest metadata, then the curated catalogue
+    /// (`store_index::snapshot`), then installed Luna snapshot metadata, and
+    /// falling back to `themes::name_from_url` only for unknown URLs.
+    fn resolve_theme_display_name(
+        &self,
+        url: &str,
+        manifest_name: Option<String>,
+        manifest_author: Option<String>,
+    ) -> (String, Option<String>) {
+        let clean = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let mut name = clean(manifest_name);
+        let mut author = clean(manifest_author);
+        let id = crate::luna::themes::identity(url);
+        if name.is_none() || author.is_none() {
+            let index = crate::plugins::store_index::snapshot(&self.dirs.luna_dir());
+            if let Some(ct) = index
+                .themes
+                .iter()
+                .find(|t| crate::luna::themes::identity(&t.url) == id)
+            {
+                if name.is_none() && !ct.name.trim().is_empty() {
+                    name = Some(ct.name.trim().to_string());
+                }
+                if author.is_none() && !ct.author.trim().is_empty() {
+                    author = Some(ct.author.trim().to_string());
+                }
+            }
+        }
+        if (name.is_none() || author.is_none())
+            && let Some(luna) = self.plugins.luna.as_ref()
+        {
+            let snap = luna.snapshot();
+            if let Some(t) = snap
+                .themes
+                .iter()
+                .find(|t| crate::luna::themes::identity(&t.url) == id)
+            {
+                if name.is_none() {
+                    name = clean(t.name.clone());
+                }
+                if author.is_none() {
+                    author = clean(t.author.clone());
+                }
+            }
+        }
+        let (fallback_name, fallback_author) = crate::luna::themes::name_from_url(url);
+        (name.unwrap_or(fallback_name), author.or(fallback_author))
+    }
+
+    /// Consume any pending startup legacy-theme migration or fetched native
+    /// theme import, respecting `user_initiated` so background fetches never
+    /// overwrite an explicitly selected `settings.native_theme`.
+    fn process_native_theme_migrations(&mut self, ctx: &egui::Context, luna_snapshot_ready: bool) {
+        if !luna_snapshot_ready {
+            return;
+        }
+        if !self.legacy_theme_migrated && crate::luna::themes::cache_synced() {
+            self.legacy_theme_migrated = true;
+            if let Some(legacy) = crate::luna::themes::first_enabled_cached_theme() {
+                if self.settings.native_theme.is_none() {
+                    let (name, author) =
+                        self.resolve_theme_display_name(&legacy.url, legacy.name, legacy.author);
+                    self.apply(
+                        Action::ImportCssTheme {
+                            id: None,
+                            name,
+                            author,
+                            source_url: Some(legacy.url),
+                            css: legacy.css,
+                            activate: true,
+                        },
+                        ctx,
+                    );
+                }
+                if let Some(luna) = self.plugins.luna.clone() {
+                    luna.disable_themes();
+                }
+            }
+        }
+        if let Some(pending) = crate::luna::themes::take_pending_native_import() {
+            if pending.user_initiated || self.settings.native_theme.is_none() {
+                let (name, author) =
+                    self.resolve_theme_display_name(&pending.url, pending.name, pending.author);
+                self.apply(
+                    Action::ImportCssTheme {
+                        id: None,
+                        name,
+                        author,
+                        source_url: Some(pending.url),
+                        css: pending.css,
+                        activate: true,
+                    },
+                    ctx,
+                );
+            }
+            if let Some(luna) = self.plugins.luna.clone() {
+                luna.disable_themes();
+            }
+        }
+    }
+
     /// The plugins' work for this frame.
     pub(super) fn plugins_tick(&mut self, ctx: &egui::Context) {
+        // Emergency theme reset shortcut (Ctrl+Shift+T / Cmd+Shift+T): works
+        // regardless of whether TidaLuna plugins are enabled, immediately
+        // restoring stock Default in 1 frame with zero reveal flash and wiping
+        // any stray `<style data-luna-theme>` tags.
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::T)
+                || i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::T,
+                )
+        }) {
+            let prev_reveal = self.reveal_theme_changes;
+            self.reveal_theme_changes = false;
+            self.apply(Action::SetNativeTheme(None), ctx);
+            self.reveal_theme_changes = prev_reveal;
+            if let Some(luna) = self.plugins.luna.clone() {
+                luna.disable_themes();
+            }
+        }
         // Luna on or off follows the master switch.
         let wanted = (self.settings.plugins.luna_enabled && !self.offline) || demo_luna().is_some();
         // In TIDAL plugins load after the sign-in: they read the account
@@ -1008,6 +1220,7 @@ impl App {
                 .host
                 .sync_track_ended_baseline(self.local.track_ended_seq);
             self.luna_sync_cache.snapshot_sig = None;
+            crate::luna::themes::set_native_theme_mode(true);
             self.plugins.start_luna(self.dirs.luna_dir());
             if let (Some(luna), Some(urls)) = (&self.plugins.luna, demo_luna()) {
                 // Installed ones load from disk; installing again would reload them.
@@ -1032,6 +1245,8 @@ impl App {
         } else if !wanted && self.plugins.luna.is_some() {
             self.plugins.stop_luna();
             self.luna_sync_cache.snapshot_sig = None;
+            self.legacy_theme_migrated = false;
+            crate::luna::themes::clear_cached_themes();
         }
         // The demo's themes (at start, and a dev script's `theme` control).
         #[cfg(any(test, feature = "demo"))]
@@ -1112,6 +1327,12 @@ impl App {
                 self.demo_luna_dump();
             }
         }
+        let luna_snapshot_ready = self
+            .plugins
+            .luna
+            .as_ref()
+            .is_some_and(|l| l.snapshot_version() > 0);
+        self.process_native_theme_migrations(ctx, luna_snapshot_ready);
     }
 
     /// Tell plugins when the window is hidden (minimized, closed to the tray)
@@ -1150,7 +1371,7 @@ impl App {
 
     /// Luna's background work the user should hear about, and its
     /// emergency theme shortcut (Ctrl+Shift+T turns every theme off).
-    fn luna_background(&mut self, ctx: &egui::Context) {
+    fn luna_background(&mut self, _ctx: &egui::Context) {
         let Some(luna) = self.plugins.luna.clone() else {
             return;
         };
@@ -1160,9 +1381,6 @@ impl App {
                 .replace("{name}", &u.name)
                 .replace("{version}", u.version.as_deref().unwrap_or("a new build"));
             self.toast(text);
-        }
-        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::T)) {
-            luna.disable_themes();
         }
     }
 
@@ -1241,6 +1459,7 @@ impl App {
             favorite_tracks,
             favorite_albums,
             favorite_artists,
+            favorite_playlists: self.luna_sync_cache.favorite_playlists.clone(),
             // The queue's songs, for `content.mediaItems` (empty while
             // nothing plays, as the queue is).
             known_items: Arc::clone(&seen.items),
@@ -1281,7 +1500,7 @@ impl App {
         snap.shuffle = now.shuffle;
         snap.repeat = luna_repeat(now.repeat);
         if media_id_kind(&now.uri).is_some() {
-            snap.current_index = Some(0);
+            snap.current_index = Some(self.luna_history_len());
         }
         snap.queue = Arc::clone(&self.plugins.seen.queue_rows);
         // On this computer's queue a plugin takes out any row (the songs the
@@ -1394,6 +1613,19 @@ impl App {
             .hash(&mut h);
         self.settings.bit_perfect.hash(&mut h);
         self.settings.quality().hash(&mut h);
+        self.settings.tidal_quality.hash(&mut h);
+        self.settings.normalisation.hash(&mut h);
+        self.settings.autoplay.hash(&mut h);
+        self.settings.allow_explicit.hash(&mut h);
+        self.luna_sync_cache.force_volume.hash(&mut h);
+        self.locale.tag().hash(&mut h);
+        self.queue_history.len().hash(&mut h);
+        self.queue_history
+            .last()
+            .map(|t| t.uri.as_str())
+            .hash(&mut h);
+        self.active_content_fingerprint().hash(&mut h);
+        self.playing_playlist_fingerprint().hash(&mut h);
         self.plugins.seen.queue_made.hash(&mut h);
         self.plugins.seen.items_key.hash(&mut h);
         self.plugins.seen.favorites_key.hash(&mut h);
@@ -1712,10 +1944,6 @@ impl App {
                     kind: "view/FULLSCREEN_ALLOWED".into(),
                     payload: json!(true),
                 });
-                events.push(LunaEvent::Action {
-                    kind: "locale/BUNDLE_SWITCH_SUCCESS".into(),
-                    payload: json!({ "bundleName": "en" }),
-                });
             }
             if seen.fullscreen.is_some() || window.fullscreen {
                 events.push(LunaEvent::Action {
@@ -1748,6 +1976,68 @@ impl App {
             }
             seen.exclusive = snap.exclusive_mode;
         }
+        // Keep Redux `settings.*`, `player.forceVolume`, and `locale` aligned
+        // with real Tidalfast settings on startup and whenever they change.
+        let settings_now = (
+            self.settings.tidal_quality.as_str(),
+            self.settings.normalisation,
+            self.settings.autoplay,
+            self.settings.allow_explicit,
+            self.luna_sync_cache.force_volume,
+            self.locale.tag(),
+        );
+        let prev_settings = self.luna_sync_cache.settings_synced.as_ref();
+        if prev_settings.is_none_or(|p| (p.0.as_str(), p.1, p.2, p.3, p.4, p.5) != settings_now) {
+            if prev_settings.is_none_or(|p| p.0 != self.settings.tidal_quality) {
+                events.push(LunaEvent::Action {
+                    kind: "settings/SET_STREAMING_QUALITY".into(),
+                    payload: json!({ "quality": self.settings.tidal_quality }),
+                });
+            }
+            if prev_settings.is_none_or(|p| p.1 != self.settings.normalisation) {
+                events.push(LunaEvent::Action {
+                    kind: "settings/SET_AUDIO_NORMALIZATION".into(),
+                    payload: json!(if self.settings.normalisation {
+                        "ALBUM"
+                    } else {
+                        "NONE"
+                    }),
+                });
+            }
+            if prev_settings.is_none_or(|p| p.2 != self.settings.autoplay) {
+                events.push(LunaEvent::Action {
+                    kind: "settings/SET_AUTOPLAY".into(),
+                    payload: json!({ "autoPlay": self.settings.autoplay }),
+                });
+            }
+            if prev_settings.is_none_or(|p| p.3 != self.settings.allow_explicit) {
+                events.push(LunaEvent::Action {
+                    kind: "settings/SET_EXPLICIT_CONTENT_TOGGLE".into(),
+                    payload: json!({ "isEnabled": self.settings.allow_explicit }),
+                });
+            }
+            if prev_settings.is_none_or(|p| p.4 != self.luna_sync_cache.force_volume) {
+                events.push(LunaEvent::Action {
+                    kind: "player/SET_FORCE_VOLUME".into(),
+                    payload: json!({ "on": self.luna_sync_cache.force_volume }),
+                });
+            }
+            if prev_settings.is_none_or(|p| p.5 != self.locale.tag()) {
+                events.push(LunaEvent::Action {
+                    kind: "locale/BUNDLE_SWITCH_SUCCESS".into(),
+                    payload: json!({ "bundleName": self.locale.tag().to_ascii_lowercase() }),
+                });
+            }
+            self.luna_sync_cache.settings_synced = Some((
+                self.settings.tidal_quality.clone(),
+                self.settings.normalisation,
+                self.settings.autoplay,
+                self.settings.allow_explicit,
+                self.luna_sync_cache.force_volume,
+                self.locale.tag(),
+            ));
+        }
+        self.push_content_metadata_events(&mut events);
         #[cfg(test)]
         SNAPSHOT_REPLACES.with(|n| n.set(n.get() + 1));
         self.plugins.host.replace_snapshot(snap);
@@ -1799,10 +2089,25 @@ impl App {
         let Some(url) = self.pending_plugin_install_confirm.clone() else {
             return;
         };
+        let is_store = is_store_url(&url);
         let fill = self.palette.overlay;
         let palette = crate::ui::dialogs::overlay_palette(&self.palette, fill);
         let locale = self.locale;
-        let title = gettext(locale, "Install plugin?");
+        let title: std::borrow::Cow<'_, str> = if is_store {
+            "Add plugin store?".into()
+        } else {
+            gettext(locale, "Install plugin?")
+        };
+        let prompt_body: std::borrow::Cow<'_, str> = if is_store {
+            "A link asked to add a TidaLuna plugin store from:".into()
+        } else {
+            gettext(locale, "A link asked to install a TidaLuna plugin from:")
+        };
+        let confirm_label: std::borrow::Cow<'_, str> = if is_store {
+            "Add store".into()
+        } else {
+            gettext(locale, "Install")
+        };
         let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let mut confirm = false;
         let frame = egui::Frame::new()
@@ -1831,12 +2136,9 @@ impl App {
                 ui.add_space(8.0);
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(gettext(
-                            locale,
-                            "A link asked to install a TidaLuna plugin from:",
-                        ))
-                        .font(theme::regular(14.0))
-                        .color(palette.secondary),
+                        egui::RichText::new(prompt_body.as_ref())
+                            .font(theme::regular(14.0))
+                            .color(palette.secondary),
                     )
                     .wrap()
                     .selectable(false),
@@ -1856,7 +2158,7 @@ impl App {
                         let ready = self.plugins.luna.is_some();
                         if ui
                             .add_enabled_ui(ready, |ui| {
-                                theme::pill_button(ui, &palette, &gettext(locale, "Install"), true)
+                                theme::pill_button(ui, &palette, confirm_label.as_ref(), true)
                             })
                             .inner
                             .clicked()
@@ -1879,7 +2181,11 @@ impl App {
             });
         if confirm {
             if let Some(luna) = self.plugins.luna.as_ref() {
-                luna.install(&url);
+                if is_store {
+                    luna.add_store(&url);
+                } else {
+                    luna.install(&url);
+                }
                 self.pending_plugin_install_confirm = None;
             }
         } else if close {
@@ -1914,6 +2220,48 @@ impl App {
                     track_uri(&id)
                 };
                 self.backend.player(PlayerCommand::PreloadTrack(uri));
+            }
+            HostRequest::Command(HostCommand::CloseContextMenu) => {
+                egui::Popup::close_all(ctx);
+                self.luna_menu = None;
+                ctx.request_repaint();
+            }
+            HostRequest::Command(HostCommand::ToggleNowPlayingFullscreen) => {
+                if self.lyrics_fullscreen.is_some() {
+                    self.apply_cleared(Action::SetLyricsFullscreen(false), ctx);
+                } else {
+                    self.now_playing_view = true;
+                    self.apply_cleared(Action::SetLyricsFullscreen(true), ctx);
+                }
+                ctx.request_repaint();
+            }
+            HostRequest::Command(HostCommand::SetAutoplay(on)) => {
+                if self.settings.autoplay != on {
+                    self.settings.autoplay = on;
+                    self.apply_cleared(Action::SettingsChanged, ctx);
+                }
+            }
+            HostRequest::Command(HostCommand::SetNormalization(on)) => {
+                if self.settings.normalisation != on {
+                    self.settings.normalisation = on;
+                    self.apply_cleared(Action::SettingsChanged, ctx);
+                    self.apply_cleared(Action::RestartEngine, ctx);
+                }
+            }
+            HostRequest::Command(HostCommand::SetExplicit(on)) => {
+                if self.settings.allow_explicit != on {
+                    self.settings.allow_explicit = on;
+                    self.apply_cleared(Action::SettingsChanged, ctx);
+                }
+            }
+            HostRequest::Command(HostCommand::SetForceVolume(on)) => {
+                if self.luna_sync_cache.force_volume != on {
+                    self.luna_sync_cache.force_volume = on;
+                    if on {
+                        self.apply_cleared(Action::SetVolume(100), ctx);
+                    }
+                    ctx.request_repaint();
+                }
             }
             HostRequest::Command(HostCommand::SetExclusiveMode(on)) => {
                 // As the Bit-perfect switch in Settings does: the setting,
@@ -2302,28 +2650,291 @@ impl App {
             .or_else(|| crate::luna::plugin_track(id))
     }
 
-    /// The row a plugin's song takes (queued, or added to a playlist):
+    /// Emits `etag/SET_PLAYLIST_ETAG` and
+    /// `content/ADD_MEDIA_ITEMS_TO_PLAYLIST_SUCCESS` / `_FAIL` when a backend
+    /// playlist write completes (covering both UI and plugin-originated adds).
+    pub(super) fn notify_luna_playlist_items_changed(
+        &self,
+        playlist_id: &str,
+        added_ids: Option<Vec<String>>,
+        result: Result<Option<&str>, &str>,
+    ) {
+        let Some(luna) = self.plugins.luna.as_ref() else {
+            return;
+        };
+        let to_json_ids = |ids: &[String]| -> Vec<Value> {
+            ids.iter()
+                .map(|id| id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n)))
+                .collect()
+        };
+        match result {
+            Ok(etag) => {
+                if let Some(etag) = etag.filter(|s| !s.is_empty()) {
+                    luna.event(LunaEvent::Action {
+                        kind: "etag/SET_PLAYLIST_ETAG".into(),
+                        payload: json!({
+                            "playlistUUID": playlist_id,
+                            "etag": etag,
+                        }),
+                    });
+                }
+                if let Some(ids) = added_ids {
+                    luna.event(LunaEvent::Action {
+                        kind: "content/ADD_MEDIA_ITEMS_TO_PLAYLIST_SUCCESS".into(),
+                        payload: json!({
+                            "playlistUUID": playlist_id,
+                            "mediaItemIdsToAdd": to_json_ids(&ids),
+                            "etag": etag,
+                        }),
+                    });
+                }
+            }
+            Err(error) => {
+                if let Some(ids) = added_ids {
+                    luna.event(LunaEvent::Action {
+                        kind: "content/ADD_MEDIA_ITEMS_TO_PLAYLIST_FAIL".into(),
+                        payload: json!({
+                            "playlistUUID": playlist_id,
+                            "mediaItemIdsToAdd": to_json_ids(&ids),
+                            "error": error,
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
+    fn active_content_fingerprint(&self) -> (u8, u64) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        match self.page() {
+            Page::Playlist(id) => {
+                if let Some(pl) = self.known_playlist(id) {
+                    pl.id.hash(&mut h);
+                    pl.name.hash(&mut h);
+                    pl.public.hash(&mut h);
+                    pl.snapshot_id.hash(&mut h);
+                    pl.track_total().hash(&mut h);
+                    return (1, h.finish());
+                }
+            }
+            Page::Album(id) => {
+                if let Some(alb) = self.album_pages.get(id).and_then(|p| p.album.get()) {
+                    alb.id.hash(&mut h);
+                    alb.name.hash(&mut h);
+                    alb.total_tracks.hash(&mut h);
+                    alb.release_date.hash(&mut h);
+                    return (2, h.finish());
+                }
+            }
+            Page::Mix(id) => {
+                if let Some(mix) = self.mix_pages.get(id).and_then(|p| p.mix.get()) {
+                    mix.id.hash(&mut h);
+                    mix.name.hash(&mut h);
+                    mix.subtitle.hash(&mut h);
+                    return (3, h.finish());
+                }
+            }
+            _ => {}
+        }
+        (0, 0)
+    }
+
+    fn playing_playlist_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let Some(uri) = self.playing_context_uri() else {
+            return 0;
+        };
+        let Some(id) = tidal_id_str(&uri, "playlist") else {
+            return 0;
+        };
+        let Some(pl) = self.known_playlist(id) else {
+            return 0;
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        pl.id.hash(&mut h);
+        pl.name.hash(&mut h);
+        pl.public.hash(&mut h);
+        pl.snapshot_id.hash(&mut h);
+        pl.track_total().hash(&mut h);
+        h.finish()
+    }
+
+    fn push_content_metadata_events(&mut self, events: &mut Vec<LunaEvent>) {
+        let (kind, fp) = self.active_content_fingerprint();
+        match (kind, self.page().clone()) {
+            (1, Page::Playlist(id))
+                if self
+                    .luna_sync_cache
+                    .active_content_synced
+                    .as_ref()
+                    .is_none_or(|(k, prev_id, prev_fp)| {
+                        *k != 1 || prev_id != &id || *prev_fp != fp
+                    }) =>
+            {
+                if let Some(pl) = self.known_playlist(&id) {
+                    push_playlist_metadata_events(pl, events);
+                    self.luna_sync_cache.active_content_synced = Some((1, id, fp));
+                }
+            }
+            (2, Page::Album(id))
+                if self
+                    .luna_sync_cache
+                    .active_content_synced
+                    .as_ref()
+                    .is_none_or(|(k, prev_id, prev_fp)| {
+                        *k != 2 || prev_id != &id || *prev_fp != fp
+                    }) =>
+            {
+                if let Some(alb) = self.album_pages.get(&id).and_then(|p| p.album.get()) {
+                    let album_id = alb
+                        .id
+                        .parse::<u64>()
+                        .map_or_else(|_| json!(alb.id), |n| json!(n));
+                    events.push(LunaEvent::Action {
+                        kind: "content/LOAD_ALBUM_SUCCESS".into(),
+                        payload: json!({
+                            "album": {
+                                "id": album_id,
+                                "title": alb.name,
+                                "numberOfTracks": alb.total_tracks.unwrap_or(0),
+                                "releaseDate": alb.release_date,
+                                "audioQuality": alb.quality_tags.first(),
+                            }
+                        }),
+                    });
+                    self.luna_sync_cache.active_content_synced = Some((2, id, fp));
+                }
+            }
+            (3, Page::Mix(id))
+                if self
+                    .luna_sync_cache
+                    .active_content_synced
+                    .as_ref()
+                    .is_none_or(|(k, prev_id, prev_fp)| {
+                        *k != 3 || prev_id != &id || *prev_fp != fp
+                    }) =>
+            {
+                if let Some(mix) = self.mix_pages.get(&id).and_then(|p| p.mix.get()) {
+                    events.push(LunaEvent::Action {
+                        kind: "content/LOAD_MIX_SUCCESS".into(),
+                        payload: json!({
+                            "mix": {
+                                "id": mix.id,
+                                "title": mix.name,
+                                "subTitle": mix.subtitle,
+                                "mixType": mix.mix_type,
+                            }
+                        }),
+                    });
+                    self.luna_sync_cache.active_content_synced = Some((3, id, fp));
+                }
+            }
+            _ => {}
+        }
+        if let Some(uri) = self.playing_context_uri()
+            && let Some(id) = tidal_id(&uri, "playlist")
+        {
+            let pl_fp = self.playing_playlist_fingerprint();
+            if pl_fp != 0
+                && self
+                    .luna_sync_cache
+                    .playing_playlist_synced
+                    .as_ref()
+                    .is_none_or(|(prev_id, prev_fp)| prev_id != &id || *prev_fp != pl_fp)
+                && let Some(pl) = self.known_playlist(&id)
+            {
+                push_playlist_metadata_events(pl, events);
+                self.luna_sync_cache.playing_playlist_synced = Some((id, pl_fp));
+            }
+        }
+    }
+
+    /// Resolves `id` to `tidal:video:<id>` when known as a video in cache,
+    /// library, favorites, or the active queue; otherwise `tidal:track:<id>`.
+    fn resolve_media_uri(&self, id: &str) -> String {
+        if id.starts_with("tidal:") {
+            return id.to_string();
+        }
+        let is_video = self.track_cache.contains_key(&format!("video:{id}"))
+            || self.library.videos.items.iter().any(|v| v.id == id)
+            || self
+                .saved
+                .get(&format!("tidal:video:{id}"))
+                .copied()
+                .unwrap_or(false)
+            || self
+                .now_playing()
+                .is_some_and(|n| tidal_id_str(&n.uri, "video") == Some(id))
+            || self.queue.get().is_some_and(|q| {
+                q.queue
+                    .iter()
+                    .any(|item| tidal_id_str(item.uri(), "video") == Some(id))
+            });
+        if is_video {
+            format!("tidal:video:{id}")
+        } else {
+            track_uri(id)
+        }
+    }
+
+    /// The row a plugin's song or video takes (queued, or added to a playlist):
     /// TIDAL's row where the app holds one ([`App::known_track`]), else the
     /// fullest copy it holds ([`App::known_item`]), else its address alone,
     /// which the queue then asks TIDAL to complete.
     fn queue_item(&self, id: &str) -> PlayableItem {
-        let uri = track_uri(id);
-        let track = self
-            .known_track(id)
-            .or_else(|| self.known_item(&uri))
-            .unwrap_or_else(|| Track {
-                id: Some(id.to_string()),
-                uri: uri.clone(),
-                ..Track::default()
-            });
+        let uri = self.resolve_media_uri(id);
+        let is_video = crate::tidal_engine::video::is_video_uri(&uri);
+        let track = if is_video {
+            let bare = tidal_id_str(&uri, "video").unwrap_or(id);
+            self.track_cache
+                .get(&format!("video:{bare}"))
+                .cloned()
+                .or_else(|| self.known_item(&uri))
+                .or_else(|| {
+                    self.library
+                        .videos
+                        .items
+                        .iter()
+                        .find(|v| v.id == bare)
+                        .map(|v| Track {
+                            id: Some(v.id.clone()),
+                            uri: uri.clone(),
+                            name: v.name.clone(),
+                            artists: v.artists.clone(),
+                            duration_ms: v.duration.saturating_mul(1000),
+                            explicit: v.explicit,
+                            ..Track::default()
+                        })
+                })
+        } else {
+            self.known_track(id).or_else(|| self.known_item(&uri))
+        }
+        .unwrap_or_else(|| Track {
+            id: Some(id.to_string()),
+            uri: uri.clone(),
+            ..Track::default()
+        });
         PlayableItem::Track(track.into())
     }
 
     /// The actions that carry out a plugin's command.
     fn host_command_actions(&self, command: HostCommand) -> Vec<Action> {
         let playing = self.believed_playing();
+        let cur_index = if self.now_playing().is_some()
+            || self
+                .queue
+                .get()
+                .and_then(|q| q.currently_playing.as_ref())
+                .is_some()
+        {
+            self.luna_history_len()
+        } else {
+            0
+        };
+        let upcoming_base = cur_index + 1;
         let upcoming = |index: usize| -> Option<(usize, String)> {
-            let i = index.checked_sub(1)?;
+            let i = index.checked_sub(upcoming_base)?;
             let uri = self.queue.get()?.queue.get(i)?.uri().to_string();
             Some((i, uri))
         };
@@ -2332,6 +2943,7 @@ impl App {
             HostCommand::Pause | HostCommand::Stop if playing => vec![Action::TogglePlay],
             HostCommand::Play | HostCommand::Pause | HostCommand::Stop => Vec::new(),
             HostCommand::TogglePlayback => vec![Action::TogglePlay],
+            HostCommand::ToggleQueue => vec![Action::ToggleQueuePanel],
             HostCommand::Seek(seconds) => vec![Action::Seek((seconds.max(0.0) * 1000.0) as u32)],
             HostCommand::Next => vec![Action::Next],
             HostCommand::Previous => vec![Action::Previous],
@@ -2348,22 +2960,34 @@ impl App {
             }
             HostCommand::SetShuffle(on) => vec![Action::SetShuffle(on)],
             HostCommand::SetRepeat(mode) => vec![Action::SetRepeat(app_repeat(mode))],
-            HostCommand::MoveTo(index) => upcoming(index)
-                .map(|(i, uri)| Action::PlayFromRow {
-                    context: RowContext::Queue,
-                    uri,
-                    index: i as u32,
-                })
-                .into_iter()
-                .collect(),
+            HostCommand::MoveTo(index) => {
+                if index < cur_index {
+                    self.queue_history
+                        .iter()
+                        .filter(|t| media_id_kind(&t.uri).is_some())
+                        .nth(index)
+                        .map(|t| Action::PlayHistory(t.uri.clone()))
+                        .into_iter()
+                        .collect()
+                } else {
+                    upcoming(index)
+                        .map(|(i, uri)| Action::PlayFromRow {
+                            context: RowContext::Queue,
+                            uri,
+                            index: i as u32,
+                        })
+                        .into_iter()
+                        .collect()
+                }
+            }
             HostCommand::PlayNow(ids) if !ids.is_empty() => vec![Action::PlayUris {
-                uris: ids.iter().map(|id| track_uri(id)).collect(),
+                uris: ids.iter().map(|id| self.resolve_media_uri(id)).collect(),
                 index: 0,
             }],
             HostCommand::PlayNow(_) => Vec::new(),
             HostCommand::PlayNowFrom { ids, index } if !ids.is_empty() => {
                 vec![Action::PlayUris {
-                    uris: ids.iter().map(|id| track_uri(id)).collect(),
+                    uris: ids.iter().map(|id| self.resolve_media_uri(id)).collect(),
                     index: index.min(ids.len() - 1) as u32,
                 }]
             }
@@ -2400,6 +3024,12 @@ impl App {
             | HostCommand::Minimize
             | HostCommand::FocusWindow
             | HostCommand::CloseModal
+            | HostCommand::CloseContextMenu
+            | HostCommand::ToggleNowPlayingFullscreen
+            | HostCommand::SetAutoplay(_)
+            | HostCommand::SetNormalization(_)
+            | HostCommand::SetExplicit(_)
+            | HostCommand::SetForceVolume(_)
             | HostCommand::OpenMediaItemMenu { .. }
             | HostCommand::CloseWindow
             | HostCommand::OpenEditor { .. }
@@ -2415,23 +3045,40 @@ impl App {
                 songs: ids
                     .iter()
                     .map(|id| {
-                        let name = self.known_track(id).map(|t| t.name).unwrap_or_default();
-                        (track_uri(id), name)
+                        let uri = self.resolve_media_uri(id);
+                        let name = if crate::tidal_engine::video::is_video_uri(&uri) {
+                            self.library
+                                .videos
+                                .items
+                                .iter()
+                                .find(|v| v.id == *id)
+                                .map(|v| v.name.clone())
+                                .or_else(|| self.known_item(&uri).map(|t| t.name))
+                                .unwrap_or_default()
+                        } else {
+                            self.known_track(id).map(|t| t.name).unwrap_or_default()
+                        };
+                        (uri, name)
                     })
                     .collect(),
             }],
             HostCommand::AddAt { ids, index } => vec![Action::InsertInQueue {
                 items: ids.iter().map(|id| self.queue_item(id)).collect(),
-                position: index.saturating_sub(1),
+                position: index.saturating_sub(upcoming_base),
             }],
             HostCommand::RemoveAt(index) => upcoming(index)
                 .map(|row| Action::PluginRemoveFromQueue { rows: vec![row] })
                 .into_iter()
                 .collect(),
-            HostCommand::MoveTrack { from, to } => match (from.checked_sub(1), to.checked_sub(1)) {
-                (Some(from), Some(to)) => vec![Action::MoveInQueue { from, to }],
-                _ => Vec::new(),
-            },
+            HostCommand::MoveTrack { from, to } => {
+                match (
+                    from.checked_sub(upcoming_base),
+                    to.checked_sub(upcoming_base),
+                ) {
+                    (Some(from), Some(to)) => vec![Action::MoveInQueue { from, to }],
+                    _ => Vec::new(),
+                }
+            }
             HostCommand::ClearQueue => vec![Action::ClearQueue],
             HostCommand::AddFavorites { kind, ids }
             | HostCommand::RemoveFavorites { kind, ids }
@@ -2556,6 +3203,48 @@ impl App {
 struct PluginMediaMenu {
     item: PlayableItem,
     pos: egui::Pos2,
+}
+
+/// Pushes `content/LOAD_PLAYLIST_SUCCESS` and (when available)
+/// `etag/SET_PLAYLIST_ETAG` so plugins reading `content.playlists[uuid]`
+/// and playlist ETags see real metadata.
+fn push_playlist_metadata_events(pl: &crate::api::models::Playlist, events: &mut Vec<LunaEvent>) {
+    let public = pl.public.unwrap_or(false);
+    let sharing_level = if public { "PUBLIC" } else { "PRIVATE" };
+    let creator_id = pl
+        .owner
+        .id
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Value::from)
+        .unwrap_or_else(|| json!(pl.owner.id.as_deref().unwrap_or("")));
+    events.push(LunaEvent::Action {
+        kind: "content/LOAD_PLAYLIST_SUCCESS".into(),
+        payload: json!({
+            "playlist": {
+                "uuid": pl.id,
+                "title": pl.name,
+                "description": pl.description.as_deref().unwrap_or(""),
+                "publicPlaylist": public,
+                "sharingLevel": sharing_level,
+                "numberOfTracks": pl.track_total(),
+                "etag": pl.snapshot_id,
+                "creator": {
+                    "id": creator_id,
+                    "name": pl.owner.display_name.as_deref().unwrap_or(""),
+                }
+            }
+        }),
+    });
+    if let Some(etag) = pl.snapshot_id.as_deref().filter(|s| !s.is_empty()) {
+        events.push(LunaEvent::Action {
+            kind: "etag/SET_PLAYLIST_ETAG".into(),
+            payload: json!({
+                "playlistUUID": pl.id,
+                "etag": etag,
+            }),
+        });
+    }
 }
 
 /// The route's parameters as TIDAL 2.47.0's router gives them
@@ -4533,6 +5222,685 @@ for (const t of ["playbackControls/SET_PLAYBACK_STATE", "playbackControls/SEEK",
         app.track_cache.get_mut("42").unwrap().artists[0].name = "Beta".into();
         let with_artist_name = app.luna_sync_fingerprint(Some(&now), window);
         assert_ne!(with_quality_tag, with_artist_name);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn wave5d_ctrl_shift_t_consumes_synthetic_shortcut_and_clears_native_theme() {
+        let _guard = crate::luna::themes::test_cache_lock();
+        crate::native_theme::clear();
+        let mut app = app("w5d-ctrl-shift-t");
+        app.settings.plugins.luna_enabled = false;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.set_theme(egui::ThemePreference::Dark);
+        app.reveal_theme_changes = false;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                app.apply(
+                    Action::SetNativeTheme(Some("builtin:amoled-midnight".into())),
+                    ui.ctx(),
+                );
+            },
+        )
+        .textures_delta
+        .clear();
+        assert_eq!(
+            app.settings.native_theme.as_deref(),
+            Some("builtin:amoled-midnight")
+        );
+        assert!(crate::native_theme::is_active());
+
+        // Normal UI reset (`SetNativeTheme(None)`) with `reveal_theme_changes = true`
+        // must keep `native_theme::ACTIVE` alive during the transition screenshot hold
+        // frame (zero 1-frame un-themed flash), and clear once the hold completes.
+        app.reveal_theme_changes = true;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                app.apply(Action::SetNativeTheme(None), ui.ctx());
+            },
+        )
+        .textures_delta
+        .clear();
+        assert_eq!(app.settings.native_theme, None);
+        assert!(
+            crate::native_theme::is_active(),
+            "SetNativeTheme(None) must not clear ACTIVE before theme_transition hold ends"
+        );
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(0.5),
+                ..Default::default()
+            },
+            |ui| {
+                app.apply_theme(ui.ctx());
+            },
+        )
+        .textures_delta
+        .clear();
+        assert!(
+            !crate::native_theme::is_active(),
+            "ACTIVE must clear once theme_transition hold finishes"
+        );
+
+        // Re-apply a NativeTheme, turn reveal on, and send a synthetic Ctrl+Shift+T
+        // key event (with `RawInput::modifiers == NONE`, matching accessibility / test
+        // events): emergency reset must clear in 1 frame with zero reveal hold.
+        app.reveal_theme_changes = false;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(0.6),
+                ..Default::default()
+            },
+            |ui| {
+                app.apply(
+                    Action::SetNativeTheme(Some("builtin:amoled-midnight".into())),
+                    ui.ctx(),
+                );
+            },
+        )
+        .textures_delta
+        .clear();
+        assert!(crate::native_theme::is_active());
+
+        app.reveal_theme_changes = true;
+        let raw = egui::RawInput {
+            time: Some(1.0),
+            events: vec![egui::Event::Key {
+                key: egui::Key::T,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| {
+            app.plugins_tick(ui.ctx());
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(app.settings.native_theme, None);
+        assert!(
+            !crate::native_theme::is_active(),
+            "Ctrl+Shift+T must clear NativeTheme in 1 frame without holding"
+        );
+        crate::native_theme::clear();
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn wave5d_startup_migration_and_background_fetch_guard_and_catalog_names() {
+        let _guard = crate::luna::themes::test_cache_lock();
+        crate::luna::themes::clear_cached_themes();
+
+        let mut app = app("w5d-migration-guard");
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.reveal_theme_changes = false;
+
+        // Real catalogue names resolve instead of ugly URL slugs.
+        let index = crate::plugins::store_index::snapshot(&app.dirs.luna_dir());
+        if let Some(first) = index.themes.first() {
+            let (name, _author) = app.resolve_theme_display_name(&first.url, None, None);
+            assert_eq!(name, first.name);
+        }
+
+        // Before `cache_synced()` becomes true, `legacy_theme_migrated` must NOT flip.
+        app.process_native_theme_migrations(&ctx, true);
+        assert!(!app.legacy_theme_migrated);
+
+        // Once cache syncs, `legacy_theme_migrated` flips on `App` (not a global static).
+        let empty = serde_json::Map::new();
+        crate::luna::themes::sync_cached_themes(&empty, |_| (None, None));
+        app.process_native_theme_migrations(&ctx, true);
+        assert!(app.legacy_theme_migrated);
+
+        // Explicit user NativeTheme must NOT be overwritten by a background fetch
+        // (`user_initiated == false`).
+        app.apply(Action::SetNativeTheme(Some("builtin:nord".into())), &ctx);
+        assert_eq!(app.settings.native_theme.as_deref(), Some("builtin:nord"));
+        crate::luna::themes::queue_pending_native_import(crate::luna::themes::CachedThemeCss {
+            url: "https://example.com/bg-theme.css".into(),
+            identity: crate::luna::themes::identity("https://example.com/bg-theme.css"),
+            css: ":root { --wave-color-solid-accent-fill: #ff0099; }".into(),
+            name: Some("Background Legacy".into()),
+            author: None,
+            enabled: true,
+            user_initiated: false,
+        });
+        app.process_native_theme_migrations(&ctx, true);
+        assert_eq!(
+            app.settings.native_theme.as_deref(),
+            Some("builtin:nord"),
+            "background fetch must not overwrite explicit settings.native_theme"
+        );
+
+        // User-initiated import DOES activate and emits ToastKind::Info (never Error),
+        // even when structural CSS produces CompatBadge::VisualImportSimplified.
+        app.toasts.clear();
+        let structural_css = "/* {\"name\": \"Complex TUI\"} */\n\
+            :root { --wave-color-solid-accent-fill: #15cfa0; }\n\
+            #a::before { content: \"Tabs\"; position: fixed; top: -12px; }\n\
+            #b::before { content: \"Main\"; position: absolute; left: -20px; }\n\
+            #c::before { content: \"Bar\"; position: fixed; bottom: -8px; }\n\
+            #d::before { content: \"Queue\"; position: absolute; right: -10px; }\n\
+            #e::before { content: \"Nav\"; position: fixed; top: -5px; }\n";
+        crate::luna::themes::queue_pending_native_import(crate::luna::themes::CachedThemeCss {
+            url: "https://example.com/complex.css".into(),
+            identity: crate::luna::themes::identity("https://example.com/complex.css"),
+            css: structural_css.into(),
+            name: Some("Complex TUI".into()),
+            author: None,
+            enabled: true,
+            user_initiated: true,
+        });
+        app.process_native_theme_migrations(&ctx, true);
+        assert!(
+            app.settings
+                .native_theme
+                .as_deref()
+                .is_some_and(|id| id != "builtin:nord")
+        );
+        assert!(
+            !app.toasts.is_empty() && app.toasts.iter().all(|t| t.kind == ToastKind::Info),
+            "import toast must be ToastKind::Info, got {:?}",
+            app.toasts
+                .iter()
+                .map(|t| (&t.kind, &t.message))
+                .collect::<Vec<_>>()
+        );
+
+        crate::native_theme::clear();
+        crate::luna::themes::clear_cached_themes();
+        app.backend.shutdown();
+    }
+
+    struct Wave5DHost;
+    impl crate::luna::LunaHost for Wave5DHost {
+        fn playback(&self) -> PlaybackSnapshot {
+            PlaybackSnapshot::default()
+        }
+        fn command(&self, _command: HostCommand) {}
+    }
+
+    fn start_wave5d_server(
+        routes: Vec<(String, Vec<u8>)>,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicBool>,
+        std::net::SocketAddr,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::Ordering;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body): (&str, &[u8]) = routes
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, b)| ("200 OK", b.as_slice()))
+                    .unwrap_or(("404 Not Found", b"not found"));
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        (format!("http://{addr}"), stop, addr, handle)
+    }
+
+    #[test]
+    fn wave5d_multi_plugin_host_mutation_stack_restores_plugin_a_when_plugin_b_disables() {
+        let code_a = r##"
+document.documentElement.style.setProperty("--wave-color-solid-accent-fill", "#11aa22");
+const box = document.getElementById("stack-box");
+if (box) {
+    box.style.opacity = "0.5";
+    box.setAttribute("data-tag", "from-a");
+    box.classList.add("shared-cls");
+    box.onclick = () => {};
+    box.textContent = "text-a";
+}
+"##;
+        let code_b = r##"
+document.documentElement.style.setProperty("--wave-color-solid-accent-fill", "#ee3344");
+const box = document.getElementById("stack-box");
+if (box) {
+    box.style.opacity = "0.8";
+    box.setAttribute("data-tag", "from-b");
+    box.classList.add("shared-cls");
+    box.onclick = () => {};
+    box.textContent = "text-b";
+}
+"##;
+        let pkg_a = json!({ "name": "StackA", "version": "1.0.0", "hash": "sa1" }).to_string();
+        let pkg_b = json!({ "name": "StackB", "version": "1.0.0", "hash": "sb1" }).to_string();
+        let (base, stop, addr, srv) = start_wave5d_server(vec![
+            ("/StackA.json".into(), pkg_a.into_bytes()),
+            ("/StackA.mjs".into(), code_a.as_bytes().to_vec()),
+            ("/StackB.json".into(), pkg_b.into_bytes()),
+            ("/StackB.mjs".into(), code_b.as_bytes().to_vec()),
+        ]);
+        let dir = crate::paths::unique_test_dir("w5d-stack");
+        let mut cfg = crate::luna::LunaConfig::new(dir.clone());
+        cfg.auto_update = false;
+        cfg.default_stores = false;
+        cfg.dev_store = None;
+        let luna = crate::luna::Luna::start(cfg, Arc::new(Wave5DHost)).unwrap();
+        luna.sync_dom(Arc::new(crate::luna::dom::HostTree {
+            viewport: [1280.0, 800.0],
+            nodes: vec![crate::luna::dom::HostNode {
+                key: "box".into(),
+                tag: "div".into(),
+                attrs: vec![("id".into(), "stack-box".into())],
+                text: Some("orig-text".into()),
+                rect: Some([10.0, 10.0, 100.0, 40.0]),
+                ..crate::luna::dom::HostNode::default()
+            }],
+            ..crate::luna::dom::HostTree::default()
+        }));
+        luna.sync(Duration::from_secs(5));
+
+        luna.install(&format!("{base}/StackA"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ov = luna.dom_overlay();
+            if ov
+                .vars
+                .get("--wave-color-solid-accent-fill")
+                .is_some_and(|v| v.contains("11aa22"))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "StackA never applied: {ov:?}");
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        luna.install(&format!("{base}/StackB"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ov = luna.dom_overlay();
+            if ov
+                .vars
+                .get("--wave-color-solid-accent-fill")
+                .is_some_and(|v| v.contains("ee3344"))
+                && ov
+                    .hosts
+                    .get("box")
+                    .is_some_and(|h| h.text.as_deref() == Some("text-b"))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "StackB never applied: {ov:?}");
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Disable StackB: StackA's active overrides MUST be restored, not wiped!
+        luna.set_enabled("StackB", false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ov = luna.dom_overlay();
+            let a_restored = ov
+                .vars
+                .get("--wave-color-solid-accent-fill")
+                .is_some_and(|v| v.contains("11aa22"))
+                && ov.hosts.get("box").is_some_and(|h| {
+                    h.style.opacity.as_deref() == Some("0.5")
+                        && h.attrs
+                            .iter()
+                            .any(|(k, v)| k == "data-tag" && v == "from-a")
+                        && h.classes.iter().any(|c| c == "shared-cls")
+                        && h.listens.iter().any(|l| l == "click")
+                        && h.text.as_deref() == Some("text-a")
+                });
+            if a_restored {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Disabling StackB clobbered StackA overrides: {ov:?}"
+            );
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Now disable StackA: original host state must fully restore with zero ghosts.
+        luna.set_enabled("StackA", false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ov = luna.dom_overlay();
+            let clean = !ov.vars.contains_key("--wave-color-solid-accent-fill")
+                && ov.hosts.get("box").is_none_or(|h| {
+                    h.style.opacity.is_none()
+                        && h.attrs.is_empty()
+                        && h.classes.is_empty()
+                        && !h.listens.iter().any(|l| l == "click")
+                        && h.text.is_none()
+                });
+            if clean {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Disabling StackA left ghosts: {ov:?}"
+            );
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        luna.shutdown();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave5d_css_invalidation_resets_on_host_author_drop_and_root_style_container() {
+        let code_widget = r##"
+const st = document.createElement("style");
+st.textContent = ".w5d-widget-only { color: #ff00ff; } @container style(--w5d-flag: on) { #cq-box { color: #22cc88; } }";
+document.head.appendChild(st);
+const host = document.getElementById("cq-box");
+if (host) {
+    const badge = document.createElement("span");
+    badge.className = "w5d-widget-only";
+    badge.textContent = "W5D_WIDGET";
+    host.appendChild(badge);
+}
+"##;
+        let code_root_var = r##"
+const st = document.createElement("style");
+st.textContent = ":root { --w5d-flag: on; } #cq-box { opacity: 0.75; }";
+document.head.appendChild(st);
+"##;
+        let pkg_w = json!({ "name": "W5DWidget", "version": "1.0.0", "hash": "ww1" }).to_string();
+        let pkg_r = json!({ "name": "W5DRootVar", "version": "1.0.0", "hash": "wr1" }).to_string();
+        let (base, stop, addr, srv) = start_wave5d_server(vec![
+            ("/W5DWidget.json".into(), pkg_w.into_bytes()),
+            ("/W5DWidget.mjs".into(), code_widget.as_bytes().to_vec()),
+            ("/W5DRootVar.json".into(), pkg_r.into_bytes()),
+            ("/W5DRootVar.mjs".into(), code_root_var.as_bytes().to_vec()),
+        ]);
+        let dir = crate::paths::unique_test_dir("w5d-css-inv");
+        let mut cfg = crate::luna::LunaConfig::new(dir.clone());
+        cfg.auto_update = false;
+        cfg.default_stores = false;
+        cfg.dev_store = None;
+        let luna = crate::luna::Luna::start(cfg, Arc::new(Wave5DHost)).unwrap();
+        luna.sync_dom(Arc::new(crate::luna::dom::HostTree {
+            viewport: [1280.0, 800.0],
+            nodes: vec![crate::luna::dom::HostNode {
+                key: "cq-box".into(),
+                tag: "div".into(),
+                attrs: vec![("id".into(), "cq-box".into())],
+                rect: Some([0.0, 0.0, 400.0, 200.0]),
+                ..crate::luna::dom::HostNode::default()
+            }],
+            ..crate::luna::dom::HostTree::default()
+        }));
+        luna.sync(Duration::from_secs(5));
+
+        luna.install(&format!("{base}/W5DWidget"));
+        luna.install(&format!("{base}/W5DRootVar"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ov = luna.dom_overlay();
+            let matched = ov.hosts.get("cq-box").is_some_and(|h| {
+                h.style.color.is_some() && h.style.opacity.as_deref() == Some("0.75")
+            });
+            if matched {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "@container style(--w5d-flag: on) never matched: {ov:?}"
+            );
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Disable W5DRootVar while W5DWidget stays active: `:root` var removal
+        // must invalidate `@container style(--w5d-flag: on)` AND reset `#cq-box` color.
+        luna.set_enabled("W5DRootVar", false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ov = luna.dom_overlay();
+            let cleared = ov
+                .hosts
+                .get("cq-box")
+                .is_none_or(|h| h.style.color.is_none() && h.style.opacity.is_none());
+            if cleared {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "@container style() remained stale after :root var removal: {ov:?}"
+            );
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        luna.shutdown();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_url_detection_and_deep_link_routes() {
+        assert!(is_store_url(
+            "https://inrixia.github.io/luna-plugins/store.json"
+        ));
+        assert!(is_store_url("https://jxnxsdev.github.io/luna-plugins/"));
+        assert!(is_store_url("https://example.com/plugin/store"));
+        assert!(!is_store_url(
+            "https://inrixia.github.io/luna-plugins/RealMAX.mjs"
+        ));
+        assert!(!is_store_url(
+            "https://inrixia.github.io/luna-plugins/RealMAX"
+        ));
+
+        assert_eq!(
+            parse_luna_store_install_url(
+                "tidaluna://settings/store?installFromURL=https%3A%2F%2Fexample.com%2Fstore.json"
+            )
+            .as_deref(),
+            Some("https://example.com/store.json")
+        );
+        assert!(is_luna_plugins_path("tidaluna://settings/plugins"));
+        assert!(is_luna_plugins_path("tidaluna://settings/plugins/?tab=all"));
+        assert!(is_luna_settings_path("tidaluna://settings"));
+        assert!(!is_luna_settings_path("tidaluna://settings/plugins"));
+
+        let mut app = app("luna-route-links");
+        app.settings.plugins.luna_enabled = true;
+        app.open(Page::Home);
+        app.deliver_plugin_link("tidaluna://settings/plugins".into());
+        assert_eq!(app.page(), &Page::Plugins);
+        app.deliver_plugin_link("tidaluna://settings".into());
+        assert_eq!(app.page(), &Page::Settings);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn luna_queue_preserves_played_history_and_current_index() {
+        use crate::luna::LunaHost as _;
+        let mut app = app("luna-queue-history-index");
+        let track = |id: &str| Track {
+            id: Some(id.into()),
+            uri: format!("tidal:track:{id}"),
+            name: format!("Track {id}"),
+            duration_ms: 180_000,
+            ..Track::default()
+        };
+        app.queue_history = vec![track("10"), track("20")];
+        app.queue = Loadable::Loaded(crate::api::models::Queue {
+            currently_playing: Some(PlayableItem::Track(track("30").into())),
+            queue: vec![
+                PlayableItem::Track(track("40").into()),
+                PlayableItem::Track(track("50").into()),
+            ],
+        });
+        let now = NowPlaying {
+            local: true,
+            device_name: None,
+            device_kind: None,
+            uri: "tidal:track:30".into(),
+            id: Some("30".into()),
+            title: "Track 30".into(),
+            artists: Vec::new(),
+            subtitle: String::new(),
+            album_name: String::new(),
+            album_id: None,
+            art_url: None,
+            art_small: None,
+            duration_ms: 180_000,
+            position_ms: 1_000,
+            playing: true,
+            loading: false,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            volume_percent: 50,
+            can_control: true,
+            can_set_volume: true,
+            resuming: false,
+        };
+        app.local.track = Some(crate::api::tidal_catalog::local_track(track("30")));
+        app.luna_sync(Some(&now), WindowState::default());
+        let snap = app.plugins.host.playback();
+        let ids: Vec<&str> = snap.queue.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["10", "20", "30", "40", "50"]);
+        assert_eq!(snap.current_index, Some(2));
+        assert!(snap.known_items.contains_key("10"));
+        assert!(snap.known_items.contains_key("20"));
+
+        // MoveTo into history replays history; MoveTo after currentIndex indexes upcoming rows.
+        assert!(matches!(
+            app.host_command_actions(HostCommand::MoveTo(0)).as_slice(),
+            [Action::PlayHistory(uri)] if uri == "tidal:track:10"
+        ));
+        assert!(matches!(
+            app.host_command_actions(HostCommand::MoveTo(3)).as_slice(),
+            [Action::PlayFromRow {
+                context: RowContext::Queue,
+                uri,
+                index: 0,
+            }] if uri == "tidal:track:40"
+        ));
+        assert!(matches!(
+            app.host_command_actions(HostCommand::ToggleQueue)
+                .as_slice(),
+            [Action::ToggleQueuePanel]
+        ));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn queue_item_resolves_known_videos_to_video_uri() {
+        let mut app = app("luna-video-uri");
+        app.library.videos.items.push(crate::api::models::Video {
+            id: "777".into(),
+            name: "Live Video".into(),
+            duration: 210,
+            ..Default::default()
+        });
+        let item = app.queue_item("777");
+        assert_eq!(item.uri(), "tidal:video:777");
+        assert_eq!(item.name(), "Live Video");
+        let audio = app.queue_item("888");
+        assert_eq!(audio.uri(), "tidal:track:888");
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn apply_theme_never_triggers_reveal_wipe_on_scroll_or_overlay_ticks() {
+        crate::native_theme::clear();
+        let mut app = app("apply-theme-no-scroll-wipe");
+        let ctx = egui::Context::default();
+        app.reveal_theme_changes = false;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                app.apply(
+                    Action::SetNativeTheme(Some("builtin:amoled-midnight".into())),
+                    ui.ctx(),
+                );
+            },
+        )
+        .textures_delta
+        .clear();
+        assert!(crate::native_theme::is_active());
+
+        // Turn reveal animations on and seed an accent entry to verify unchanged
+        // scroll / plugin DOM overlay ticks neither start `theme_transition` nor
+        // flush `app.accents`.
+        app.reveal_theme_changes = true;
+        app.accents
+            .insert("https://example.com/art.jpg".into(), egui::Color32::RED);
+
+        for tick in 1u64..=4 {
+            crate::ui::plugin_dom::test_overlay(Some(crate::luna::dom::DomOverlay {
+                version: tick,
+                root_theme_version: if tick >= 3 { 2 } else { 1 },
+                ..crate::luna::dom::DomOverlay::default()
+            }));
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(tick as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.apply_theme(ui.ctx());
+                    assert!(
+                        !app.theme_transition.holding(ui.ctx()),
+                        "scroll/overlay tick {tick} must never trigger theme_transition reveal wipe"
+                    );
+                },
+            )
+            .textures_delta
+            .clear();
+        }
+        assert!(
+            app.accents.contains_key("https://example.com/art.jpg"),
+            "unchanged theme/palette overlay ticks must not clear cached art accents"
+        );
+        crate::ui::plugin_dom::test_overlay(None);
+        crate::native_theme::clear();
         app.backend.shutdown();
     }
 }
