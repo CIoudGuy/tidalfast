@@ -874,7 +874,13 @@ pub(super) fn shelf_item_menu(ui: &mut egui::Ui, app: &mut App, item: &ShelfItem
         ShelfItem::Album(album) => widgets::album_menu(ui, app, album),
         ShelfItem::Playlist(playlist) => widgets::playlist_menu(ui, app, playlist),
         ShelfItem::Track(track) => {
-            widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None);
+            widgets::item_menu(
+                ui,
+                app,
+                &PlayableItem::Track(track.clone().into()),
+                None,
+                None,
+            );
         }
         ShelfItem::Mix(mix) => widgets::mix_menu(ui, app, mix),
         ShelfItem::Artist(artist) => widgets::artist_menu(ui, app, artist),
@@ -901,7 +907,7 @@ pub(super) fn shelf_item_drag_source(
                     crate::model::DragTrack {
                         title: track.name.clone(),
                         image: image.map(str::to_string),
-                        items: vec![PlayableItem::Track(track.clone())],
+                        items: vec![PlayableItem::Track(track.clone().into())],
                         from: None,
                         source_playlist: None,
                     },
@@ -916,7 +922,7 @@ pub(super) fn shelf_item_drag_source(
                     crate::model::DragTrack {
                         title: video.name.clone(),
                         image: pick_image(&video.images, 160).map(str::to_string),
-                        items: vec![PlayableItem::Track(video.as_track())],
+                        items: vec![PlayableItem::Track(video.as_track().into())],
                         from: None,
                         source_playlist: None,
                     },
@@ -1372,7 +1378,7 @@ pub(super) fn list_rows(
     }
     let rows = ListRows {
         source: Arc::clone(tracks),
-        items: Arc::new(tracks.iter().cloned().map(PlayableItem::Track).collect()),
+        items: Arc::new(tracks.iter().cloned().map(PlayableItem::from).collect()),
         uris: tracks.iter().map(|track| track.uri.clone()).collect(),
     };
     ui.data_mut(|d| d.insert_temp(id, rows.clone()));

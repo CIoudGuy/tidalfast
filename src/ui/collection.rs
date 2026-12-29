@@ -4456,7 +4456,9 @@ fn playlist_rows(
     for (index, item) in list.iter().enumerate() {
         if let Some(mut playable) = item.playable().cloned() {
             let PlayableItem::Track(track) = &mut playable;
-            track.is_local |= item.is_local;
+            if item.is_local && !track.is_local {
+                Arc::make_mut(track).is_local = true;
+            }
             duration_ms += playable.duration_ms() as u64;
             let adder = item
                 .added_by
@@ -4604,7 +4606,7 @@ pub fn top_songs(app: &mut App, ui: &mut egui::Ui) {
             let rows = tracks
                 .iter()
                 .cloned()
-                .map(|track| (PlayableItem::Track(track), None, None))
+                .map(|track| (PlayableItem::Track(track.into()), None, None))
                 .collect();
             remember_table_items(app, Page::TopSongs, generation, generation, names, rows)
         };
@@ -4986,7 +4988,7 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
                                     ..Album::default()
                                 });
                             }
-                            (PlayableItem::Track(track), None, None)
+                            (PlayableItem::Track(track.into()), None, None)
                         })
                         .collect();
                     remember_table_items(app, page_key.clone(), generation, revision, names, rows)
@@ -6061,6 +6063,28 @@ mod tests {
         assert_eq!(images.thumbnail, None);
     }
 
+    /// A long playlist is held once: its rows share the page's songs.
+    #[test]
+    fn a_playlists_rows_share_the_pages_songs() {
+        let list: Vec<_> = make_large_tracks(3)
+            .into_iter()
+            .map(|(item, _, _)| crate::api::models::PlaylistItem {
+                item: Some(item),
+                ..Default::default()
+            })
+            .collect();
+        let (rows, _, _) = playlist_rows(&list, 0, None, "", &Default::default());
+        assert_eq!(rows.len(), list.len());
+        for ((row, _, _), item) in rows.iter().zip(&list) {
+            let (PlayableItem::Track(row), Some(PlayableItem::Track(held))) =
+                (row, item.playable())
+            else {
+                panic!("a song");
+            };
+            assert!(Arc::ptr_eq(row, held));
+        }
+    }
+
     #[test]
     fn finite_playlist_reserves_its_height_and_requests_the_visible_window() {
         let mut app = test_app();
@@ -6121,12 +6145,15 @@ mod tests {
     #[test]
     fn null_album_slots_are_not_sorted_playback_entries() {
         let items = vec![
-            (PlayableItem::Track(Track::default()), None, None),
+            (PlayableItem::Track(Track::default().into()), None, None),
             (
-                PlayableItem::Track(Track {
-                    uri: "tidal:track:a".into(),
-                    ..Default::default()
-                }),
+                PlayableItem::Track(
+                    Track {
+                        uri: "tidal:track:a".into(),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
                 None,
                 None,
             ),
@@ -6343,7 +6370,7 @@ mod tests {
                     }),
                     ..Track::default()
                 };
-                (PlayableItem::Track(track), None, None)
+                (PlayableItem::Track(track.into()), None, None)
             })
             .collect()
     }
@@ -6428,7 +6455,7 @@ mod tests {
                     quality_tags: Vec::new(),
                 };
                 (
-                    PlayableItem::Track(track),
+                    PlayableItem::Track(track.into()),
                     Some(format!("2024-01-0{i}")),
                     Some(format!("User {i}")),
                 )
@@ -6470,8 +6497,8 @@ mod tests {
         let mut items = make_test_tracks();
         for (item, label) in items.iter_mut().zip(["Beta", "alpha", "ALPHA", "zeta"]) {
             let PlayableItem::Track(track) = &mut item.0;
-            track.name = label.into();
-            track.album.as_mut().unwrap().name = label.into();
+            std::sync::Arc::make_mut(track).name = label.into();
+            std::sync::Arc::make_mut(track).album.as_mut().unwrap().name = label.into();
             item.2 = Some(label.into());
         }
 
@@ -6513,7 +6540,7 @@ mod tests {
                 .map(|(i, disc)| {
                     let mut item = base[i % 4].clone();
                     let PlayableItem::Track(track) = &mut item.0;
-                    track.disc_number = *disc;
+                    std::sync::Arc::make_mut(track).disc_number = *disc;
                     item
                 })
                 .collect()
@@ -6595,11 +6622,11 @@ mod tests {
             ("Vida", 1, 2),
         ]) {
             let PlayableItem::Track(track) = &mut item.0;
-            let entry = track.album.as_mut().unwrap();
+            let entry = std::sync::Arc::make_mut(track).album.as_mut().unwrap();
             entry.id = format!("alb_{album}");
             entry.name = album.into();
-            track.disc_number = Some(disc);
-            track.track_number = Some(number);
+            std::sync::Arc::make_mut(track).disc_number = Some(disc);
+            std::sync::Arc::make_mut(track).track_number = Some(number);
         }
         let sorted = |ascending| {
             view_indices(
@@ -6632,7 +6659,7 @@ mod tests {
                     .zip([("alb_b", 2), ("alb_a", 2), ("alb_b", 1), ("alb_a", 1)])
             {
                 let PlayableItem::Track(track) = &mut item.0;
-                let entry = track.album.as_mut().unwrap();
+                let entry = std::sync::Arc::make_mut(track).album.as_mut().unwrap();
                 entry.id = if without_ids {
                     String::new()
                 } else {
@@ -6640,7 +6667,7 @@ mod tests {
                 };
                 entry.uri = format!("tidal:album:{id}");
                 entry.name = "Greatest Hits".into();
-                track.track_number = Some(number);
+                std::sync::Arc::make_mut(track).track_number = Some(number);
             }
 
             for ascending in [true, false] {
@@ -7148,7 +7175,7 @@ mod tests {
         let mut table = KeyboardTable::new();
         for index in [1, 3] {
             let PlayableItem::Track(track) = &mut table.items[index].0;
-            track.artists[0].name = "Shared artist".into();
+            std::sync::Arc::make_mut(track).artists[0].name = "Shared artist".into();
         }
         table.filter = "Shared artist".into();
         table.app.table_sorts.insert(
@@ -9044,9 +9071,9 @@ mod tests {
         t0.album = None;
         t1.album = None;
         table_view.items = vec![
-            (PlayableItem::Track(t0.clone()), None, None),
-            (PlayableItem::Track(t1), None, None),
-            (PlayableItem::Track(t0), None, None),
+            (PlayableItem::Track(t0.clone().into()), None, None),
+            (PlayableItem::Track(t1.into()), None, None),
+            (PlayableItem::Track(t0.into()), None, None),
         ];
         // Sort by Title descending so visible rows are: [t_1 ("Beta"), t_0 (item 0), t_0 (item 2)].
         let page = Page::Playlist("test".into());
@@ -9427,11 +9454,11 @@ mod tests {
         page.items.restore_cached(
             vec![
                 crate::api::models::PlaylistItem {
-                    item: Some(PlayableItem::Track(t1.clone())),
+                    item: Some(PlayableItem::Track(t1.clone().into())),
                     ..Default::default()
                 },
                 crate::api::models::PlaylistItem {
-                    item: Some(PlayableItem::Track(t2.clone())),
+                    item: Some(PlayableItem::Track(t2.clone().into())),
                     ..Default::default()
                 },
             ],
@@ -9483,9 +9510,9 @@ mod tests {
 
         // Duplicate-URI cache returns identical Arc on subsequent frames with same revision.
         let rows: Vec<TableItem> = vec![
-            (PlayableItem::Track(t1.clone()), None, None),
-            (PlayableItem::Track(t2), None, None),
-            (PlayableItem::Track(t1), None, None),
+            (PlayableItem::Track(t1.clone().into()), None, None),
+            (PlayableItem::Track(t2.into()), None, None),
+            (PlayableItem::Track(t1.into()), None, None),
         ];
         let mut first = None;
         let mut second = None;
@@ -9512,13 +9539,16 @@ mod tests {
         app.downloads.revision = 1;
 
         let make = |id: &str, name: &str| {
-            PlayableItem::Track(crate::api::models::Track {
-                id: Some(id.into()),
-                uri: format!("tidal:track:{id}"),
-                name: name.into(),
-                duration_ms: 180_000,
-                ..Default::default()
-            })
+            PlayableItem::Track(
+                crate::api::models::Track {
+                    id: Some(id.into()),
+                    uri: format!("tidal:track:{id}"),
+                    name: name.into(),
+                    duration_ms: 180_000,
+                    ..Default::default()
+                }
+                .into(),
+            )
         };
         let items: Vec<TableItem> = vec![
             (make("b", "Bravo"), None, None),

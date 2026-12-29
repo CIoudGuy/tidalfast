@@ -242,7 +242,7 @@ pub(super) fn card(app: &mut App, ui: &mut egui::Ui, row: &Saved) {
                     });
                 }
             }
-            let item = PlayableItem::Track(track.clone());
+            let item = PlayableItem::Track(track.clone().into());
             egui::Popup::context_menu(&card.response)
                 .id(widgets::menu_id(ui, "save-later-track", &track.uri))
                 .frame(widgets::menu_frame(&palette))

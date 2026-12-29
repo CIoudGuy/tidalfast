@@ -1636,7 +1636,7 @@ pub fn top_tracks(app: &mut App, ui: &mut egui::Ui, id: &str) {
                     .map_or(&[][..], |page| page.tracks.items.as_slice());
                 uploaded_tracks(source, &albums)
                     .into_iter()
-                    .map(|track| (PlayableItem::Track(track), None, None))
+                    .map(|track| (PlayableItem::Track(track.into()), None, None))
                     .collect()
             } else {
                 app.artist_top_pages
@@ -1645,7 +1645,7 @@ pub fn top_tracks(app: &mut App, ui: &mut egui::Ui, id: &str) {
                         page.tracks
                             .items
                             .iter()
-                            .map(|track| (PlayableItem::Track(track.clone()), None, None))
+                            .map(|track| (PlayableItem::Track(track.clone().into()), None, None))
                             .collect()
                     })
                     .unwrap_or_default()
@@ -2460,7 +2460,7 @@ pub(super) fn track_table(
         .collect::<Vec<_>>()
         .into();
     let context = RowContext::Uris(Arc::clone(&uris));
-    let items: Vec<PlayableItem> = tracks.iter().cloned().map(PlayableItem::Track).collect();
+    let items: Vec<PlayableItem> = tracks.iter().cloned().map(PlayableItem::from).collect();
     let has_kept = items
         .iter()
         .take(limit)

@@ -176,7 +176,7 @@ impl LikedSongs {
         self.server.fail(error);
     }
 
-    pub fn change(&mut self, uri: String, saved: bool, track: Track) {
+    pub fn change(&mut self, uri: String, saved: bool, track: impl Into<std::sync::Arc<Track>>) {
         self.synced = None;
         let item = self
             .server
@@ -187,7 +187,7 @@ impl LikedSongs {
             .or_else(|| self.changes.get(&uri).map(|change| change.item.clone()))
             .unwrap_or_else(|| SavedTrack {
                 added_at: Some(jiff::Timestamp::now().to_string()),
-                track,
+                track: track.into(),
             });
         self.changes.insert(
             uri,
@@ -218,7 +218,7 @@ impl LikedSongs {
     pub fn update_track(&mut self, track: &Track) -> bool {
         if let Some(change) = self.changes.get_mut(&track.uri) {
             self.synced = None;
-            change.item.track = track.clone();
+            change.item.track = track.clone().into();
             return true;
         }
         false
@@ -242,7 +242,7 @@ impl LikedSongs {
             .items
             .iter()
             .filter(|saved| !self.changes.contains_key(&saved.track.uri))
-            .map(|saved| &saved.track)
+            .map(|saved| saved.track.as_ref())
     }
 
     /// Demo fixtures and already loaded UI data can seed the same model.
@@ -406,7 +406,8 @@ mod tests {
                 uri: format!("tidal:track:{n}"),
                 name: format!("Song {n}"),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         }
     }
@@ -479,7 +480,7 @@ mod tests {
         let revision = view.revision;
         songs.start_refresh(2);
         let mut first = page(0, 50, 100);
-        first.items[0].track.name = "Updated".into();
+        std::sync::Arc::make_mut(&mut first.items[0].track).name = "Updated".into();
         assert!(songs.absorb(0, first, 20_000));
         songs.sync_view(&mut view);
         assert_eq!(view.items, original);
@@ -513,8 +514,8 @@ mod tests {
     fn late_refresh_cannot_hide_a_like_or_resurrect_an_unlike() {
         let mut songs = loaded(100, 100);
         songs.start_refresh(2);
-        songs.change(item(999).track.uri, true, item(999).track);
-        songs.change(item(0).track.uri, false, item(0).track);
+        songs.change(item(999).track.uri.clone(), true, item(999).track);
+        songs.change(item(0).track.uri.clone(), false, item(0).track);
         songs.confirm(&item(999).track.uri, true, true);
         songs.confirm(&item(0).track.uri, false, true);
         songs.absorb(0, page(0, 100, 100), 20_000);
@@ -547,7 +548,7 @@ mod tests {
     #[test]
     fn unconfirmed_writes_are_not_persisted_and_failed_writes_restore_the_row() {
         let mut songs = loaded(50, 50);
-        songs.change(item(0).track.uri, false, item(0).track);
+        songs.change(item(0).track.uri.clone(), false, item(0).track);
         let cache = songs.checkpoint("alice".into(), true).unwrap();
         assert!(cache.changes.is_empty());
         let mut view = PagedList::default();
@@ -562,8 +563,8 @@ mod tests {
     #[test]
     fn new_likes_follow_added_time_instead_of_uri_order() {
         let mut songs = loaded(50, 50);
-        songs.change(item(999).track.uri, true, item(999).track);
-        songs.change(item(888).track.uri, true, item(888).track);
+        songs.change(item(999).track.uri.clone(), true, item(999).track);
+        songs.change(item(888).track.uri.clone(), true, item(888).track);
         songs
             .changes
             .get_mut(&item(999).track.uri)
@@ -611,9 +612,9 @@ mod tests {
         assert_eq!(view.revision, revision, "nothing new, nothing redrawn");
         // A like and an unlike while pages are still arriving, one of them
         // for a song in a page that has not come yet.
-        songs.change(item(999).track.uri, true, item(999).track);
-        songs.change(item(10).track.uri, false, item(10).track);
-        songs.change(item(170).track.uri, false, item(170).track);
+        songs.change(item(999).track.uri.clone(), true, item(999).track);
+        songs.change(item(10).track.uri.clone(), false, item(10).track);
+        songs.change(item(170).track.uri.clone(), false, item(170).track);
         sync_and_compare(&mut songs, &mut view);
         songs.absorb(100, page(100, 50, 400), 10_000);
         sync_and_compare(&mut songs, &mut view);

@@ -720,7 +720,7 @@ pub fn bench_playlist(app: &mut App, index: usize) -> Page {
                     added_at: Some(demo_added_at(row, now)),
                     is_local: false,
                     added_by: None,
-                    item: Some(PlayableItem::Track(track)),
+                    item: Some(PlayableItem::Track(track.into())),
                     track: None,
                 }
             })
@@ -1163,7 +1163,7 @@ pub fn populate(app: &mut App) {
                     added_by: Some(crate::api::models::UserRef {
                         id: Some(if index % 3 == 1 { "kasia" } else { "sam" }.into()),
                     }),
-                    item: Some(PlayableItem::Track(track.clone())),
+                    item: Some(PlayableItem::Track(track.clone().into())),
                     track: None,
                 })
                 .collect(),
@@ -1200,7 +1200,7 @@ pub fn populate(app: &mut App) {
                     added_at: Some("2026-08-24T05:00:00Z".into()),
                     is_local: false,
                     added_by: None,
-                    item: Some(PlayableItem::Track(track.clone())),
+                    item: Some(PlayableItem::Track(track.clone().into())),
                     track: None,
                 })
                 .collect(),
@@ -1282,7 +1282,7 @@ pub fn populate(app: &mut App) {
                 .filter(|track| app.saved.get(&track.uri) == Some(&true))
                 .map(|track| SavedTrack {
                     added_at: Some("2026-06-12T08:30:00Z".into()),
-                    track: track.clone(),
+                    track: track.clone().into(),
                 })
                 .collect(),
         ),
@@ -1628,13 +1628,13 @@ pub fn populate(app: &mut App) {
 
     // Playback: a remote speaker is playing the second playlist.
     app.queue = Loadable::Loaded(Queue {
-        currently_playing: Some(PlayableItem::Track(tracks[0].clone())),
+        currently_playing: Some(PlayableItem::Track(tracks[0].clone().into())),
         queue: tracks
             .iter()
             .skip(1)
             .take(12)
             .cloned()
-            .map(PlayableItem::Track)
+            .map(PlayableItem::from)
             .collect(),
     });
     app.devices = vec![
@@ -1678,7 +1678,7 @@ pub fn populate(app: &mut App) {
             timestamp: 0,
             progress_ms: Some(83_000),
             is_playing: true,
-            item: Some(PlayableItem::Track(tracks[0].clone())),
+            item: Some(PlayableItem::Track(tracks[0].clone().into())),
             currently_playing_type: Some("track".into()),
         },
         received_at: Instant::now(),
@@ -1926,7 +1926,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                         .iter()
                         .map(|item| {
                             let PlayableItem::Track(track) = item;
-                            track.clone()
+                            track.as_ref().clone()
                         })
                         .cycle()
                         .take(12)
@@ -2124,6 +2124,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                         page.items.items.iter_mut().zip(RTL_TRACKS)
                     {
                         if let Some(PlayableItem::Track(track)) = &mut item.item {
+                            let track = std::sync::Arc::make_mut(track);
                             track.name = title.into();
                             if let Some(first) = track.artists.first_mut() {
                                 first.name = artist.into();
@@ -2286,10 +2287,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             "playing-elsewhere" => {
                 let elsewhere = track(45);
                 if let Loadable::Loaded(queue) = &mut app.queue {
-                    queue.currently_playing = Some(PlayableItem::Track(elsewhere.clone()));
+                    queue.currently_playing = Some(PlayableItem::Track(elsewhere.clone().into()));
                 }
                 if let Some(remote) = &mut app.remote {
-                    remote.state.item = Some(PlayableItem::Track(elsewhere.clone()));
+                    remote.state.item = Some(PlayableItem::Track(elsewhere.clone().into()));
                 }
                 if let Some(id) = &elsewhere.id {
                     app.track_cache.insert(id.clone(), elsewhere);
@@ -2375,7 +2376,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                     position: None,
                     playlist_id: "pl1".into(),
                     playlist_name: "Long Way Home".into(),
-                    items: vec![PlayableItem::Track(track(1))],
+                    items: vec![PlayableItem::Track(track(1).into())],
                     duplicate_uris: vec!["tidal:track:trk1".into()],
                 })
             }
@@ -2429,7 +2430,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                                 added_at: Some(demo_added_at(index, now)),
                                 is_local: false,
                                 added_by: None,
-                                item: Some(PlayableItem::Track(track)),
+                                item: Some(PlayableItem::Track(track.into())),
                                 track: None,
                             }
                         })
@@ -2452,7 +2453,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                     let mut track = track(index);
                     track.name = format!("{} {}", track.name, index + 1);
                     app.saved.insert(track.uri.clone(), true);
-                    PlayableItem::Track(track)
+                    PlayableItem::Track(track.into())
                 });
                 let playing = songs.next();
                 let queue = songs.collect();
@@ -2626,7 +2627,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 if let Some(page) = app.playlist_pages.get_mut("pl1") {
                     for (entry, names) in page.items.items.iter_mut().zip(titles) {
                         if let Some(PlayableItem::Track(track)) = &mut entry.item {
-                            rename(track, names);
+                            rename(std::sync::Arc::make_mut(track), names);
                         }
                     }
                     page.items.revision += 1;
@@ -2634,13 +2635,13 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 if let Loadable::Loaded(queue) = &mut app.queue {
                     for (item, names) in queue.queue.iter_mut().zip(titles) {
                         let PlayableItem::Track(track) = item;
-                        rename(track, names);
+                        rename(std::sync::Arc::make_mut(track), names);
                     }
                 }
                 if let Some(remote) = &mut app.remote
                     && let Some(PlayableItem::Track(track)) = &mut remote.state.item
                 {
-                    rename(track, titles[0]);
+                    rename(std::sync::Arc::make_mut(track), titles[0]);
                 }
                 if let Some(track) = app.track_cache.get_mut("trk0") {
                     rename(track, titles[0]);
@@ -2703,20 +2704,20 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 if let Some(page) = app.playlist_pages.get_mut("pl1") {
                     for (entry, names) in page.items.items.iter_mut().zip(titles) {
                         if let Some(PlayableItem::Track(track)) = &mut entry.item {
-                            rename(track, names);
+                            rename(std::sync::Arc::make_mut(track), names);
                         }
                     }
                 }
                 if let Loadable::Loaded(queue) = &mut app.queue {
                     for (item, names) in queue.queue.iter_mut().zip(titles) {
                         let PlayableItem::Track(track) = item;
-                        rename(track, names);
+                        rename(std::sync::Arc::make_mut(track), names);
                     }
                 }
                 if let Some(remote) = &mut app.remote
                     && let Some(PlayableItem::Track(track)) = &mut remote.state.item
                 {
-                    rename(track, titles[0]);
+                    rename(std::sync::Arc::make_mut(track), titles[0]);
                 }
                 if let Some(track) = app.track_cache.get_mut("trk0") {
                     rename(track, titles[0]);
@@ -5226,11 +5227,14 @@ mod tests {
             );
         };
         app.actions.clear();
-        let song = PlayableItem::Track(Track {
-            uri: "tidal:track:art-drop".into(),
-            name: "Art drop".into(),
-            ..Default::default()
-        });
+        let song = PlayableItem::Track(
+            Track {
+                uri: "tidal:track:art-drop".into(),
+                name: "Art drop".into(),
+                ..Default::default()
+            }
+            .into(),
+        );
         egui::DragAndDrop::set_payload(
             &ctx,
             DragTrack {
@@ -5296,10 +5300,13 @@ mod tests {
             DragTrack {
                 title: "Art drop".into(),
                 image: None,
-                items: vec![PlayableItem::Track(Track {
-                    uri: "tidal:track:highlight".into(),
-                    ..Default::default()
-                })],
+                items: vec![PlayableItem::Track(
+                    Track {
+                        uri: "tidal:track:highlight".into(),
+                        ..Default::default()
+                    }
+                    .into(),
+                )],
                 from: None,
                 source_playlist: None,
             },
@@ -7561,7 +7568,7 @@ mod tests {
         if let Loadable::Loaded(queue) = &mut app.queue
             && let Some(PlayableItem::Track(track)) = queue.queue.first_mut()
         {
-            track.artists = (0..8)
+            std::sync::Arc::make_mut(track).artists = (0..8)
                 .map(|index| crate::api::models::ArtistRef {
                     id: Some(format!("zz{index}")),
                     name: format!("Zzlong Artistname {index}"),
@@ -8205,12 +8212,15 @@ mod tests {
         let (ctx, mut app) = accessible_app("hidden-rows");
         let items: Vec<PlayableItem> = (0..8)
             .map(|n| {
-                PlayableItem::Track(Track {
-                    id: Some(n.to_string()),
-                    uri: format!("tidal:track:{n}"),
-                    name: format!("Song {n}"),
-                    ..Default::default()
-                })
+                PlayableItem::Track(
+                    Track {
+                        id: Some(n.to_string()),
+                        uri: format!("tidal:track:{n}"),
+                        name: format!("Song {n}"),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
             })
             .collect();
         let context = crate::model::RowContext::Context {
@@ -8896,7 +8906,9 @@ mod tests {
                 make("shared", "Night together", false, true),
                 make("day", "Daylight", true, false),
             ]);
-            let items: Vec<_> = (0..count).map(|i| PlayableItem::Track(track(i))).collect();
+            let items: Vec<_> = (0..count)
+                .map(|i| PlayableItem::Track(track(i).into()))
+                .collect();
             let mut query = String::new();
             let draw = |app: &mut App, query: &mut String, focus: bool, events| {
                 let mut output = ctx.run_ui(
@@ -8995,7 +9007,7 @@ mod tests {
             make("walk", "Night walk"),
             make("owls", "Night owls"),
         ]);
-        let items = vec![PlayableItem::Track(track(0))];
+        let items = vec![PlayableItem::Track(track(0).into())];
         let draw = |app: &mut App, query: &mut String, focus: bool, events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -9097,7 +9109,7 @@ mod tests {
         use egui::accesskit::{Action, Role};
         let (ctx, mut app) = accessible_app("playlist-submenu");
         app.backend.set_offline(true);
-        let songs = vec![PlayableItem::Track(track(0))];
+        let songs = vec![PlayableItem::Track(track(0).into())];
         let draw = |app: &mut App, show_parent: bool, events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -9183,7 +9195,7 @@ mod tests {
         use egui::accesskit::{Action, Role};
         let (ctx, mut app) = accessible_app("playlist-submenu-click");
         app.backend.set_offline(true);
-        let songs = vec![PlayableItem::Track(track(0))];
+        let songs = vec![PlayableItem::Track(track(0).into())];
         let draw = |app: &mut App, events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -9325,9 +9337,10 @@ mod tests {
             duration_ms: 200_000,
             ..Track::default()
         };
-        app.downloads
-            .items
-            .push((crate::api::models::PlayableItem::Track(track), 4_000_000));
+        app.downloads.items.push((
+            crate::api::models::PlayableItem::Track(track.into()),
+            4_000_000,
+        ));
         app.downloads.kept.insert("tidal:track:77".into());
         app.downloads.revision += 1;
         app.settings.offline_mode = true;
@@ -17163,7 +17176,7 @@ mod tests {
                 position: None,
                 playlist_id: "pl1".into(),
                 playlist_name: "x".into(),
-                items: vec![PlayableItem::Track(track(1))],
+                items: vec![PlayableItem::Track(track(1).into())],
                 duplicate_uris: vec!["tidal:track:trk1".into()],
             },
         ] {
@@ -17287,18 +17300,24 @@ mod tests {
         }
         let before = app.playlist_pages["pl1"].items.items.len();
         let mut dragged = vec![
-            PlayableItem::Track(Track {
-                id: Some("not-in-demo-playlists".into()),
-                uri: "tidal:track:not-in-demo-playlists".into(),
-                name: "A new song".into(),
-                ..Default::default()
-            }),
-            PlayableItem::Track(Track {
-                id: Some("also-not-in-demo-playlists".into()),
-                uri: "tidal:track:also-not-in-demo-playlists".into(),
-                name: "Another new song".into(),
-                ..Default::default()
-            }),
+            PlayableItem::Track(
+                Track {
+                    id: Some("not-in-demo-playlists".into()),
+                    uri: "tidal:track:not-in-demo-playlists".into(),
+                    name: "A new song".into(),
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            PlayableItem::Track(
+                Track {
+                    id: Some("also-not-in-demo-playlists".into()),
+                    uri: "tidal:track:also-not-in-demo-playlists".into(),
+                    name: "Another new song".into(),
+                    ..Default::default()
+                }
+                .into(),
+            ),
         ];
 
         dragged.truncate(count);
@@ -17885,7 +17904,7 @@ mod tests {
             for (offset, song) in songs.iter().enumerate() {
                 queue
                     .queue
-                    .insert(offset, PlayableItem::Track(song.clone()));
+                    .insert(offset, PlayableItem::Track(song.clone().into()));
             }
         }
         let uris: Vec<String> = songs.iter().map(|song| song.uri.clone()).collect();
@@ -18284,7 +18303,7 @@ mod tests {
             for (offset, song) in songs.iter().enumerate() {
                 queue
                     .queue
-                    .insert(3 + offset, PlayableItem::Track(song.clone()));
+                    .insert(3 + offset, PlayableItem::Track(song.clone().into()));
             }
         }
         app.manual_queue
@@ -18835,9 +18854,10 @@ mod tests {
                 items.items.truncate(4);
                 for (index, row) in items.items.iter_mut().enumerate() {
                     if let Some(PlayableItem::Track(track)) = &mut row.item {
-                        track.uri = format!("tidal:track:destination{index}");
-                        track.id = Some(format!("destination{index}"));
-                        track.name = format!("Destination {index}");
+                        std::sync::Arc::make_mut(track).uri =
+                            format!("tidal:track:destination{index}");
+                        std::sync::Arc::make_mut(track).id = Some(format!("destination{index}"));
+                        std::sync::Arc::make_mut(track).name = format!("Destination {index}");
                     }
                 }
                 items.total = Some(4);
@@ -18983,7 +19003,7 @@ mod tests {
             let mut target = track(0);
             target.name = "Drop target".into();
             target.uri = "tidal:track:destination".into();
-            let rows = vec![(PlayableItem::Track(target), None, None)];
+            let rows = vec![(PlayableItem::Track(target.into()), None, None)];
             if mode == "sorted" {
                 app.table_sorts.insert(
                     Page::Playlist("pl1".into()),
@@ -19144,7 +19164,7 @@ mod tests {
             assert!(count > 20);
             for (index, name) in [(0, "First song"), (count - 1, "Last song")] {
                 if let Some(PlayableItem::Track(track)) = &mut items[index].item {
-                    track.name = name.into();
+                    std::sync::Arc::make_mut(track).name = name.into();
                 }
             }
             let from = if upwards { count - 1 } else { 0 };
@@ -19424,11 +19444,14 @@ mod tests {
         let held = |from: usize, uri: &str| DragTrack {
             title: "Closer".into(),
             image: None,
-            items: vec![PlayableItem::Track(Track {
-                uri: uri.to_string(),
-                name: "Closer".into(),
-                ..Default::default()
-            })],
+            items: vec![PlayableItem::Track(
+                Track {
+                    uri: uri.to_string(),
+                    name: "Closer".into(),
+                    ..Default::default()
+                }
+                .into(),
+            )],
             from: Some(("pl1".into(), from as u32)),
             source_playlist: Some("pl1".into()),
         };
@@ -19522,7 +19545,7 @@ mod tests {
         let (ctx, mut app) = accessible_app("track-menu-ids");
         app.backend.set_offline(true);
         crate::ui::plugin_dom::test_overlay(Some(crate::luna::dom::DomOverlay::default()));
-        let item = PlayableItem::Track(track(0));
+        let item = PlayableItem::Track(track(0).into());
         let context = RowContext::Context {
             uri: "tidal:playlist:pl1".into(),
             editable_playlist: Some(("pl1".to_string(), None)),
@@ -19576,7 +19599,7 @@ mod tests {
     fn a_track_menu_follows_tidals_order() {
         let (ctx, mut app) = accessible_app("track-menu-order");
         app.backend.set_offline(true);
-        let item = PlayableItem::Track(track(0));
+        let item = PlayableItem::Track(track(0).into());
         let paint = |app: &mut App, context: &RowContext| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -19765,7 +19788,7 @@ mod tests {
         );
         // The player bar's menu has no Play next or Add to queue, as TIDAL's;
         // the demo plays this song, so its Credits are offered.
-        let item = PlayableItem::Track(track(0));
+        let item = PlayableItem::Track(track(0).into());
         let all = [keep.as_slice(), &["Go to track radio", "Go to album"]].concat();
         let labels = menu_labels(&ctx, &mut app, &all, |ui, app| {
             crate::ui::widgets::playing_menu(ui, app, &item, None)
@@ -19791,7 +19814,7 @@ mod tests {
     fn playlist_menus_remove_by_uri_and_offer_no_moves() {
         let (ctx, mut app) = accessible_app("sorted-remove-menu");
         app.backend.set_offline(true);
-        let item = PlayableItem::Track(track(0));
+        let item = PlayableItem::Track(track(0).into());
         let uri = item.uri().to_string();
         let editable = Some(("pl1".to_string(), None));
         let unsorted = RowContext::Context {
@@ -19874,7 +19897,10 @@ mod tests {
             "a read-only view must not offer removal"
         );
         // The multi-select menu removes the whole selection by URI too.
-        let songs = vec![PlayableItem::Track(track(0)), PlayableItem::Track(track(1))];
+        let songs = vec![
+            PlayableItem::Track(track(0).into()),
+            PlayableItem::Track(track(1).into()),
+        ];
         let frame = |ctx: &egui::Context,
                      app: &mut App,
                      songs: &[PlayableItem],
@@ -20484,7 +20510,7 @@ mod tests {
         );
         let seed = song.uri.clone();
         let id = crate::util::uri_id(&seed).expect("a track id").to_owned();
-        let mut cached = song.clone();
+        let mut cached = song.as_ref().clone();
         cached.album = None;
         cached.name = "Cached name".into();
         app.track_cache.clear();
@@ -20492,7 +20518,7 @@ mod tests {
         app.apply(
             Action::OpenSongRadio {
                 uri: seed.clone(),
-                track: Box::new(song.clone()),
+                track: Box::new(song.as_ref().clone()),
             },
             &ctx,
         );

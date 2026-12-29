@@ -409,13 +409,29 @@ fn song(
         &menu,
         Some(ui.make_persistent_id(("home-song-popup", id, &track.uri))),
         palette,
-        |ui| widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None),
+        |ui| {
+            widgets::item_menu(
+                ui,
+                app,
+                &PlayableItem::Track(track.clone().into()),
+                None,
+                None,
+            )
+        },
     );
     widgets::show_context_menu(
         &response,
         Some(ui.make_persistent_id(("home-song-context", id, &track.uri))),
         palette,
-        |ui| widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None),
+        |ui| {
+            widgets::item_menu(
+                ui,
+                app,
+                &PlayableItem::Track(track.clone().into()),
+                None,
+                None,
+            )
+        },
     );
 }
 

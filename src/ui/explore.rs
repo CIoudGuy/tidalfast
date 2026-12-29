@@ -579,7 +579,7 @@ fn track_table(app: &mut App, ui: &mut egui::Ui, items: &[ShelfItem], limit: Opt
     let songs: Vec<PlayableItem> = items
         .iter()
         .filter_map(|item| match item {
-            ShelfItem::Track(track) => Some(PlayableItem::Track(track.clone())),
+            ShelfItem::Track(track) => Some(PlayableItem::Track(track.clone().into())),
             _ => None,
         })
         .collect();

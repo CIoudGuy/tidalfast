@@ -125,7 +125,7 @@ impl App {
                 cached = util::uri_id(uri)
                     .and_then(|id| self.track_cache.get(id))
                     .cloned()
-                    .map(PlayableItem::Track);
+                    .map(PlayableItem::from);
                 cached.as_ref()
             }
         };
@@ -1192,12 +1192,15 @@ mod tests {
     }
 
     fn song(n: u32) -> PlayableItem {
-        PlayableItem::Track(Track {
-            uri: uri(n),
-            id: Some(n.to_string()),
-            name: format!("Song {n}"),
-            ..Track::default()
-        })
+        PlayableItem::Track(
+            Track {
+                uri: uri(n),
+                id: Some(n.to_string()),
+                name: format!("Song {n}"),
+                ..Track::default()
+            }
+            .into(),
+        )
     }
 
     fn states(app: &App) -> Vec<(String, DownloadState)> {
@@ -1762,12 +1765,15 @@ mod tests {
             ..CollectionHead::default()
         });
         app.backend.take_offline_commands();
-        let video = PlayableItem::Track(Track {
-            uri: "tidal:video:441699021".into(),
-            id: Some("441699021".into()),
-            name: "Music Video".into(),
-            ..Track::default()
-        });
+        let video = PlayableItem::Track(
+            Track {
+                uri: "tidal:video:441699021".into(),
+                id: Some("441699021".into()),
+                name: "Music Video".into(),
+                ..Track::default()
+            }
+            .into(),
+        );
         app.receive_offline_context(playlist.clone(), Ok((vec![song(1), video, song(2)], 0)));
         assert_eq!(
             app.backend.take_offline_commands(),

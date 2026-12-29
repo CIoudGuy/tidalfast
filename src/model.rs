@@ -2440,10 +2440,13 @@ mod downloads_tests {
     use crate::api::models::{PlayableItem, Track};
 
     fn track(uri: &str) -> PlayableItem {
-        PlayableItem::Track(Track {
-            uri: uri.into(),
-            ..Track::default()
-        })
+        PlayableItem::Track(
+            Track {
+                uri: uri.into(),
+                ..Track::default()
+            }
+            .into(),
+        )
     }
 
     #[test]

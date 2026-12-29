@@ -233,7 +233,11 @@ impl TidalCatalog {
                     |offset| async move {
                         let page = client.saved_tracks(offset, PAGE).await?;
                         Ok(super::models::Page {
-                            items: page.items.into_iter().map(|saved| saved.track).collect(),
+                            items: page
+                                .items
+                                .into_iter()
+                                .map(|saved| std::sync::Arc::unwrap_or_clone(saved.track))
+                                .collect(),
                             total: page.total,
                             limit: page.limit,
                             offset: page.offset,

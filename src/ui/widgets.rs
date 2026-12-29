@@ -10195,10 +10195,13 @@ mod tests {
     }
 
     fn song(uri: &str) -> PlayableItem {
-        PlayableItem::Track(Track {
-            uri: uri.to_string(),
-            ..Default::default()
-        })
+        PlayableItem::Track(
+            Track {
+                uri: uri.to_string(),
+                ..Default::default()
+            }
+            .into(),
+        )
     }
 
     /// element-hider's "Hide This Element" sets `display: none` on the cell
@@ -10210,22 +10213,25 @@ mod tests {
         use crate::api::models::{Album, ArtistRef};
         use crate::luna::dom::{DomOverlay, HostOverride, Style};
         use crate::luna::dom_anchors::keys::row_cell;
-        let item = PlayableItem::Track(Track {
-            uri: "tidal:track:1".into(),
-            name: "Quiet Title".into(),
-            duration_ms: 185_000,
-            artists: vec![ArtistRef {
-                id: Some("a".into()),
-                name: "Quiet Artist".into(),
+        let item = PlayableItem::Track(
+            Track {
+                uri: "tidal:track:1".into(),
+                name: "Quiet Title".into(),
+                duration_ms: 185_000,
+                artists: vec![ArtistRef {
+                    id: Some("a".into()),
+                    name: "Quiet Artist".into(),
+                    ..Default::default()
+                }],
+                album: Some(Album {
+                    id: "al".into(),
+                    name: "Quiet Album".into(),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }],
-            album: Some(Album {
-                id: "al".into(),
-                name: "Quiet Album".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+            }
+            .into(),
+        );
         let context = RowContext::Queue;
         let drawn = |hide: &[&str]| {
             let hosts = hide
@@ -10535,14 +10541,20 @@ mod tests {
             title: "Fitraten (VDJ Fly LoFi)".into(),
             image: None,
             items: vec![
-                PlayableItem::Track(Track {
-                    name: "Kora Panna".into(),
-                    ..Default::default()
-                }),
-                PlayableItem::Track(Track {
-                    name: "Fitraten (VDJ Fly LoFi)".into(),
-                    ..Default::default()
-                }),
+                PlayableItem::Track(
+                    Track {
+                        name: "Kora Panna".into(),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+                PlayableItem::Track(
+                    Track {
+                        name: "Fitraten (VDJ Fly LoFi)".into(),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
             ],
             from: None,
             source_playlist: None,

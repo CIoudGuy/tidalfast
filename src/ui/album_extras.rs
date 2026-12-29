@@ -333,10 +333,10 @@ fn recommended_row(
         app.actions.push(Action::AddToPlaylist {
             playlist_id: playlist_id.to_string(),
             playlist_name: playlist_name.to_string(),
-            items: vec![PlayableItem::Track(song.clone())],
+            items: vec![PlayableItem::Track(song.clone().into())],
         });
     }
-    let item = PlayableItem::Track(song.clone());
+    let item = PlayableItem::Track(song.clone().into());
     widgets::track_drag_source(ui, &response, &item, song.image(64));
     egui::Popup::context_menu(&response)
         .id(ui.make_persistent_id(("recommended-song-menu", index)))
@@ -460,10 +460,13 @@ mod tests {
 
     fn row(uri: &str) -> PlaylistItem {
         PlaylistItem {
-            item: Some(PlayableItem::Track(Track {
-                uri: uri.into(),
-                ..Default::default()
-            })),
+            item: Some(PlayableItem::Track(
+                Track {
+                    uri: uri.into(),
+                    ..Default::default()
+                }
+                .into(),
+            )),
             ..Default::default()
         }
     }

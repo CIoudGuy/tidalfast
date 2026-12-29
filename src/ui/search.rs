@@ -1193,11 +1193,11 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
     }
     match row.menu {
         RowMenu::Track(track) => {
-            let item = PlayableItem::Track(track.clone());
+            let item = PlayableItem::Track(track.clone().into());
             widgets::track_drag_source(ui, &response, &item, track.image(64));
         }
         RowMenu::Video(video) => {
-            let item = PlayableItem::Track(video.as_track());
+            let item = PlayableItem::Track(video.as_track().into());
             widgets::track_drag_source(ui, &response, &item, pick_image(&video.images, 64));
         }
         RowMenu::Album(album) => {
@@ -1296,7 +1296,13 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
                 widgets::playlist_menu(ui, app, playlist);
             }
             RowMenu::Track(track) => {
-                widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None);
+                widgets::item_menu(
+                    ui,
+                    app,
+                    &PlayableItem::Track(track.clone().into()),
+                    None,
+                    None,
+                );
             }
             RowMenu::Video(video) => {
                 super::videos::menu(ui, app, video, std::slice::from_ref(video));
@@ -1372,12 +1378,7 @@ fn songs(
         .collect::<Vec<_>>()
         .into();
     let context = RowContext::Uris(Arc::clone(&uris));
-    let items: Vec<PlayableItem> = page
-        .items
-        .iter()
-        .cloned()
-        .map(PlayableItem::Track)
-        .collect();
+    let items: Vec<PlayableItem> = page.items.iter().cloned().map(PlayableItem::from).collect();
     for (index, item) in items.iter().take(limit).enumerate() {
         widgets::track_row(
             ui,
@@ -2527,7 +2528,13 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
     });
     let hit_menu = |ui: &mut egui::Ui, app: &mut App| match hit {
         TopHit::Track(track) | TopHit::Upload(track) => {
-            widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None);
+            widgets::item_menu(
+                ui,
+                app,
+                &PlayableItem::Track(track.clone().into()),
+                None,
+                None,
+            );
         }
         TopHit::Album(album) => widgets::album_menu(ui, app, album),
         TopHit::Artist(artist) => {

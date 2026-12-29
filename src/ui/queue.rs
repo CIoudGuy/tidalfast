@@ -592,7 +592,7 @@ fn recents_contents_body(
     widgets::virtual_rows(ui, items.len(), row_height, |ui, index| {
         let entry = &items[index];
         // Need owned PlayableItem for track_row; clone track.
-        let item = PlayableItem::Track(entry.track.clone());
+        let item = PlayableItem::Track(entry.track.clone().into());
         let context = RowContext::Uris(Arc::from([entry.track.uri.clone()]));
         widgets::track_row(
             ui,
@@ -1124,7 +1124,7 @@ fn floating_history(app: &mut App, ui: &mut egui::Ui) {
         let count = app.queue_history.len();
         widgets::virtual_rows(ui, count, ROW + gap, |ui, index| {
             let width = ui.available_width();
-            let item = PlayableItem::Track(app.queue_history[index].clone());
+            let item = PlayableItem::Track(app.queue_history[index].clone().into());
             ui.scope(|ui| {
                 ui.multiply_opacity(0.55);
                 floating_row(app, ui, &item, FloatingRow::History(index));
@@ -1732,11 +1732,14 @@ mod history_click_tests {
     fn click_next_up(app: &mut App, presses: &[f64]) {
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let item = PlayableItem::Track(crate::api::models::Track {
-            uri: "tidal:track:7".into(),
-            name: "Song 7".into(),
-            ..Default::default()
-        });
+        let item = PlayableItem::Track(
+            crate::api::models::Track {
+                uri: "tidal:track:7".into(),
+                name: "Song 7".into(),
+                ..Default::default()
+            }
+            .into(),
+        );
         let pos = egui::pos2(100.0, 20.0);
         let run = |app: &mut App, time: f64, events: Vec<egui::Event>| {
             let mut output = ctx.run_ui(
@@ -1892,8 +1895,10 @@ mod one_scroll_tests {
         );
         app.queue_history = (0..30).map(track).collect();
         app.queue = Loadable::Loaded(Queue {
-            currently_playing: Some(PlayableItem::Track(track(100))),
-            queue: (101..160).map(|n| PlayableItem::Track(track(n))).collect(),
+            currently_playing: Some(PlayableItem::Track(track(100).into())),
+            queue: (101..160)
+                .map(|n| PlayableItem::Track(track(n).into()))
+                .collect(),
         });
         app
     }
@@ -2153,7 +2158,7 @@ mod one_scroll_tests {
         if let Loadable::Loaded(queue) = &mut app.queue
             && let Some(PlayableItem::Track(track)) = &mut queue.currently_playing
         {
-            track.artists = vec![crate::api::models::ArtistRef {
+            std::sync::Arc::make_mut(track).artists = vec![crate::api::models::ArtistRef {
                 id: Some("5".into()),
                 name: "Artist Five".into(),
                 ..Default::default()
@@ -2534,12 +2539,15 @@ mod beside_page_tests {
             "fullscreen lyrics must count as now_playing::open for translucent queue styling"
         );
 
-        let item = crate::api::models::PlayableItem::Track(crate::api::models::Track {
-            id: Some("1".into()),
-            uri: "tidal:track:1".into(),
-            name: "Current Song".into(),
-            ..Default::default()
-        });
+        let item = crate::api::models::PlayableItem::Track(
+            crate::api::models::Track {
+                id: Some("1".into()),
+                uri: "tidal:track:1".into(),
+                name: "Current Song".into(),
+                ..Default::default()
+            }
+            .into(),
+        );
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let mut out = ctx.run_ui(
@@ -2624,8 +2632,8 @@ mod beside_page_tests {
         });
         app.local.playback = crate::tidal_engine::Playback::Playing;
         app.queue = crate::model::Loadable::Loaded(crate::api::models::Queue {
-            currently_playing: Some(crate::api::models::PlayableItem::Track(current)),
-            queue: vec![crate::api::models::PlayableItem::Track(upcoming)],
+            currently_playing: Some(crate::api::models::PlayableItem::Track(current.into())),
+            queue: vec![crate::api::models::PlayableItem::Track(upcoming.into())],
         });
 
         let ctx = egui::Context::default();

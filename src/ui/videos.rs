@@ -480,7 +480,9 @@ fn card(
             crate::model::DragTrack {
                 title: video.name.clone(),
                 image: pick_image(&video.images, 160).map(str::to_string),
-                items: vec![crate::api::models::PlayableItem::Track(video.as_track())],
+                items: vec![crate::api::models::PlayableItem::Track(
+                    video.as_track().into(),
+                )],
                 from: None,
                 source_playlist: None,
             },
@@ -614,7 +616,9 @@ pub(crate) fn menu(ui: &mut Ui, app: &mut App, video: &Video, list: &[Video]) {
     if widgets::menu_item(ui, &palette, None, &gettext(locale, "Play next")) {
         app.actions.push(Action::CacheVideos(vec![video.clone()]));
         app.actions.push(Action::InsertInQueue {
-            items: vec![crate::api::models::PlayableItem::Track(video.as_track())],
+            items: vec![crate::api::models::PlayableItem::Track(
+                video.as_track().into(),
+            )],
             position: 0,
         });
     }
@@ -629,7 +633,9 @@ pub(crate) fn menu(ui: &mut Ui, app: &mut App, video: &Video, list: &[Video]) {
     super::menus::add_to_playlist(
         ui,
         app,
-        &[crate::api::models::PlayableItem::Track(video.as_track())],
+        &[crate::api::models::PlayableItem::Track(
+            video.as_track().into(),
+        )],
     );
     super::menus::video_collection_toggle(ui, app, video);
     super::menus::save_later_toggle(

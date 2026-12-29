@@ -1322,13 +1322,13 @@ fn track_menu(
         &uri,
         Some(match video {
             Some(video) => crate::save_later::Saved::Video(video),
-            None => crate::save_later::Saved::Track(track.clone()),
+            None => crate::save_later::Saved::Track(track.as_ref().clone()),
         }),
     );
     if !is_video && menu_item(ui, &palette, None, &gettext(locale, "Go to track radio")) {
         app.actions.push(Action::OpenSongRadio {
             uri: uri.clone(),
-            track: Box::new(track.clone()),
+            track: Box::new(track.as_ref().clone()),
         });
     }
     // Not on the album's own page.
@@ -1357,7 +1357,7 @@ fn track_menu(
                 .push(Action::SetNowPlayingTab(Some(NowPlayingTab::Credits)));
         } else {
             app.actions
-                .push(Action::ShowTrackCredits(Box::new(track.clone())));
+                .push(Action::ShowTrackCredits(Box::new(track.as_ref().clone())));
         }
     }
     go_to_artist(ui, app, &track.artists);
@@ -1510,7 +1510,7 @@ fn loaded_tracks(app: &App, uri: &str) -> Option<Vec<PlayableItem>> {
                     .items
                     .iter()
                     .cloned()
-                    .map(PlayableItem::Track)
+                    .map(PlayableItem::from)
                     .collect()
             })
         }
@@ -1531,7 +1531,7 @@ fn loaded_tracks(app: &App, uri: &str) -> Option<Vec<PlayableItem>> {
                     .items
                     .iter()
                     .cloned()
-                    .map(PlayableItem::Track)
+                    .map(PlayableItem::from)
                     .collect()
             })
         }
@@ -1542,7 +1542,7 @@ fn loaded_tracks(app: &App, uri: &str) -> Option<Vec<PlayableItem>> {
                     .items
                     .iter()
                     .cloned()
-                    .map(PlayableItem::Track)
+                    .map(PlayableItem::from)
                     .collect()
             })
         }
@@ -2080,25 +2080,34 @@ mod share_tests {
     fn picked_menu_adds_queue_many_and_excludes_videos_from_downloads() {
         let mut app = test_app("picked");
         app.settings.allow_explicit = false;
-        let clean = PlayableItem::Track(Track {
-            id: Some("10".into()),
-            uri: "tidal:track:10".into(),
-            name: "Clean Track".into(),
-            ..Default::default()
-        });
-        let explicit = PlayableItem::Track(Track {
-            id: Some("11".into()),
-            uri: "tidal:track:11".into(),
-            name: "Explicit Track".into(),
-            explicit: true,
-            ..Default::default()
-        });
-        let video = PlayableItem::Track(Track {
-            id: Some("99".into()),
-            uri: "tidal:video:99".into(),
-            name: "Music Video".into(),
-            ..Default::default()
-        });
+        let clean = PlayableItem::Track(
+            Track {
+                id: Some("10".into()),
+                uri: "tidal:track:10".into(),
+                name: "Clean Track".into(),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let explicit = PlayableItem::Track(
+            Track {
+                id: Some("11".into()),
+                uri: "tidal:track:11".into(),
+                name: "Explicit Track".into(),
+                explicit: true,
+                ..Default::default()
+            }
+            .into(),
+        );
+        let video = PlayableItem::Track(
+            Track {
+                id: Some("99".into()),
+                uri: "tidal:video:99".into(),
+                name: "Music Video".into(),
+                ..Default::default()
+            }
+            .into(),
+        );
         let songs = vec![clean, explicit, video.clone()];
         let ctx = egui::Context::default();
         theme::install(&ctx);
@@ -2201,18 +2210,21 @@ mod share_tests {
     #[test]
     fn track_menu_video_branch_omits_radio_and_download_and_saves_video() {
         let mut app = test_app("video-track-menu");
-        let video_item = PlayableItem::Track(Track {
-            id: Some("441699021".into()),
-            uri: "tidal:video:441699021".into(),
-            name: "Around the World".into(),
-            artists: vec![ArtistRef {
-                id: Some("1".into()),
-                name: "Daft Punk".into(),
+        let video_item = PlayableItem::Track(
+            Track {
+                id: Some("441699021".into()),
+                uri: "tidal:video:441699021".into(),
+                name: "Around the World".into(),
+                artists: vec![ArtistRef {
+                    id: Some("1".into()),
+                    name: "Daft Punk".into(),
+                    ..Default::default()
+                }],
+                duration_ms: 240_000,
                 ..Default::default()
-            }],
-            duration_ms: 240_000,
-            ..Default::default()
-        });
+            }
+            .into(),
+        );
         let row_ctx = RowContext::Context {
             uri: "tidal:playlist:p1".into(),
             editable_playlist: Some(("p1".into(), None)),
@@ -2285,12 +2297,15 @@ mod share_tests {
         let mut app = test_app("add-to-luna");
         app.settings.plugins.luna_enabled = true;
         app.plugins.start_luna(app.dirs.config.clone());
-        let item = PlayableItem::Track(Track {
-            id: Some("777".into()),
-            uri: "tidal:track:777".into(),
-            name: "Track".into(),
-            ..Default::default()
-        });
+        let item = PlayableItem::Track(
+            Track {
+                id: Some("777".into()),
+                uri: "tidal:track:777".into(),
+                name: "Track".into(),
+                ..Default::default()
+            }
+            .into(),
+        );
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut out = ctx.run_ui(

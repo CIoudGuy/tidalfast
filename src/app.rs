@@ -2028,16 +2028,19 @@ impl App {
     pub fn now_playing_item(&self) -> Option<PlayableItem> {
         let now = self.now_playing_shared()?;
         if let Some(track) = now.id.as_deref().and_then(|id| self.track_cache.get(id)) {
-            return Some(PlayableItem::Track(track.clone()));
+            return Some(PlayableItem::Track(track.clone().into()));
         }
-        Some(PlayableItem::Track(Track {
-            id: now.id.clone(),
-            uri: now.uri.clone(),
-            name: now.title.clone(),
-            artists: now.artists.clone(),
-            duration_ms: now.duration_ms,
-            ..Track::default()
-        }))
+        Some(PlayableItem::Track(
+            Track {
+                id: now.id.clone(),
+                uri: now.uri.clone(),
+                name: now.title.clone(),
+                artists: now.artists.clone(),
+                duration_ms: now.duration_ms,
+                ..Track::default()
+            }
+            .into(),
+        ))
     }
 
     /// Where the song is in what is heard, for following its lyrics. Local
@@ -2289,12 +2292,14 @@ impl App {
         // playlist, a mix, an artist's top tracks), or from anywhere else
         // the app saw it.
         let track = self.known_track(id).filter(|track| track.uri == uri)?;
-        let item = PlayableItem::Track(track);
+        let item = PlayableItem::Track(track.into());
         if !crate::ui::widgets::row_allowed(&item, self.content_filter()) {
             return None;
         }
         let PlayableItem::Track(track) = item;
-        Some(crate::api::tidal_catalog::local_track(track))
+        Some(crate::api::tidal_catalog::local_track(
+            std::sync::Arc::unwrap_or_clone(track),
+        ))
     }
 
     fn cached_track_preview(&self, uri: &str, position_ms: u32) -> Option<NowPlaying> {
@@ -4545,7 +4550,9 @@ impl App {
                     .items
                     .iter()
                     .find_map(|item| match item.playable() {
-                        Some(PlayableItem::Track(track)) if track.uri == uri => Some(track.clone()),
+                        Some(PlayableItem::Track(track)) if track.uri == uri => {
+                            Some(track.as_ref().clone())
+                        }
                         _ => None,
                     })
             })
@@ -4563,7 +4570,7 @@ impl App {
                 .items
                 .iter()
                 .find(|item| item.track.uri == uri)
-                .map(|item| item.track.clone())
+                .map(|item| item.track.as_ref().clone())
         } else {
             None
         };
@@ -6507,7 +6514,7 @@ impl App {
             .iter()
             .map(|(item, _)| {
                 let PlayableItem::Track(track) = item;
-                (track.uri.as_str(), track)
+                (track.uri.as_str(), track.as_ref())
             })
             .collect();
         uris.iter()
@@ -6655,7 +6662,7 @@ impl App {
         let items: Vec<crate::api::models::PlaylistItem> = tracks
             .into_iter()
             .map(|track| crate::api::models::PlaylistItem {
-                item: Some(PlayableItem::Track(track)),
+                item: Some(PlayableItem::Track(track.into())),
                 ..Default::default()
             })
             .collect();
@@ -7726,7 +7733,9 @@ impl App {
         let track = track.clone();
         queue.currently_playing = Some(item);
         if let Some(id) = util::uri_id(&uri) {
-            self.track_cache.entry(id.to_owned()).or_insert(track);
+            self.track_cache
+                .entry(id.to_owned())
+                .or_insert_with(|| std::sync::Arc::unwrap_or_clone(track));
         }
         self.consume_manual_queue_head(&uri);
         self.queue_start_pending = Some(self.target());
@@ -9076,7 +9085,7 @@ impl App {
                 result,
             } => match result {
                 Ok(tracks) => {
-                    let items = tracks.into_iter().map(PlayableItem::Track).collect();
+                    let items = tracks.into_iter().map(PlayableItem::from).collect();
                     self.request_playlist_add(playlist_id, playlist_name, items, None);
                 }
                 Err(error) => self.toast_error(
@@ -9102,7 +9111,7 @@ impl App {
                                     self.track_cache.insert(id.to_string(), track.clone());
                                 }
                             }
-                            let items = tracks.into_iter().map(PlayableItem::Track).collect();
+                            let items = tracks.into_iter().map(PlayableItem::from).collect();
                             self.play_songs_next(items);
                         }
                     }
@@ -10040,7 +10049,7 @@ impl App {
                         }
                         self.resolve_pasted_song(
                             &format!("tidal:track:{id}"),
-                            Some(PlayableItem::Track(track.clone())),
+                            Some(PlayableItem::Track(track.clone().into())),
                         );
                         self.complete_queue_rows(&track);
                         self.track_cache.insert(id.clone(), track);
@@ -11175,11 +11184,10 @@ impl App {
                 for row in &mut cache.items {
                     if let Some(PlayableItem::Track(track)) = row.item.as_mut()
                         && let Some(playable) = self.playlist_availability.get(&track.uri)
+                        && track.is_playable != Some(*playable)
                     {
-                        if track.is_playable != Some(*playable) {
-                            cache.appendable = false;
-                        }
-                        track.is_playable = Some(*playable);
+                        cache.appendable = false;
+                        std::sync::Arc::make_mut(track).is_playable = Some(*playable);
                     }
                 }
                 if fill_availability(&self.playlist_availability, &mut page.items.items) {
@@ -11781,7 +11789,7 @@ impl App {
                         .items
                         .iter()
                         .filter_map(|item| match item.item.as_ref()? {
-                            PlayableItem::Track(track) => Some(track.clone()),
+                            PlayableItem::Track(track) => Some(track.as_ref().clone()),
                         })
                         .collect()
                 }),
@@ -12189,13 +12197,16 @@ impl App {
     /// answer completes it.
     fn optimistic_queue_item(&self, uri: &str, label: &str) -> PlayableItem {
         if let Some(track) = self.known_item(uri) {
-            return PlayableItem::Track(track);
+            return PlayableItem::Track(track.into());
         }
-        PlayableItem::Track(crate::api::models::Track {
-            uri: uri.to_string(),
-            name: label.to_string(),
-            ..Default::default()
-        })
+        PlayableItem::Track(
+            crate::api::models::Track {
+                uri: uri.to_string(),
+                name: label.to_string(),
+                ..Default::default()
+            }
+            .into(),
+        )
     }
 
     fn expire_pending_queue_adds(&mut self) {
@@ -12533,7 +12544,7 @@ impl App {
             return Some(item.clone());
         }
         let id = uri.strip_prefix("tidal:track:")?;
-        self.read_cached_track(id).map(PlayableItem::Track)
+        self.read_cached_track(id).map(PlayableItem::from)
     }
 
     /// Records TIDAL's answer for a pasted song link: the song, or `None`
@@ -15387,7 +15398,7 @@ impl App {
                         .items
                         .iter()
                         .cloned()
-                        .map(PlayableItem::Track)
+                        .map(PlayableItem::from)
                         .collect()
                 }),
             _ => return,
@@ -16391,18 +16402,22 @@ impl App {
                     .items
                     .iter()
                     .find(|item| item.track.uri == uri)
-                    .map(|item| item.track.clone())
+                    .map(|item| item.track.as_ref().clone())
             })
             .or_else(|| {
                 self.now_playing_item().and_then(|item| match item {
-                    PlayableItem::Track(track) if track.uri == uri => Some(track),
+                    PlayableItem::Track(track) if track.uri == uri => {
+                        Some(std::sync::Arc::unwrap_or_clone(track))
+                    }
                     _ => None,
                 })
             })
             .or_else(|| {
                 self.table_rows.values().find_map(|table| {
                     table.items.iter().find_map(|(item, _, _)| match item {
-                        PlayableItem::Track(track) if track.uri == uri => Some(track.clone()),
+                        PlayableItem::Track(track) if track.uri == uri => {
+                            Some(track.as_ref().clone())
+                        }
                         _ => None,
                     })
                 })
@@ -16604,7 +16619,7 @@ fn fill_availability(availability: &HashMap<String, bool>, items: &mut [Playlist
             && track.is_playable.is_none()
             && availability.get(&track.uri) == Some(&false)
         {
-            track.is_playable = Some(false);
+            std::sync::Arc::make_mut(track).is_playable = Some(false);
             changed = true;
         }
     }
@@ -17443,11 +17458,14 @@ mod tests {
             ..Default::default()
         });
         let row = |uri: &str, is_playable: Option<bool>| crate::api::models::PlaylistItem {
-            item: Some(PlayableItem::Track(Track {
-                uri: uri.into(),
-                is_playable,
-                ..Default::default()
-            })),
+            item: Some(PlayableItem::Track(
+                Track {
+                    uri: uri.into(),
+                    is_playable,
+                    ..Default::default()
+                }
+                .into(),
+            )),
             ..Default::default()
         };
         let items =
@@ -17547,11 +17565,14 @@ mod tests {
 
     fn availability_row(playable: Option<bool>) -> PlaylistItem {
         PlaylistItem {
-            item: Some(PlayableItem::Track(Track {
-                uri: "tidal:track:availability".into(),
-                is_playable: playable,
-                ..Default::default()
-            })),
+            item: Some(PlayableItem::Track(
+                Track {
+                    uri: "tidal:track:availability".into(),
+                    is_playable: playable,
+                    ..Default::default()
+                }
+                .into(),
+            )),
             ..Default::default()
         }
     }
@@ -19644,11 +19665,14 @@ mod tests {
         use crate::api::models::{Queue, Track};
         let mut app = app_with_session("live-upcoming", &SessionState::default());
         let row = |n: u32| {
-            PlayableItem::Track(Track {
-                id: Some(n.to_string()),
-                uri: format!("tidal:track:{n}"),
-                ..Default::default()
-            })
+            PlayableItem::Track(
+                Track {
+                    id: Some(n.to_string()),
+                    uri: format!("tidal:track:{n}"),
+                    ..Default::default()
+                }
+                .into(),
+            )
         };
         app.manual_queue = vec!["tidal:track:1".into()];
         app.queue = Loadable::Loaded(Queue {
@@ -19828,12 +19852,15 @@ mod tests {
         use crate::api::models::{PlayableItem, PlaylistItem, Track};
         use crate::model::PagedList;
         let row = |uri: &str| PlaylistItem {
-            item: Some(PlayableItem::Track(Track {
-                id: Some(uri.rsplit(':').next().unwrap().into()),
-                uri: uri.into(),
-                name: uri.into(),
-                ..Default::default()
-            })),
+            item: Some(PlayableItem::Track(
+                Track {
+                    id: Some(uri.rsplit(':').next().unwrap().into()),
+                    uri: uri.into(),
+                    name: uri.into(),
+                    ..Default::default()
+                }
+                .into(),
+            )),
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -19904,10 +19931,13 @@ mod tests {
         use crate::api::models::{PlayableItem, PlaylistItem, Track};
         use crate::model::PagedList;
         let row = |uri: &str| PlaylistItem {
-            item: Some(PlayableItem::Track(Track {
-                uri: uri.into(),
-                ..Default::default()
-            })),
+            item: Some(PlayableItem::Track(
+                Track {
+                    uri: uri.into(),
+                    ..Default::default()
+                }
+                .into(),
+            )),
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -19971,10 +20001,13 @@ mod tests {
     }
 
     fn queued_song(uri: &str) -> crate::api::models::PlayableItem {
-        crate::api::models::PlayableItem::Track(crate::api::models::Track {
-            uri: uri.into(),
-            ..Default::default()
-        })
+        crate::api::models::PlayableItem::Track(
+            crate::api::models::Track {
+                uri: uri.into(),
+                ..Default::default()
+            }
+            .into(),
+        )
     }
 
     fn loaded_queue(current: &str, next: &[&str]) -> Loadable<Queue> {
@@ -20033,12 +20066,15 @@ mod tests {
         app.local.playback = Playback::Playing;
         app.queue = Loadable::Loaded(Queue {
             currently_playing: Some(queued_song("tidal:track:a")),
-            queue: vec![crate::api::models::PlayableItem::Track(Track {
-                id: Some("b".into()),
-                uri: "tidal:track:b".into(),
-                name: "Second Song".into(),
-                ..Default::default()
-            })],
+            queue: vec![crate::api::models::PlayableItem::Track(
+                Track {
+                    id: Some("b".into()),
+                    uri: "tidal:track:b".into(),
+                    name: "Second Song".into(),
+                    ..Default::default()
+                }
+                .into(),
+            )],
         });
         assert!(!app.track_cache.contains_key("b"));
         app.apply(Action::Next, &egui::Context::default());
@@ -20721,11 +20757,14 @@ mod tests {
         let mut app = test_app("play-next-content");
         app.settings.allow_ai = false;
         let item = |id: &str, explicit: bool, ai: bool| {
-            PlayableItem::Track(Track {
-                explicit,
-                ai,
-                ..album_queue_track(id)
-            })
+            PlayableItem::Track(
+                Track {
+                    explicit,
+                    ai,
+                    ..album_queue_track(id)
+                }
+                .into(),
+            )
         };
         app.play_songs_next(vec![
             item("ai", false, true),
@@ -20746,12 +20785,15 @@ mod tests {
         app.settings.allow_ai = true;
         app.backend.set_offline(true);
         let row = |uri: &str, explicit: bool, ai: bool| crate::api::models::PlaylistItem {
-            item: Some(PlayableItem::Track(Track {
-                uri: uri.to_string(),
-                explicit,
-                ai,
-                ..Default::default()
-            })),
+            item: Some(PlayableItem::Track(
+                Track {
+                    uri: uri.to_string(),
+                    explicit,
+                    ai,
+                    ..Default::default()
+                }
+                .into(),
+            )),
             ..Default::default()
         };
         app.playlist_pages.insert(
@@ -20892,9 +20934,10 @@ mod tests {
             ..Default::default()
         };
         let engine_copy = |track: Track| {
-            PlayableItem::Track(crate::backend::track_from_local(
-                &crate::api::tidal_catalog::local_track(track),
-            ))
+            PlayableItem::Track(
+                crate::backend::track_from_local(&crate::api::tidal_catalog::local_track(track))
+                    .into(),
+            )
         };
         app.album_pages.insert(
             "A1".into(),
@@ -20943,11 +20986,11 @@ mod tests {
                 items: vec![
                     SavedTrack {
                         added_at: None,
-                        track: song("908"),
+                        track: song("908").into(),
                     },
                     SavedTrack {
                         added_at: None,
-                        track: song("909"),
+                        track: song("909").into(),
                     },
                 ],
                 total: 2,
@@ -21888,15 +21931,15 @@ mod tests {
         }
         app.apply(
             Action::InsertInQueue {
-                items: vec![PlayableItem::Track(diced.clone())],
+                items: vec![PlayableItem::Track(diced.clone().into())],
                 position: 0,
             },
             &ctx,
         );
         let want = vec![
-            PlayableItem::Track(diced),
-            PlayableItem::Track(stay),
-            PlayableItem::Track(aston),
+            PlayableItem::Track(diced.into()),
+            PlayableItem::Track(stay.into()),
+            PlayableItem::Track(aston.into()),
             queued_song("tidal:track:ctx"),
         ];
         assert_eq!(shown_rows(&app), want, "every row is whole at once");
@@ -21992,7 +22035,7 @@ mod tests {
                 items.windows.insert(
                     900,
                     vec![PlaylistItem {
-                        item: Some(PlayableItem::Track(song)),
+                        item: Some(PlayableItem::Track(song.into())),
                         ..Default::default()
                     }],
                 );
@@ -22044,7 +22087,7 @@ mod tests {
                 },
                 &ctx,
             );
-            if shown_rows(&app)[0] != PlayableItem::Track(song) {
+            if shown_rows(&app)[0] != PlayableItem::Track(song.into()) {
                 bare.push(place);
             }
         }
@@ -22096,7 +22139,7 @@ mod tests {
             result: Ok(answer.clone()),
         });
         let rows = shown_rows(&app);
-        assert_eq!(rows[0], PlayableItem::Track(answer));
+        assert_eq!(rows[0], PlayableItem::Track(answer.into()));
         assert_eq!(
             rows.iter().map(PlayableItem::uri).collect::<Vec<_>>(),
             ["tidal:track:55", "tidal:track:56", "tidal:track:ctx"],
@@ -22123,11 +22166,14 @@ mod tests {
         add(&mut app);
         app.apply(
             Action::InsertInQueue {
-                items: vec![PlayableItem::Track(Track {
-                    uri: "tidal:video:77".into(),
-                    name: "Clip".into(),
-                    ..Default::default()
-                })],
+                items: vec![PlayableItem::Track(
+                    Track {
+                        uri: "tidal:video:77".into(),
+                        name: "Clip".into(),
+                        ..Default::default()
+                    }
+                    .into(),
+                )],
                 position: 0,
             },
             &ctx,
@@ -22190,7 +22236,7 @@ mod tests {
         let known = whole_song("101", "Stay Schemin");
         app.apply(
             Action::InsertInQueue {
-                items: vec![PlayableItem::Track(known.clone())],
+                items: vec![PlayableItem::Track(known.clone().into())],
                 position: 0,
             },
             &ctx,
@@ -22205,22 +22251,25 @@ mod tests {
         let engine_full = whole_song("57", "Maybach Music");
         // The engine has looked the second song up; it lists the first
         // with its title only.
-        let title_only = PlayableItem::Track(Track {
-            uri: known.uri.clone(),
-            name: known.name.clone(),
-            ..Default::default()
-        });
+        let title_only = PlayableItem::Track(
+            Track {
+                uri: known.uri.clone(),
+                name: known.name.clone(),
+                ..Default::default()
+            }
+            .into(),
+        );
         engine_reads(
             &mut app,
             vec![
                 title_only,
-                PlayableItem::Track(engine_full.clone()),
+                PlayableItem::Track(engine_full.clone().into()),
                 queued_song("tidal:track:ctx"),
             ],
         );
         let rows = shown_rows(&app);
-        assert_eq!(rows[0], PlayableItem::Track(known));
-        assert_eq!(rows[1], PlayableItem::Track(engine_full));
+        assert_eq!(rows[0], PlayableItem::Track(known.into()));
+        assert_eq!(rows[1], PlayableItem::Track(engine_full.into()));
     }
 
     /// A response superseded by a newer request is ignored.
@@ -24008,7 +24057,8 @@ mod tests {
             track: Track {
                 album: Some(album("liked-album")),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         });
         app.playlist_pages.insert(
@@ -24016,10 +24066,13 @@ mod tests {
             PlaylistPage {
                 items: PagedList {
                     items: vec![PlaylistItem {
-                        item: Some(PlayableItem::Track(Track {
-                            album: Some(album("playlist-album")),
-                            ..Default::default()
-                        })),
+                        item: Some(PlayableItem::Track(
+                            Track {
+                                album: Some(album("playlist-album")),
+                                ..Default::default()
+                            }
+                            .into(),
+                        )),
                         ..Default::default()
                     }],
                     ..Default::default()
@@ -25744,13 +25797,13 @@ mod tests {
         app.add_to_playlist_now(
             "second".into(),
             "Second".into(),
-            vec![PlayableItem::Track(track.clone())],
+            vec![PlayableItem::Track(track.clone().into())],
             None,
         );
         app.add_to_playlist_now(
             "first".into(),
             "First".into(),
-            vec![PlayableItem::Track(track)],
+            vec![PlayableItem::Track(track.into())],
             Some(0),
         );
         assert_eq!(app.recent_playlist_ids, ["first", "second"]);
@@ -26068,12 +26121,15 @@ mod tests {
         app.remote = Some(RemoteSnapshot {
             state: PlaybackState {
                 is_playing: true,
-                item: Some(PlayableItem::Track(Track {
-                    id: Some("remote".into()),
-                    uri: "tidal:track:remote".into(),
-                    name: "Remote".into(),
-                    ..Track::default()
-                })),
+                item: Some(PlayableItem::Track(
+                    Track {
+                        id: Some("remote".into()),
+                        uri: "tidal:track:remote".into(),
+                        name: "Remote".into(),
+                        ..Track::default()
+                    }
+                    .into(),
+                )),
                 ..Default::default()
             },
             received_at: Instant::now(),
@@ -26497,11 +26553,14 @@ mod tests {
         let mut app = headless_app();
         crate::ui::collection::cached_table_items(&mut app, Page::LikedSongs, 0, 0, 0, || {
             vec![(
-                PlayableItem::Track(Track {
-                    name: "Hold".into(),
-                    uri: "tidal:track:hold".into(),
-                    ..Track::default()
-                }),
+                PlayableItem::Track(
+                    Track {
+                        name: "Hold".into(),
+                        uri: "tidal:track:hold".into(),
+                        ..Track::default()
+                    }
+                    .into(),
+                ),
                 None,
                 None,
             )]
@@ -26511,11 +26570,14 @@ mod tests {
         assert!(app.table_rows.is_empty());
         crate::ui::collection::cached_table_items(&mut app, Page::LikedSongs, 0, 0, 0, || {
             vec![(
-                PlayableItem::Track(Track {
-                    name: "Fresh".into(),
-                    uri: "tidal:track:fresh".into(),
-                    ..Track::default()
-                }),
+                PlayableItem::Track(
+                    Track {
+                        name: "Fresh".into(),
+                        uri: "tidal:track:fresh".into(),
+                        ..Track::default()
+                    }
+                    .into(),
+                ),
                 None,
                 None,
             )]
@@ -26563,12 +26625,15 @@ mod tests {
         use crate::api::models::{PlayableItem, PlaylistItem, Track};
         use crate::model::PagedList;
         let row = |uri: &str| PlaylistItem {
-            item: Some(PlayableItem::Track(Track {
-                id: Some(uri.rsplit(':').next().unwrap().into()),
-                uri: uri.into(),
-                name: uri.into(),
-                ..Default::default()
-            })),
+            item: Some(PlayableItem::Track(
+                Track {
+                    id: Some(uri.rsplit(':').next().unwrap().into()),
+                    uri: uri.into(),
+                    name: uri.into(),
+                    ..Default::default()
+                }
+                .into(),
+            )),
             ..Default::default()
         };
         let mut app = headless_app();
@@ -26709,11 +26774,14 @@ mod tests {
             0,
             || {
                 vec![(
-                    PlayableItem::Track(Track {
-                        name: "Old".into(),
-                        uri: "tidal:track:old".into(),
-                        ..Track::default()
-                    }),
+                    PlayableItem::Track(
+                        Track {
+                            name: "Old".into(),
+                            uri: "tidal:track:old".into(),
+                            ..Track::default()
+                        }
+                        .into(),
+                    ),
                     None,
                     None,
                 )]
@@ -27026,10 +27094,13 @@ mod tests {
 
     fn cached_playlist_row(uri: &str) -> crate::api::models::PlaylistItem {
         crate::api::models::PlaylistItem {
-            item: Some(PlayableItem::Track(Track {
-                uri: uri.to_string(),
-                ..Default::default()
-            })),
+            item: Some(PlayableItem::Track(
+                Track {
+                    uri: uri.to_string(),
+                    ..Default::default()
+                }
+                .into(),
+            )),
             ..Default::default()
         }
     }
@@ -27965,7 +28036,7 @@ mod tests {
             name: format!("Song {id}"),
             ..Default::default()
         };
-        let song = |id: &str| PlayableItem::Track(track(id));
+        let song = |id: &str| PlayableItem::Track(track(id).into());
         let rows = |app: &App| {
             app.playlist_pages["target"]
                 .items
@@ -28755,7 +28826,7 @@ mod tests {
             Action::AddToPlaylist {
                 playlist_id: "pl1".into(),
                 playlist_name: "Mine".into(),
-                items: vec![PlayableItem::Track(video.as_track())],
+                items: vec![PlayableItem::Track(video.as_track().into())],
             },
             &ctx,
         );
@@ -29510,11 +29581,11 @@ mod tests {
         app.backend.set_offline(true);
         let mut row_remove = cached_playlist_row("tidal:track:remove");
         if let Some(PlayableItem::Track(t)) = &mut row_remove.item {
-            t.duration_ms = 120_000;
+            std::sync::Arc::make_mut(t).duration_ms = 120_000;
         }
         let mut row_keep = cached_playlist_row("tidal:track:keep");
         if let Some(PlayableItem::Track(t)) = &mut row_keep.item {
-            t.duration_ms = 180_000;
+            std::sync::Arc::make_mut(t).duration_ms = 180_000;
         }
         let mut items = PagedList::default();
         items.restore_cached(vec![row_remove, row_keep], 2, None);
@@ -29562,7 +29633,7 @@ mod tests {
         let make_row = |uri: &str, duration_ms: u32| {
             let mut row = cached_playlist_row(uri);
             if let Some(PlayableItem::Track(t)) = &mut row.item {
-                t.duration_ms = duration_ms;
+                std::sync::Arc::make_mut(t).duration_ms = duration_ms;
             }
             row
         };
@@ -30258,7 +30329,7 @@ mod tests {
                     items: vec![
                         cached_playlist_row("tidal:track:other"),
                         PlaylistItem {
-                            item: Some(PlayableItem::Track(first.clone())),
+                            item: Some(PlayableItem::Track(first.clone().into())),
                             ..Default::default()
                         },
                     ],
@@ -30350,7 +30421,7 @@ mod tests {
         let Some(PlayableItem::Track(track)) = unavailable.item.as_mut() else {
             panic!("a track fixture");
         };
-        track.is_playable = Some(false);
+        std::sync::Arc::make_mut(track).is_playable = Some(false);
         app.playlist_pages.insert(
             "playlist".into(),
             PlaylistPage {
@@ -31460,7 +31531,8 @@ mod tests {
                             id: Some(n.to_string()),
                             name: format!("Song {n}"),
                             ..Default::default()
-                        },
+                        }
+                        .into(),
                         ..Default::default()
                     })
                     .collect(),
@@ -31522,7 +31594,8 @@ mod tests {
                 uri: format!("tidal:track:{n}"),
                 name: format!("Song {n}"),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         };
         let pages = 6;
@@ -31792,7 +31865,8 @@ mod tests {
             track: Track {
                 uri: uri.into(),
                 ..Default::default()
-            },
+            }
+            .into(),
         };
         let mut app = headless_app();
         app.library.liked.items = vec![saved("tidal:track:stays"), saved("tidal:track:goes")];
@@ -32707,11 +32781,14 @@ mod equalizer_tests {
         });
         app.local.playback = Playback::Playing;
         app.queue = Loadable::Loaded(crate::api::models::Queue {
-            currently_playing: Some(PlayableItem::Track(Track {
-                uri: "tidal:track:playing".into(),
-                name: "Playing".into(),
-                ..Default::default()
-            })),
+            currently_playing: Some(PlayableItem::Track(
+                Track {
+                    uri: "tidal:track:playing".into(),
+                    name: "Playing".into(),
+                    ..Default::default()
+                }
+                .into(),
+            )),
             queue: vec![],
         });
 
@@ -32733,11 +32810,14 @@ mod equalizer_tests {
 
         app.apply(
             Action::InsertInQueue {
-                items: vec![PlayableItem::Track(Track {
-                    uri: "tidal:track:next1".into(),
-                    name: "Next Song".into(),
-                    ..Default::default()
-                })],
+                items: vec![PlayableItem::Track(
+                    Track {
+                        uri: "tidal:track:next1".into(),
+                        name: "Next Song".into(),
+                        ..Default::default()
+                    }
+                    .into(),
+                )],
                 position: 0,
             },
             &ctx,
@@ -32858,8 +32938,8 @@ mod equalizer_tests {
             ..Default::default()
         };
         app.downloads.set_items(vec![
-            (PlayableItem::Track(album_track), 10_000_000),
-            (PlayableItem::Track(mix_track), 9_000_000),
+            (PlayableItem::Track(album_track.into()), 10_000_000),
+            (PlayableItem::Track(mix_track.into()), 9_000_000),
         ]);
         app.downloads.collections.push(KeptCollection {
             head: CollectionHead {
@@ -33972,7 +34052,7 @@ mod equalizer_tests {
         };
         app.downloads
             .items
-            .push((PlayableItem::Track(track), 1_024));
+            .push((PlayableItem::Track(track.into()), 1_024));
         app.downloads.collections.push(KeptCollection {
             head: CollectionHead {
                 uri: "tidal:playlist:pl-off".into(),

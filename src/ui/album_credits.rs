@@ -664,7 +664,13 @@ fn credits_tab(app: &mut App, ui: &mut egui::Ui, id: &str, credits: &Loadable<Ar
                 .id(ui.make_persistent_id(("album-credits-popup", index)))
                 .frame(widgets::menu_frame(&palette))
                 .show(|ui| {
-                    widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None)
+                    widgets::item_menu(
+                        ui,
+                        app,
+                        &PlayableItem::Track(track.clone().into()),
+                        None,
+                        None,
+                    )
                 });
         }
         paint_cells(
