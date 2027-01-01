@@ -15,7 +15,7 @@ use std::sync::Arc;
 use egui::emath::GuiRounding as _;
 use egui::epaint::text::{Glyph, Row};
 use egui::epaint::{Mesh, Vec2};
-use egui::text::LayoutJob;
+use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Align2, Color32, FontId, Galley, Painter, Pos2, Rect, pos2};
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 
@@ -80,43 +80,72 @@ pub fn layout(
     max_rows: usize,
     overflow: Option<char>,
 ) -> Arc<Galley> {
+    let format = TextFormat::simple(font, color);
+    layout_cut(painter, text, format, wrap_width, max_rows, overflow).0
+}
+
+/// [`layout`] in `format` (a letter spacing), saying too whether words were
+/// cut: a right-to-left cut is not in [`Galley::elided`], and the text may
+/// end in an ellipsis of its own.
+pub fn layout_cut(
+    painter: &Painter,
+    text: &str,
+    format: TextFormat,
+    wrap_width: f32,
+    max_rows: usize,
+    overflow: Option<char>,
+) -> (Arc<Galley>, bool) {
+    let job = |text: String, width: f32| {
+        let mut job = LayoutJob::single_section(text, format.clone());
+        job.wrap.max_width = width;
+        job
+    };
     if !has_rtl(text) {
-        let mut job = LayoutJob::simple(text.to_owned(), font, color, wrap_width);
+        let mut job = job(text.to_owned(), wrap_width);
         job.wrap.max_rows = max_rows;
         job.wrap.break_anywhere = false;
         job.wrap.overflow_character = overflow;
-        return painter.layout_job(job);
+        let galley = painter.layout_job(job);
+        let cut = galley.elided;
+        return (galley, cut);
     }
     // The rows are found here, whole words at a time, and each becomes a
     // paragraph of its own, so a paragraph's first row still holds its first
     // words and the cut lands where it is read last. Measuring words is the
     // dependable way to know what fits: epaint shapes them itself.
     let width = |piece: &str| {
-        painter
-            .layout_no_wrap(piece.to_owned(), font.clone(), color)
+        let alone = painter
+            .layout_job(job(piece.to_owned(), f32::INFINITY))
             .size()
-            .x
+            .x;
+        // A space joins two words, with the letter spacing on either side;
+        // a piece laid out alone has none round it.
+        if piece == " " {
+            alone + 2.0 * format.extra_letter_spacing
+        } else {
+            alone
+        }
     };
-    let rows = break_rows(text, wrap_width, max_rows, overflow, width);
-    let mut job = LayoutJob::simple(rows.join("\n"), font, color, f32::INFINITY);
+    let (rows, cut) = break_rows(text, wrap_width, max_rows, overflow, width);
+    let mut job = job(rows.join("\n"), f32::INFINITY);
     if text.split('\n').any(is_rtl) {
         job.halign = Align::RIGHT;
     }
     let mut galley = painter.layout_job(job);
     reorder(&mut galley);
-    galley
+    (galley, cut)
 }
 
 /// Fills rows with whole words up to `wrap_width`, at most `max_rows` of
 /// them, and ends a cut with `overflow`. The rows come back in logical
-/// order, one string each.
+/// order, one string each, and whether any of the text was cut.
 fn break_rows(
     text: &str,
     wrap_width: f32,
     max_rows: usize,
     overflow: Option<char>,
     width: impl Fn(&str) -> f32,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let max_rows = max_rows.max(1);
     let space = width(" ");
     let mut rows: Vec<(String, f32)> = Vec::new();
@@ -156,7 +185,8 @@ fn break_rows(
     // row left too wide is drawn straight past the edge it was given.
     if let Some(mark) = overflow {
         let last = rows.last_mut().expect("one row at least");
-        if cut || last.1 > wrap_width {
+        cut |= last.1 > wrap_width;
+        if cut {
             // Each candidate is measured as `layout` will draw it: shaped
             // whole, mark included. Letters join and ligate, so what is left
             // of a word cannot be worked out from the widths of the letters
@@ -189,7 +219,7 @@ fn break_rows(
             last.0.push(mark);
         }
     }
-    rows.into_iter().map(|(text, _)| text).collect()
+    (rows.into_iter().map(|(text, _)| text).collect(), cut)
 }
 
 /// Where `word` can be cut, as byte offsets from its start up to but not
@@ -263,15 +293,16 @@ pub fn reorder(galley: &mut Arc<Galley>) {
         return;
     }
     let galley = Arc::make_mut(galley);
-    let text = galley.job.text.clone();
+    let job = galley.job.clone();
     let pixels_per_point = galley.pixels_per_point;
     for placed in &mut galley.rows {
-        reorder_row(Arc::make_mut(&mut placed.row), &text, pixels_per_point);
+        reorder_row(Arc::make_mut(&mut placed.row), &job, pixels_per_point);
     }
     refresh_bounds(galley);
 }
 
-fn reorder_row(row: &mut Row, text: &str, pixels_per_point: f32) {
+fn reorder_row(row: &mut Row, job: &LayoutJob, pixels_per_point: f32) {
+    let text = job.text.as_str();
     if row.glyphs.is_empty() || already_visual(&row.glyphs) {
         return;
     }
@@ -308,18 +339,30 @@ fn reorder_row(row: &mut Row, text: &str, pixels_per_point: f32) {
             // zero-width stand-ins after a ligature such as لا sit past its
             // advance, so their extent is up to a pixel wider: a row cut to
             // fit its column grew past it (Windows' Arabic face, 18 pt).
-            let width = slice.iter().map(|glyph| glyph.advance_width).sum();
+            let advances: f32 = slice.iter().map(|glyph| glyph.advance_width).sum();
+            // epaint puts the letter spacing between clusters, in no advance:
+            // those inside the run, and the one that parts it from the next.
+            let clusters = slice
+                .chunk_by(|a, b| a.cluster == b.cluster)
+                .filter(|cluster| cluster.iter().any(|glyph| glyph.advance_width > 0.0))
+                .count();
+            let at = slice.first()?.cluster as usize;
+            let section = job.sections.iter().find(|s| at < s.byte_range.end.0);
+            let spacing = section.map_or(0.0, |s| s.format.extra_letter_spacing);
+            let gap = if clusters > 0 { spacing } else { 0.0 };
+            let width = advances + spacing * clusters.saturating_sub(1) as f32;
             min_x.is_finite().then_some(Atom {
                 glyphs,
                 key,
                 min_x,
                 width,
+                gap,
             })
         })
         .collect();
     atoms.sort_by(|a, b| a.key.cmp(&b.key).then(a.glyphs.start.cmp(&b.glyphs.start)));
 
-    let mut cursor = 0.0_f32;
+    let (mut cursor, mut end) = (0.0_f32, 0.0_f32);
     for atom in &atoms {
         // Both ends on whole physical pixels. epaint rasterizes each glyph
         // for its place on the pixel grid; moving the quad by a fraction
@@ -332,7 +375,8 @@ fn reorder_row(row: &mut Row, text: &str, pixels_per_point: f32) {
                 shift_glyph_mesh(&mut row.visuals.mesh, glyph, egui::vec2(delta, 0.0));
             }
         }
-        cursor += atom.width;
+        end = cursor + atom.width;
+        cursor = end + atom.gap;
     }
 
     for glyph in &mut row.glyphs {
@@ -360,8 +404,8 @@ fn reorder_row(row: &mut Row, text: &str, pixels_per_point: f32) {
     // Arabic at 13 pt and 133%): the same width, not a wider row. Only a row
     // whose measured width left out a trailing space, now moved inside it,
     // grows, and a space is many grid steps wide.
-    if cursor > row.size.x + egui::emath::GUI_ROUNDING {
-        row.size.x = cursor.round_ui();
+    if end > row.size.x + egui::emath::GUI_ROUNDING {
+        row.size.x = end.round_ui();
     }
 }
 
@@ -371,6 +415,8 @@ struct Atom {
     key: usize,
     min_x: f32,
     width: f32,
+    /// The letter spacing that parts it from the next.
+    gap: f32,
 }
 
 /// True when a previous pass already stored logical order and bidi levels.
@@ -618,19 +664,19 @@ mod tests {
         // A row has to hold something, so the first word of a row is taken
         // whatever it measures. `layout` then gives epaint no wrap width of
         // its own, so a row wider than the column is drawn past its edge.
-        let one = break_rows("abcdefghij", 5.0, 1, Some(ELLIPSIS), by_character);
+        let one = break_rows("abcdefghij", 5.0, 1, Some(ELLIPSIS), by_character).0;
         assert_eq!(one, ["abcd\u{2026}"]);
         assert!(by_character(&one[0]) <= 5.0);
 
         // The same word with room for more rows: the last row is the one the
         // mark belongs to, and it is the one that has to fit.
-        let two = break_rows("kl abcdefghij", 5.0, 2, Some(ELLIPSIS), by_character);
+        let two = break_rows("kl abcdefghij", 5.0, 2, Some(ELLIPSIS), by_character).0;
         assert!(by_character(two.last().unwrap()) <= 5.0);
         assert!(two.last().unwrap().ends_with(ELLIPSIS));
 
         // A column narrower than the mark itself still terminates.
         assert_eq!(
-            break_rows("abc", 0.5, 1, Some(ELLIPSIS), by_character),
+            break_rows("abc", 0.5, 1, Some(ELLIPSIS), by_character).0,
             ["\u{2026}"]
         );
     }
@@ -639,17 +685,17 @@ mod tests {
     fn rows_that_already_fit_are_left_alone() {
         // No mark where nothing was cut, which is what says a title is whole.
         assert_eq!(
-            break_rows("ab cd ef gh", 5.0, 2, Some(ELLIPSIS), by_character),
+            break_rows("ab cd ef gh", 5.0, 2, Some(ELLIPSIS), by_character).0,
             ["ab cd", "ef gh"]
         );
         // And the existing cut, which breaks at a space, is unchanged.
         assert_eq!(
-            break_rows("ab cd ef gh", 5.0, 1, Some(ELLIPSIS), by_character),
+            break_rows("ab cd ef gh", 5.0, 1, Some(ELLIPSIS), by_character).0,
             ["ab\u{2026}"]
         );
         // Without an overflow character nothing is added or removed.
         assert_eq!(
-            break_rows("abcdefghij", 5.0, 1, None, by_character),
+            break_rows("abcdefghij", 5.0, 1, None, by_character).0,
             ["abcdefghij"]
         );
     }
@@ -746,26 +792,53 @@ mod tests {
         let width = |piece: &str| piece.chars().count() as f32 * 10.0;
         let text = "واحد اثنان ثلاثة";
         assert_eq!(
-            break_rows(text, 110.0, usize::MAX, Some(ELLIPSIS), width),
+            break_rows(text, 110.0, usize::MAX, Some(ELLIPSIS), width).0,
             vec!["واحد اثنان".to_string(), "ثلاثة".to_string()]
         );
         assert_eq!(
-            break_rows(text, 110.0, 1, Some(ELLIPSIS), width),
+            break_rows(text, 110.0, 1, Some(ELLIPSIS), width).0,
             vec!["واحد اثنان\u{2026}".to_string()]
         );
         // The mark has to fit too, so a word gives way to it.
         assert_eq!(
-            break_rows(text, 100.0, 1, Some(ELLIPSIS), width),
+            break_rows(text, 100.0, 1, Some(ELLIPSIS), width).0,
             vec!["واحد\u{2026}".to_string()]
         );
         assert_eq!(
-            break_rows("واحد\nاثنان", 200.0, usize::MAX, None, width),
+            break_rows("واحد\nاثنان", 200.0, usize::MAX, None, width).0,
             vec!["واحد".to_string(), "اثنان".to_string()]
         );
         assert_eq!(
-            break_rows("واحد\nاثنان", 200.0, 1, Some(ELLIPSIS), width),
+            break_rows("واحد\nاثنان", 200.0, 1, Some(ELLIPSIS), width).0,
             vec!["واحد\u{2026}".to_string()]
         );
+    }
+
+    /// Letter spacing survives a cut and the move into visual order: letters
+    /// stay as far apart across words as inside one, within the column.
+    #[test]
+    fn letter_spacing_is_kept_between_reordered_runs() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let format = TextFormat {
+                extra_letter_spacing: 6.0,
+                ..TextFormat::simple(FontId::proportional(20.0), Color32::WHITE)
+            };
+            let word = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}";
+            let text = format!("{word} ab {word} {word} {word} {word}");
+            let (galley, cut) = layout_cut(ui.painter(), &text, format, 300.0, 1, Some(ELLIPSIS));
+            assert!(cut);
+            assert!(galley.size().x <= 300.5, "{}", galley.size().x);
+            assert_mark_drawn_leftmost(&galley);
+            let mut glyphs: Vec<_> = galley.rows[0].glyphs.iter().collect();
+            glyphs.sort_by(|a, b| a.pos.x.total_cmp(&b.pos.x));
+            for pair in glyphs.windows(2) {
+                let gap = pair[1].pos.x - pair[0].pos.x - pair[0].advance_width;
+                assert!((gap - 6.0).abs() <= 1.5, "{gap}: {:?}", galley.text());
+            }
+        });
+        output.textures_delta.clear();
     }
 
     /// Wrapped text keeps its first words on the first row, and a cut

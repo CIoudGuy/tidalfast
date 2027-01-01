@@ -10649,7 +10649,8 @@ pub fn title_galley(
 }
 
 /// [`title_galley`] on at most `max_rows` rows of `width`, a longer title
-/// ending in an ellipsis. Paint it at [`crate::bidi::galley_pos`].
+/// ending in an ellipsis, and whether it was cut. Paint it at
+/// [`crate::bidi::galley_pos`].
 pub fn wrapped_title_galley(
     ui: &egui::Ui,
     title: Title,
@@ -10658,23 +10659,20 @@ pub fn wrapped_title_galley(
     color: Color32,
     width: f32,
     max_rows: usize,
-) -> Arc<egui::Galley> {
-    let text = title_case(title, text);
-    let Some(spacing) = title_spacing(title) else {
-        return super::widgets::ellipsized(ui, &text, font, color, width, max_rows);
-    };
-    let mut job = egui::text::LayoutJob::single_section(
-        text.into_owned(),
+) -> (Arc<egui::Galley>, bool) {
+    crate::bidi::layout_cut(
+        ui.painter(),
+        &title_case(title, text),
         egui::TextFormat {
             font_id: font,
             color,
-            extra_letter_spacing: spacing,
+            extra_letter_spacing: title_spacing(title).unwrap_or(0.0),
             ..Default::default()
         },
-    );
-    job.wrap.max_width = width;
-    job.wrap.max_rows = max_rows;
-    ui.painter().layout_job(job)
+        width,
+        max_rows,
+        Some(crate::bidi::ELLIPSIS),
+    )
 }
 
 /// A section title's font ("Your favorite artists", the play queue's
