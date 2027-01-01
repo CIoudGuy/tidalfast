@@ -1235,7 +1235,30 @@ mod tests {
                 .split('\n')
                 .map(|line| letters(&mut line.chars()))
                 .collect();
-            assert_eq!(&ours[..2], &rows[..2], "layout and the fork cut alike");
+            assert_eq!(
+                ours[0], rows[0],
+                "layout and the fork cut the first row alike"
+            );
+            assert!(ours.len() > 1, "{:?}", ours);
+            // Row 2 can differ by one word when a font places the word's
+            // trailing space across `width` (epaint counts trailing spaces
+            // before breaking; `break_rows` trims them), so both must start
+            // from the remaining logical words ("של הלהקה..."), never reversed.
+            let rest_words: Vec<&str> = "של הלהקה הגדולה בעולם כולו ועוד מילים"
+                .split_whitespace()
+                .collect();
+            let is_logical_prefix = |row: &[char]| {
+                (1..=rest_words.len()).any(|n| {
+                    let prefix = rest_words[..n].join(" ");
+                    letters(&mut prefix.chars()) == row
+                })
+            };
+            assert!(
+                is_logical_prefix(&rows[1]) && is_logical_prefix(&ours[1]),
+                "row 2 broke out of logical order: ours={:?} plain={:?}",
+                ours[1],
+                rows[1]
+            );
         });
         output.textures_delta.clear();
     }

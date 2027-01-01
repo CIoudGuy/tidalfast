@@ -251,7 +251,7 @@
 	Url.prototype.resolveObject = function resolveObject(to) {
 		return url.parse(url.resolve(this.href, typeof to === "string" ? to : url.format(to)), false, true);
 	};
-	const escapedPath = (p) => p.replace(/%/g, "%25").replace(/\\/g, WINDOWS ? "/" : "%5C").replace(/\n/g, "%0A").replace(/\r/g, "%0D").replace(/\t/g, "%09").replace(/\?/g, "%3F").replace(/#/g, "%23");
+	const escapedPath = (p, windows = WINDOWS) => p.replace(/%/g, "%25").replace(/\\/g, windows ? "/" : "%5C").replace(/\n/g, "%0A").replace(/\r/g, "%0D").replace(/\t/g, "%09").replace(/\?/g, "%3F").replace(/#/g, "%23");
 	const url = {
 		Url,
 		URL: g.URL,
@@ -289,15 +289,18 @@
 			if (!/^\\[a-zA-Z]:/.test(local)) throw N.error(TypeError, "ERR_INVALID_FILE_URL_PATH", "File URL path must be absolute");
 			return local.slice(1);
 		},
-		pathToFileURL(p) {
+		pathToFileURL(p, opts) {
 			p = String(p);
-			if (WINDOWS && p.startsWith("\\\\")) {
+			const windows = opts?.windows ?? WINDOWS;
+			if (windows && p.startsWith("\\\\")) {
 				const [, , host, ...rest] = p.split("\\");
-				return new URL(`file://${host}/${escapedPath(rest.join("\\"))}`);
+				return new URL(`file://${host}/${escapedPath(rest.join("\\"), true)}`);
 			}
-			let full = N.path.resolve(p);
-			if (/[\\/]$/.test(p) && !/[\\/]$/.test(full)) full += N.path.sep;
-			return new URL(`file://${WINDOWS ? "/" : ""}${escapedPath(full)}`);
+			const pathApi = windows ? N.path.win32 : N.path.posix;
+			let full = pathApi.resolve(p);
+			const sep = windows ? "\\" : "/";
+			if ((windows ? /[\\/]$/ : /\/$/).test(p) && !full.endsWith(sep)) full += sep;
+			return new URL(`file://${windows ? "/" : ""}${escapedPath(full, windows)}`);
 		},
 		urlToHttpOptions(u) {
 			const out = { __proto__: null, protocol: u.protocol, hostname: u.hostname.replace(/^\[(.*)\]$/, "$1"), hash: u.hash, search: u.search, pathname: u.pathname, path: `${u.pathname}${u.search}`, href: u.href };

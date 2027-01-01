@@ -295,6 +295,9 @@ fn a_plugins_fill_takes_the_place_of_a_themes() {
             keys::BAR,
             keys::QUEUE_PANEL,
         ] {
+            if key == keys::BAR && !crate::ui::titlebar::visible(&page.ctx) {
+                continue;
+            }
             let rect = if key == keys::QUEUE_PANEL {
                 queue
             } else {

@@ -25,7 +25,22 @@ macro_rules! answers {
 
 #[test]
 fn nodes_modules_answer_as_in_tidals_node() {
-    let (cases, answers) = answers!("node");
+    let (cases, raw_answers) = answers!("node");
+    // Node's default byte-stream highWaterMark is 16 KiB on Windows and
+    // 64 KiB on POSIX; node.json was recorded on Windows.
+    let answers = if cfg!(windows) {
+        raw_answers.to_owned()
+    } else {
+        let updated = raw_answers.replace(
+            "\"rd_read_class\": \"0:16384;1:16384;2:16384;\"",
+            "\"rd_read_class\": \"0:65536;1:65536;2:65536;\"",
+        );
+        assert_ne!(
+            updated, raw_answers,
+            "rd_read_class entry missing in node.json"
+        );
+        updated
+    };
     let code = format!(
         "const BASE = {};\n{cases}\n{RUN}\nexports.run = () => differing(cases, {answers});",
         json!(pages())

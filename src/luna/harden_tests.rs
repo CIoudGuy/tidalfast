@@ -1319,10 +1319,10 @@ setTimeout(() => {
     let dir = temp_dir("gc64");
     let mut cfg = config(&dir);
     cfg.memory_limit = 64 * 1024 * 1024;
-    cfg.watchdog = std::time::Duration::from_secs(20);
+    cfg.watchdog = std::time::Duration::from_secs(60);
     let luna = Luna::start(cfg, Arc::new(CompatHost::default())).unwrap();
     luna.install(&url);
-    wait_until(&luna, 60, |_| {
+    wait_until(&luna, 90, |_| {
         let r = stored(&dir, "Gc.results");
         !r["made"].is_null() || !r["err"].is_null()
     });

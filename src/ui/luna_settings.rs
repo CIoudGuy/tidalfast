@@ -119,18 +119,25 @@ impl Mui {
     }
 }
 
-static FONT_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static FONT_WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Whether MUI's font was asked for: it is loaded only then.
 pub(crate) fn font_wanted() -> bool {
-    FONT_WANTED.load(std::sync::atomic::Ordering::Relaxed)
+    FONT_WANTED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_font_wanted_for_tests() {
+    FONT_WANTED.with(|flag| flag.set(false));
 }
 
 /// MUI's font at `size` pixels: the first installed family of
 /// [`MUI_FONT`] once loaded and in egui's fonts in `ctx`, the app's face
 /// until then. It locks `ctx`: never call it inside `ui.fonts_mut`.
 pub(crate) fn font(ctx: &egui::Context, size: f32) -> FontId {
-    FONT_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    FONT_WANTED.with(|flag| flag.set(true));
     match super::plugin_dom::element_font_id(MUI_FONT)
         .and_then(|id| super::plugin_dom::font_by_id(ctx, id, 400))
     {

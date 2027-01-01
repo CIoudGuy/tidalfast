@@ -19365,6 +19365,7 @@ pub(crate) fn test_overlay(overlay: Option<DomOverlay>) {
         None => {
             ON.with(|on| on.set(false));
             HAS_HOST_STYLES.with(|h| h.set(false));
+            super::luna_settings::reset_font_wanted_for_tests();
             with(|s| *s = State::default());
         }
     }

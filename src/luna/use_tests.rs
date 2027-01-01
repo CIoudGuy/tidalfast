@@ -437,28 +437,41 @@ R.ready = true;
 "##,
     );
     wait_for(&luna, &dir, "ready");
-    let page_shown = |luna: &Luna| {
+    let wait_page_shown = |luna: &Luna, expected: usize| {
         luna.event(LunaEvent::Action {
             kind: "router/NAVIGATED".into(),
             payload: json!({ "pathname": "/not-found", "search": "?MyPage", "hash": "" }),
         });
-        std::thread::sleep(Duration::from_millis(300));
-        luna.sync(Duration::from_secs(10));
-        serde_json::to_string(&luna.dom_overlay().injected)
-            .unwrap()
-            .matches("Hello page")
-            .count()
+        let count = |luna: &Luna| {
+            luna.sync(Duration::from_secs(10));
+            serde_json::to_string(&luna.dom_overlay().injected)
+                .unwrap()
+                .matches("Hello page")
+                .count()
+        };
+        if expected == 0 {
+            std::thread::sleep(Duration::from_millis(300));
+            return count(luna);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let n = count(luna);
+            if n == expected || std::time::Instant::now() >= deadline {
+                return n;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     };
     luna.sync_dom(super::dom_anchors::sample_tree());
-    assert_eq!(page_shown(&luna), 1);
+    assert_eq!(wait_page_shown(&luna, 1), 1);
     luna.set_enabled("Compat", false);
     wait_until(&luna, 10, |s| {
         plugin(s, "Compat").unwrap().status == PluginStatus::Disabled
     });
-    assert_eq!(page_shown(&luna), 0, "the page stayed");
+    assert_eq!(wait_page_shown(&luna, 0), 0, "the page stayed");
     luna.set_enabled("Compat", true);
     wait_for(&luna, &dir, "ready");
-    assert_eq!(page_shown(&luna), 1, "the page is back once");
+    assert_eq!(wait_page_shown(&luna, 1), 1, "the page is back once");
     luna.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

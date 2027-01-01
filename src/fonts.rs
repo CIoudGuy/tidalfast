@@ -522,7 +522,7 @@ const SYMBOL_FAMILIES: &[&str] = if cfg!(target_os = "windows") {
 } else if cfg!(target_os = "macos") {
     &["Apple Symbols"]
 } else {
-    &["DejaVu Sans", "Noto Sans Symbols 2", "Noto Sans Symbols"]
+    &["Noto Sans Symbols 2", "Noto Sans Symbols", "DejaVu Sans"]
 };
 
 static SYMBOLS: OnceLock<Option<[Arc<FontData>; 4]>> = OnceLock::new();
