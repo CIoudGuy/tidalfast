@@ -208,35 +208,19 @@ pub(super) fn hero_with_spatial(
         .title_color
         .map(|c| contrast_title_color(c, &palette))
         .unwrap_or_else(|| super::plugin_dom::title_color(kind, palette.text));
-    let title = if narrow {
-        let lines = word_lines(
-            ui,
-            &title_text,
-            &super::plugin_dom::title_font(kind, 32.0),
-            width,
-        );
-        super::plugin_dom::title_galley(
-            ui,
-            kind,
-            lines.join("\n"),
-            super::plugin_dom::title_font(kind, 32.0),
-            title_color,
-        )
+    let font = super::plugin_dom::title_font(kind, 32.0);
+    let lines = if narrow {
+        word_lines(ui, &title_text, &font, width)
     } else {
-        let mut title_size: f32 = 32.0;
-        loop {
-            let galley = super::plugin_dom::title_galley(
-                ui,
-                kind,
-                title_text.clone(),
-                super::plugin_dom::title_font(kind, title_size),
-                title_color,
-            );
-            if galley.size().x <= width || title_size <= 18.0 {
-                break galley;
-            }
-            title_size -= 2.0;
-        }
+        vec![title_text.clone()]
+    };
+    // Two short lines of a narrow page stay as TIDAL breaks them, a word
+    // wider than the column whole.
+    let (title, title_cut) = if narrow && lines.len() <= 2 {
+        let galley = super::plugin_dom::title_galley(ui, kind, lines.join("\n"), font, title_color);
+        (galley, false)
+    } else {
+        fit_title(ui, kind, &title_text, title_color, width)
     };
     // The rows a wrapped title adds under its first.
     let title_row = title.size().y / title.rows.len().max(1) as f32;
@@ -346,7 +330,12 @@ pub(super) fn hero_with_spatial(
     let title_rect = Rect::from_min_size(pos2(left, y + (40.0 - title_row) / 2.0), title.size())
         .translate(super::plugin_dom::title_offset(kind));
     let mut content_right = title_rect.right();
-    ui.painter().galley(title_rect.min, title, title_color);
+    let title_pos = crate::bidi::galley_pos(title_rect, &title);
+    ui.painter().galley(title_pos, title, title_color);
+    if title_cut {
+        ui.interact(title_rect, ui.id().with("hero-title"), Sense::hover())
+            .on_hover_text(title_text.as_str());
+    }
     super::plugin_dom::page_title(ui, hero.title, title_rect, false);
     // A description straight under the title sits 49 below its top
     // (TIDAL's mix subtitle).
@@ -528,6 +517,36 @@ fn word_lines(ui: &egui::Ui, text: &str, font: &egui::FontId, width: f32) -> Vec
         lines.push(String::new());
     }
     lines
+}
+
+/// A header's title within `width`: TIDAL's 32 points on one line, else on
+/// two. Where TIDAL would cut it, it shrinks as far as 24 to show its end,
+/// which is what tells two editions of an album apart; the flag says it is
+/// cut even so.
+fn fit_title(
+    ui: &egui::Ui,
+    kind: super::plugin_dom::Title,
+    text: &str,
+    color: egui::Color32,
+    width: f32,
+) -> (std::sync::Arc<egui::Galley>, bool) {
+    use super::plugin_dom::{title_font, title_galley, wrapped_title_galley};
+    let line = title_galley(ui, kind, text.to_string(), title_font(kind, 32.0), color);
+    if line.size().x <= width {
+        return (line, false);
+    }
+    let mut size: f32 = 32.0;
+    loop {
+        let galley = wrapped_title_galley(ui, kind, text, title_font(kind, size), color, width, 2);
+        // A right-to-left title's ellipsis is part of its text.
+        let cut = galley.elided
+            || (galley.text().ends_with(crate::bidi::ELLIPSIS)
+                && !text.ends_with(crate::bidi::ELLIPSIS));
+        if !cut || size <= 24.0 {
+            return (galley, cut);
+        }
+        size -= 2.0;
+    }
 }
 
 /// The header's cover, `rect`: TIDAL's shadow and corners, or a theme's,
@@ -9070,6 +9089,68 @@ mod tests {
         assert!(left >= page_left - 0.5, "{left} is left of {page_left}");
     }
 
+    /// A title cut beside the cover of a narrow page keeps to two lines (it
+    /// pushed the songs down the page) and shows in full under the pointer.
+    #[test]
+    fn a_cut_title_shows_in_full_on_hover() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+        let mut app = test_app();
+        let title = "A title that goes on and on ".repeat(8);
+        let title = title.trim_end();
+        let mut frame = |pointer: Option<egui::Pos2>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 900.0))),
+                    events: pointer.map(egui::Event::PointerMoved).into_iter().collect(),
+                    ..Default::default()
+                },
+                |ui| {
+                    hero(
+                        &mut app,
+                        ui,
+                        Hero {
+                            images: HeroImages::default(),
+                            liked: false,
+                            kind: "Album".into(),
+                            title,
+                            description: None,
+                            byline: vec![("NF".into(), None)],
+                            avatar: None,
+                            round: false,
+                            meta: vec!["20 tracks (1:16:10)".into(), "2019".into()],
+                            badge: None,
+                            title_color: None,
+                            radio: false,
+                            add_collaborator: None,
+                            stack_narrow: false,
+                        },
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            painted_words(&output)
+                .into_iter()
+                .filter(|(text, _)| text == title)
+                .map(|(_, rect)| rect)
+                .collect::<Vec<_>>()
+        };
+        frame(None);
+        let drawn = frame(None);
+        let &[heading] = drawn.as_slice() else {
+            panic!("the title once: {drawn:?}");
+        };
+        assert!(heading.right() <= 700.0, "{heading:?}");
+        assert!(heading.height() < 80.0, "two lines: {heading:?}");
+        let most = (0..4)
+            .map(|_| frame(Some(heading.center())).len())
+            .max()
+            .unwrap();
+        app.backend.shutdown();
+        assert_eq!(most, 2, "the title and its tooltip");
+    }
+
     /// The cover a header draws in a page `width` wide.
     fn hero_cover_bounds(stack_narrow: bool, width: f32) -> egui::accesskit::Rect {
         let ctx = egui::Context::default();
@@ -9151,6 +9232,55 @@ mod tests {
         assert_eq!(lines[0], ["The", "Search"]);
         assert_eq!(lines[1], ["The Search"]);
         assert_eq!(lines[2], [""]);
+    }
+
+    /// A title too long for its line takes two, as in TIDAL, and only
+    /// shrinks where TIDAL cuts it. It never leaves its column: one line
+    /// shrunk to 18 ran off the page.
+    #[test]
+    fn a_long_title_stays_in_its_column() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let album = "METRO BOOMIN PRESENTS SPIDER-MAN: ACROSS THE SPIDER-VERSE \
+                     (SOUNDTRACK FROM AND INSPIRED BY THE MOTION PICTURE";
+        let kind = super::super::plugin_dom::Title::Header;
+        let endless = "word ".repeat(200);
+        let cases = [
+            ("The Search".to_string(), 1100.0, 1, 32.0, false),
+            (format!("{album})"), 1100.0, 2, 32.0, false),
+            (
+                format!("{album} / METROVERSE INSTRUMENTAL EDITION)"),
+                1100.0,
+                2,
+                0.0,
+                false,
+            ),
+            (endless, 1100.0, 2, 24.0, true),
+            (format!("{album})"), 420.0, 2, 24.0, true),
+            (
+                "\u{5e9}\u{5dc}\u{5d5}\u{5dd} ".repeat(200),
+                420.0,
+                2,
+                24.0,
+                true,
+            ),
+        ];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (text, width, rows, size, cut) in &cases {
+                let (galley, was_cut) = fit_title(ui, kind, text, egui::Color32::WHITE, *width);
+                let drawn = galley.job.sections[0].format.font_id.size;
+                let label: String = text.chars().take(90).collect();
+                assert!(galley.size().x <= *width, "{label}: {}", galley.size().x);
+                assert_eq!(galley.rows.len(), *rows, "{label}");
+                assert_eq!(was_cut, *cut, "{label} at {drawn}");
+                if *size > 0.0 {
+                    assert_eq!(drawn, *size, "{label}");
+                } else {
+                    assert!((24.0..32.0).contains(&drawn), "{label} at {drawn}");
+                }
+            }
+        });
+        output.textures_delta.clear();
     }
 
     /// A theme's Play pill with a shadow and an inset glow round its fill

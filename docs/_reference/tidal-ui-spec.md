@@ -30,6 +30,6 @@ Layout metrics, colour tokens, and responsive breakpoints aligned with TIDAL Des
 Breakpoints operate on the page column width (including when the 334 px queue panel is open):
 
 - **Track tables (`widgets::tidal_columns`):** `< 600` (`TABLE_TITLE_ONLY`) shows `#`, cover, and title only (`...` on hover); `600..800` (`TABLE_NO_TIME`) adds artist; `>= 800` shows full columns.
-- **Headers (`collection::hero`, `stacked_header`, `header_fit`):** `< 720` album cover stays 240 with wrapped title; `< 600` playlist header stacks centred (192 cover, 58 round Play/Shuffle). `600..800` drops Credits/Share; `< 600` keeps only the primary action (and hides `More` matching TIDAL).
+- **Headers (`collection::hero`, `stacked_header`, `header_fit`):** `< 720` album cover stays 240 with wrapped title; `< 600` playlist header stacks centred (192 cover, 58 round Play/Shuffle). A title wider than its line takes two at 32, shrinks to 24 where TIDAL would cut it, then ends in an ellipsis with the full title on hover. `600..800` drops Credits/Share; `< 600` keeps only the primary action (and hides `More` matching TIDAL).
 - **Search and Explore pills:** single horizontally scrollable row with wheel/drag scrolling (Explore adds fade + Previous/Next arrows).
 - **Shelves and Now Playing:** artist shelf portraits cap at 200 px circle; Now Playing hides cover when too narrow beside an open tab.
