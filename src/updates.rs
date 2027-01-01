@@ -486,10 +486,44 @@ pub struct Semver {
     pre: Vec<Identifier>,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Maturity rank of well-known pre-release stage names so development builds
+/// (`dev`, `nightly`, `canary`, `snapshot`, `alpha`) always upgrade cleanly
+/// into `beta`, `rc`, and final stable releases on the same core version
+/// instead of `dev` sorting alphabetically above `beta`.
+fn prerelease_stage_rank(ident: &str) -> (u8, u8) {
+    let stem = ident.trim_end_matches(|c: char| c.is_ascii_digit());
+    match stem.to_ascii_lowercase().as_str() {
+        "dev" | "nightly" | "canary" | "snapshot" => (0, 0),
+        "alpha" | "a" => (0, 1),
+        "beta" | "b" => (0, 2),
+        "rc" => (0, 3),
+        _ => (1, 0),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Identifier {
     Numeric(u64),
     Alphanumeric(String),
+}
+
+impl PartialOrd for Identifier {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Identifier {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::Alphanumeric(_)) => Ordering::Less,
+            (Self::Alphanumeric(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::Alphanumeric(a), Self::Alphanumeric(b)) => prerelease_stage_rank(a)
+                .cmp(&prerelease_stage_rank(b))
+                .then_with(|| a.cmp(b)),
+        }
+    }
 }
 
 impl Semver {
@@ -2995,10 +3029,14 @@ mod tests {
     fn versions_compare_by_semver_precedence() {
         let order = [
             "0.9.0",
+            "1.0.0-dev.1",
+            "1.0.0-dev.2",
             "1.0.0-alpha",
             "1.0.0-alpha.1",
             "1.0.0-alpha.beta",
             "1.0.0-beta",
+            "1.0.0-beta.1",
+            "1.0.0-beta.1.dev.1",
             "1.0.0-beta.2",
             "1.0.0-beta.11",
             "1.0.0-rc.1",
@@ -3455,6 +3493,49 @@ mod tests {
         assert_eq!(latest(&host, UpdateChannel::Dev), "1.4.0-beta.1");
         assert_eq!(latest(&host, UpdateChannel::Beta), "1.4.0-beta.1");
         assert_eq!(latest(&host, UpdateChannel::Stable), "1.3.0");
+        // A dev build named `-dev.1` still upgrades into a `-beta.2` on the
+        // same core version, and a beta copy on the dev channel never
+        // downgrades back to an older `-dev.1`.
+        let host = also(
+            also(
+                published(&manifest("1.6.0-dev.1", "dev"), "dev"),
+                &manifest("1.6.0-beta.2", "beta"),
+                "beta",
+            ),
+            &manifest("1.5.5", "stable"),
+            "stable",
+        );
+        assert_eq!(latest(&host, UpdateChannel::Dev), "1.6.0-beta.2");
+        assert_eq!(latest(&host, UpdateChannel::Beta), "1.6.0-beta.2");
+        assert_eq!(latest(&host, UpdateChannel::Stable), "1.5.5");
+        assert!(is_offered(
+            "1.6.0-beta.2",
+            "1.6.0-dev.1",
+            UpdateChannel::Dev
+        ));
+        assert!(is_offered(
+            "1.6.0-beta.2",
+            "1.6.0-dev.1",
+            UpdateChannel::Beta
+        ));
+        assert!(!is_offered(
+            "1.6.0-dev.1",
+            "1.6.0-beta.2",
+            UpdateChannel::Dev
+        ));
+        assert!(is_offered("1.6.0", "1.6.0-beta.2", UpdateChannel::Beta));
+        assert!(is_offered("1.6.0", "1.6.0-dev.1", UpdateChannel::Dev));
+        assert!(is_offered("1.6.0", "1.6.0-beta.2", UpdateChannel::Dev));
+        assert!(is_offered(
+            "1.6.0-beta.1.dev.1",
+            "1.6.0-beta.1",
+            UpdateChannel::Dev
+        ));
+        assert!(is_offered(
+            "1.6.0-beta.2",
+            "1.6.0-beta.1.dev.1",
+            UpdateChannel::Dev
+        ));
         let host = also(
             published(&manifest("1.4.0-alpha.2", "dev"), "dev"),
             &manifest("1.3.0", "stable"),

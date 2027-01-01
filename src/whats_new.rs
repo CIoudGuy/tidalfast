@@ -178,6 +178,16 @@ pub fn release_channel(version: &str) -> UpdateChannel {
     let Some((_, pre)) = version.split_once('-') else {
         return UpdateChannel::Stable;
     };
+    let has_dev_stage = pre.split('.').any(|part| {
+        let stem = part.trim_end_matches(|c: char| c.is_ascii_digit());
+        matches!(
+            stem.to_ascii_lowercase().as_str(),
+            "dev" | "alpha" | "nightly" | "canary" | "snapshot"
+        )
+    });
+    if has_dev_stage {
+        return UpdateChannel::Dev;
+    }
     let lower = pre.to_ascii_lowercase();
     if lower.starts_with("beta") || lower.starts_with("rc") {
         UpdateChannel::Beta
@@ -923,5 +933,10 @@ mod tests {
             github_release_url("1.5.5-alpha.3"),
             "https://github.com/CIoudGuy/tidalfast/releases"
         );
+        assert_eq!(release_channel("1.6.0-dev.1"), UpdateChannel::Dev);
+        assert_eq!(release_channel("1.6.0-beta.1.dev.1"), UpdateChannel::Dev);
+        assert_eq!(release_channel("1.6.0-beta.2"), UpdateChannel::Beta);
+        assert_eq!(release_channel("1.6.0-rc.1"), UpdateChannel::Beta);
+        assert_eq!(release_channel("1.6.0"), UpdateChannel::Stable);
     }
 }

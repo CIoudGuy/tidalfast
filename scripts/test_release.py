@@ -101,11 +101,31 @@ class History(unittest.TestCase):
 
     def test_a_prerelease_lists_its_channel_and_sorts_below_its_release(self):
         (self.dir / "v8.0.0-alpha.1.md").write_text("Notes 8.0.0-alpha.1\n", encoding="utf-8")
+        (self.dir / "v8.0.0-dev.1.md").write_text("Notes 8.0.0-dev.1\n", encoding="utf-8")
+        (self.dir / "v8.0.0-beta.1.dev.1.md").write_text("Notes 8.0.0-beta.1.dev.1\n", encoding="utf-8")
         found = self.history("8.0.0-beta.1")
         versions = [e["version"] for e in found]
         self.assertEqual(versions[0], "8.0.0-beta.1")
         self.assertNotIn("8.0.0-alpha.1", versions)
+        self.assertNotIn("8.0.0-dev.1", versions)
+        self.assertNotIn("8.0.0-beta.1.dev.1", versions)
         self.assertIn("7.11.0", versions)
+        order = [
+            "8.0.0-dev.1",
+            "8.0.0-alpha.1",
+            "8.0.0-beta.1",
+            "8.0.0-beta.1.dev.1",
+            "8.0.0-beta.2",
+            "8.0.0-rc.1",
+            "8.0.0",
+        ]
+        keys = [release.version_key(v) for v in order]
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual(release.version_channel("8.0.0-dev.1"), "dev")
+        self.assertEqual(release.version_channel("8.0.0-beta.1.dev.1"), "dev")
+        self.assertEqual(release.version_channel("8.0.0-beta.2"), "beta")
+        self.assertEqual(release.version_channel("8.0.0-rc.1"), "beta")
+        self.assertEqual(release.version_channel("8.0.0"), "stable")
 
     def test_prerelease_numbers_sort_numerically(self):
         for version in ("8.0.0-alpha.2", "8.0.0-alpha.9", "8.0.0-alpha.10"):

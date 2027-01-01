@@ -75,15 +75,32 @@ HISTORY_LIMIT = 30
 HISTORY_BYTES = 128 * 1024
 
 
+def _prerelease_stage_rank(ident):
+    stem = ident.rstrip("0123456789").lower()
+    if stem in ("dev", "nightly", "canary", "snapshot"):
+        return (0, 0)
+    if stem in ("alpha", "a"):
+        return (0, 1)
+    if stem in ("beta", "b"):
+        return (0, 2)
+    if stem == "rc":
+        return (0, 3)
+    return (1, 0)
+
+
 def version_key(version):
     match = SEMVER.fullmatch(version)
     if not match:
         return None
     major, minor, patch, pre = match.groups()
     # A pre-release sorts below its release; numeric pre-release identifiers
-    # sort numerically and below alphanumeric ones (SemVer 2.0.0 section 11).
+    # sort numerically and below alphanumeric ones, and standard stage names
+    # sort by maturity (dev < alpha < beta < rc < other).
     pre_parts = (
-        tuple((0, int(part)) if part.isdigit() else (1, part) for part in pre.split("."))
+        tuple(
+            (0, int(part)) if part.isdigit() else (1, _prerelease_stage_rank(part), part)
+            for part in pre.split(".")
+        )
         if pre is not None
         else ()
     )
@@ -94,6 +111,10 @@ def version_channel(version):
     if "-" not in version:
         return "stable"
     pre = version.split("-", 1)[1].lower()
+    for part in pre.split("."):
+        stem = part.rstrip("0123456789")
+        if stem in ("dev", "alpha", "nightly", "canary", "snapshot"):
+            return "dev"
     if pre.startswith("beta") or pre.startswith("rc"):
         return "beta"
     return "dev"
