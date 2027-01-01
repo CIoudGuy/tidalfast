@@ -64,6 +64,48 @@ impl Floating {
         }
         self
     }
+
+    /// This card, a native theme's player bar, under a plugin's own rules for
+    /// the bar: `own` is the card those rules make alone, `style` what they
+    /// set. What they set takes the place of the theme's, the rest stays, and
+    /// a bar they lay back on the window's edges floats no more
+    /// (radiant-lyrics' square bar: `bottom: 0; width: 100%; margin: 0;
+    /// border-radius: 0`).
+    pub fn under_rules(
+        mut self,
+        own: Option<Self>,
+        style: &Style,
+        vars: &BTreeMap<String, String>,
+        viewport: [f32; 2],
+    ) -> Option<Self> {
+        let own = own.unwrap_or_default();
+        let sides = [
+            &style.width,
+            &style.max_width,
+            &style.margin,
+            &style.margin_left,
+            &style.margin_right,
+        ];
+        if sides.into_iter().any(Option::is_some) {
+            self.gaps.left = own.gaps.left;
+            self.gaps.right = own.gaps.right;
+        }
+        if style.bottom.is_some() {
+            self.gaps.bottom = own.gaps.bottom;
+        }
+        if style.border_radius.is_some() {
+            self.radius = own.radius;
+        }
+        if style.box_shadow.is_some() {
+            self.shadow = shadow(style.box_shadow.as_deref(), vars, viewport).unwrap_or_default();
+        }
+        self.height = own.height.or(self.height);
+        let docked = self.gaps.left == 0
+            && self.gaps.right == 0
+            && self.gaps.bottom == 0
+            && self.radius == CornerRadius::ZERO;
+        (!docked).then_some(self)
+    }
 }
 
 /// What a theme sets on the shell's geometry.
@@ -1058,6 +1100,21 @@ pub struct BoxShadowLayer {
     pub inset: bool,
 }
 
+impl BoxShadowLayer {
+    /// As egui has shadows, in whole points and no wider than those reach.
+    pub fn shadow(&self) -> Shadow {
+        Shadow {
+            offset: [
+                self.offset_x.clamp(-64.0, 64.0).round() as i8,
+                self.offset_y.clamp(-64.0, 64.0).round() as i8,
+            ],
+            blur: self.blur.clamp(0.0, 96.0).round() as u8,
+            spread: self.spread.clamp(0.0, 64.0).round() as u8,
+            color: self.color,
+        }
+    }
+}
+
 /// One parsed CSS `text-shadow` layer (offsets, blur radius, and optional
 /// color; `None` falls back to the glyph's `currentColor`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1076,6 +1133,18 @@ pub fn box_shadows(
     vars: &BTreeMap<String, String>,
     viewport: [f32; 2],
     em: f32,
+) -> Vec<BoxShadowLayer> {
+    box_shadows_in(value, vars, viewport, em, Color32::from_black_alpha(128))
+}
+
+/// [`box_shadows`] of a box whose words are in `current`, the colour of a
+/// layer that names none.
+pub fn box_shadows_in(
+    value: Option<&str>,
+    vars: &BTreeMap<String, String>,
+    viewport: [f32; 2],
+    em: f32,
+    current: Color32,
 ) -> Vec<BoxShadowLayer> {
     let Some(raw) = value else {
         return Vec::new();
@@ -1116,7 +1185,7 @@ pub fn box_shadows(
         if lengths.get(2).is_some_and(|&b| b < 0.0) {
             continue;
         }
-        let color = color.unwrap_or(Color32::from_black_alpha(128));
+        let color = color.unwrap_or(current);
         if color.a() == 0 {
             continue;
         }
@@ -1186,25 +1255,14 @@ pub fn text_shadows(
     out
 }
 
-/// The first outer layer of a `box-shadow` (inset layers glow inside the
-/// box and are not drawn).
+/// The first outer layer of a `box-shadow`.
 pub fn shadow(
     value: Option<&str>,
     vars: &BTreeMap<String, String>,
     viewport: [f32; 2],
 ) -> Option<Shadow> {
-    let layer = box_shadows(value, vars, viewport, EM)
-        .into_iter()
-        .find(|l| !l.inset)?;
-    Some(Shadow {
-        offset: [
-            layer.offset_x.clamp(-64.0, 64.0).round() as i8,
-            layer.offset_y.clamp(-64.0, 64.0).round() as i8,
-        ],
-        blur: layer.blur.clamp(0.0, 96.0).round() as u8,
-        spread: layer.spread.clamp(0.0, 64.0).round() as u8,
-        color: layer.color,
-    })
+    let layers = box_shadows(value, vars, viewport, EM);
+    Some(layers.iter().find(|l| !l.inset)?.shadow())
 }
 
 /// The first `inset` layer of a `box-shadow`: the glow a box casts inward

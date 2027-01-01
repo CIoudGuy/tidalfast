@@ -26,7 +26,7 @@ use crate::luna::{
 use crate::model::{Action, Page};
 use crate::theme::{self, Icon, Palette};
 
-use super::{scroll_anchor, skeleton, widgets};
+use super::{scroll_anchor, skeleton, typing, widgets};
 
 #[path = "plugins_creators.rs"]
 mod creators;
@@ -150,7 +150,8 @@ struct PageState {
     install_open: bool,
     install: InstallField,
     import: ImportState,
-    looked: bool,
+    /// Per-store auto-retry state (completion time and capped exponential backoff).
+    store_retries: StoreRetryState,
     /// Where each tab was scrolled to when the page left it, by [`Tab`].
     scrolls: [f32; 4],
     /// Plugin-registered custom tab currently open, if any.
@@ -236,6 +237,7 @@ enum Do {
     #[allow(dead_code)]
     SetHideSettings(String, bool),
     AddStore(String),
+    ReloadDevStore,
     RemoveStore(String),
     InstallTheme(String),
     /// Apply a theme: turn the listed others off, then enable or install it.
@@ -420,13 +422,22 @@ fn page(app: &mut App, ui: &mut Ui) {
     if let Some(error) = &snapshot.runtime_error {
         note(ui, error, palette.danger);
     }
-    if !page.looked {
-        page.looked = true;
+    if !page.store_retries.initialized {
         #[cfg(feature = "demo")]
         apply_demo_env(&mut page);
         runtime.look_for_updates();
-        if should_load_stores(&snapshot) {
+    }
+    match stores_to_load(&snapshot, &mut page.store_retries, now) {
+        StoreLoad::Nothing => {}
+        StoreLoad::Later(secs) => {
+            let wait = std::time::Duration::from_secs(secs.max(1));
+            ui.ctx().request_repaint_after(wait);
+        }
+        StoreLoad::All => {
             runtime.refresh_stores();
+        }
+        StoreLoad::Again(urls) => {
+            urls.iter().for_each(|url| runtime.add_store(url));
         }
     }
     if stores_listed(&snapshot) {
@@ -492,6 +503,15 @@ fn page(app: &mut App, ui: &mut Ui) {
         app.plugins.settings_drawn = true;
     }
     let pending_install = page.install.pending.as_ref().map(|(url, _)| url.clone());
+    for d in &out {
+        match d {
+            Do::AddStore(url) => page
+                .store_retries
+                .note_manual_request(url, snapshot.version, now),
+            Do::RemoveStore(url) => page.store_retries.note_removed(url),
+            _ => {}
+        }
+    }
     drop(page);
     apply(
         app,
@@ -653,6 +673,12 @@ fn draw_with(
     // Always resolve in-flight URL installs even while the strip is collapsed.
     let now_s = ui.input(|i| i.time);
     resolve_install(&mut page.install, snapshot, &mut out, locale, now_s);
+    // Store installs can start in a drawer over any tab.
+    store::reconcile_store_pending(page, snapshot, locale, now_s, &mut out);
+    if !page.store_pending.is_empty() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+    }
 
     // Rebuild cached CreatorIndex only when snapshot/index/native changes.
     let c_key = creators::CreatorIndex::cache_key(snapshot, index, native);
@@ -884,7 +910,7 @@ fn apply_luna_theme_native(
     url: String,
     installed: bool,
 ) {
-    if let Some(existing) = app.native_themes.find_by_source_url(&url) {
+    if let Some(existing) = app.native_themes.imported_by_source_url(&url) {
         let id = existing.id.clone();
         app.actions.push(Action::SetNativeTheme(Some(id)));
         return;
@@ -960,6 +986,7 @@ fn apply(
             Do::RevokePermission(plugin, access) => runtime.revoke_permission(&plugin, &access),
             Do::ClearDenied(plugin) => runtime.clear_denied(&plugin),
             Do::AddStore(url) => runtime.add_store(&url),
+            Do::ReloadDevStore => runtime.refresh_dev_store(),
             Do::RemoveStore(url) => runtime.remove_store(&url),
             Do::InstallTheme(url) => runtime.install_theme(&url),
             Do::ApplyTheme(url, others, installed) => {
@@ -1077,13 +1104,223 @@ fn stores_listed(snapshot: &LunaSnapshot) -> bool {
         && snapshot.stores.iter().any(|s| !s.plugins.is_empty())
 }
 
+/// Base retry cooldown while no store has listed any plugins (looks offline).
+const STORE_RETRY_BASE_OFFLINE_SECS: u64 = 30;
+/// Base retry cooldown when at least one other store already listed plugins.
+const STORE_RETRY_BASE_LISTED_SECS: u64 = 300;
+/// Maximum capped exponential backoff between automatic store retries (30 min).
+const STORE_RETRY_MAX_BACKOFF_SECS: u64 = 1800;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StoreFailure {
+    /// Whether a load/retry for this store was observed `loading == true`.
+    in_flight: bool,
+    /// Snapshot version at which a load/retry/manual request was dispatched
+    /// while awaiting the runtime to publish `loading = true` (or a newer
+    /// version). Prevents stale pre-retry snapshots from double-counting a
+    /// failure or re-dispatching `Again`.
+    dispatched_version: Option<u64>,
+    /// Unix timestamp (seconds) when the latest failure completed.
+    failed_at: Option<i64>,
+    /// Consecutive completed failures driving capped exponential backoff.
+    failures: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct StoreRetryState {
+    initialized: bool,
+    per_store: HashMap<String, StoreFailure>,
+}
+
+impl StoreRetryState {
+    /// Resets cooldown and backoff when the user manually adds or reloads a
+    /// store, preventing an immediate duplicate retry or double-counted failure
+    /// before the runtime snapshot observes `loading = true`.
+    fn note_manual_request(&mut self, url: &str, snapshot_version: u64, now: i64) {
+        self.per_store.insert(
+            norm_store(url),
+            StoreFailure {
+                in_flight: false,
+                dispatched_version: Some(snapshot_version),
+                failed_at: Some(now),
+                failures: 0,
+            },
+        );
+    }
+
+    fn note_removed(&mut self, url: &str) {
+        self.per_store.remove(&norm_store(url));
+    }
+
+    fn note_all_dispatched(&mut self, snapshot: &LunaSnapshot) {
+        for s in &snapshot.stores {
+            self.per_store.insert(
+                norm_store(&s.url),
+                StoreFailure {
+                    in_flight: false,
+                    dispatched_version: Some(snapshot.version),
+                    failed_at: None,
+                    failures: 0,
+                },
+            );
+        }
+    }
+}
+
+/// Whether a store's error is permanent and must not be auto-retried
+/// (e.g. a plain-HTTP URL rejected by `is_secure_source`).
+fn is_permanent_store_error(store: &StoreInfo) -> bool {
+    if store
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("not an https:// address") || e.contains("not https"))
+    {
+        return true;
+    }
+    url::Url::parse(store.url.trim()).is_ok() && !crate::luna::is_secure_source(&store.url)
+}
+
+fn store_retry_delay(listed: bool, failures: u32) -> u64 {
+    let base = if listed {
+        STORE_RETRY_BASE_LISTED_SECS
+    } else {
+        STORE_RETRY_BASE_OFFLINE_SECS
+    };
+    let shift = failures.saturating_sub(1).min(10);
+    base.saturating_mul(1u64 << shift)
+        .min(STORE_RETRY_MAX_BACKOFF_SECS)
+}
+
 fn should_load_stores(snapshot: &LunaSnapshot) -> bool {
     !snapshot.stores.iter().any(|s| s.loading)
         && (snapshot.stores.is_empty()
-            || snapshot
+            || (snapshot
                 .stores
                 .iter()
-                .all(|s| s.plugins.is_empty() || s.error.is_some()))
+                .all(|s| s.plugins.is_empty() || s.error.is_some())
+                && snapshot
+                    .stores
+                    .iter()
+                    .any(|s| s.error.is_none() || !is_permanent_store_error(s))))
+}
+
+/// What the page asks of the stores as it is drawn.
+#[derive(Debug, PartialEq)]
+enum StoreLoad {
+    Nothing,
+    All,
+    /// These, which failed the last time and whose backoff elapsed.
+    Again(Vec<String>),
+    /// Some failed: in so many seconds.
+    Later(u64),
+}
+
+/// Stores that failed with retryable errors are asked again after their
+/// per-store completion-time cooldown with capped exponential backoff: soon
+/// while none is listed (looks offline), and later when others answered.
+fn stores_to_load(snapshot: &LunaSnapshot, state: &mut StoreRetryState, now: i64) -> StoreLoad {
+    if !state.initialized {
+        state.initialized = true;
+        if should_load_stores(snapshot) {
+            state.note_all_dispatched(snapshot);
+            return StoreLoad::All;
+        }
+    }
+
+    // Drop tracking for stores no longer present unless freshly added by a
+    // manual request whose snapshot entry has not arrived yet.
+    state.per_store.retain(|key, entry| {
+        snapshot.stores.iter().any(|s| norm_store(&s.url) == *key)
+            || entry.dispatched_version == Some(snapshot.version)
+            || (entry.failures == 0
+                && entry
+                    .failed_at
+                    .is_some_and(|at| u64::try_from(now.saturating_sub(at)).unwrap_or(0) <= 5))
+    });
+
+    // Update per-store completion timestamps and failure counts from the
+    // current snapshot so timeout completion times are recorded accurately
+    // even while another store is still loading.
+    for s in &snapshot.stores {
+        let key = norm_store(&s.url);
+        if s.loading {
+            let entry = state.per_store.entry(key).or_default();
+            entry.in_flight = true;
+            entry.dispatched_version = None;
+            entry.failed_at = None;
+        } else if s.error.is_some() {
+            if is_permanent_store_error(s) {
+                state.per_store.remove(&key);
+            } else {
+                let entry = state.per_store.entry(key).or_default();
+                if entry.dispatched_version == Some(snapshot.version) {
+                    continue;
+                }
+                if entry.in_flight
+                    || entry.dispatched_version.is_some()
+                    || entry.failed_at.is_none()
+                {
+                    entry.in_flight = false;
+                    entry.dispatched_version = None;
+                    entry.failed_at = Some(now);
+                    entry.failures = entry.failures.saturating_add(1);
+                }
+            }
+        } else if !state
+            .per_store
+            .get(&key)
+            .is_some_and(|e| e.dispatched_version == Some(snapshot.version))
+        {
+            state.per_store.remove(&key);
+        }
+    }
+
+    if snapshot.stores.iter().any(|s| s.loading) {
+        return StoreLoad::Nothing;
+    }
+
+    let listed = stores_listed(snapshot);
+    let mut due = Vec::new();
+    let mut soonest_wait: Option<u64> = None;
+
+    for s in &snapshot.stores {
+        if s.error.is_none() || is_permanent_store_error(s) {
+            continue;
+        }
+        let key = norm_store(&s.url);
+        let Some(entry) = state.per_store.get(&key) else {
+            continue;
+        };
+        if entry.dispatched_version == Some(snapshot.version) {
+            continue;
+        }
+        let Some(failed_at) = entry.failed_at else {
+            continue;
+        };
+        let wait = store_retry_delay(listed, entry.failures.max(1));
+        let elapsed = u64::try_from(now.saturating_sub(failed_at)).unwrap_or(0);
+        if elapsed >= wait {
+            due.push(s.url.clone());
+        } else {
+            let rem = wait - elapsed;
+            soonest_wait = Some(soonest_wait.map_or(rem, |prev| prev.min(rem)));
+        }
+    }
+
+    if !due.is_empty() {
+        for url in &due {
+            if let Some(entry) = state.per_store.get_mut(&norm_store(url)) {
+                entry.in_flight = false;
+                entry.dispatched_version = Some(snapshot.version);
+                entry.failed_at = None;
+            }
+        }
+        StoreLoad::Again(due)
+    } else if let Some(wait) = soonest_wait {
+        StoreLoad::Later(wait)
+    } else {
+        StoreLoad::Nothing
+    }
 }
 
 fn norm_store(url: &str) -> String {
@@ -1201,11 +1438,13 @@ fn card(ui: &mut Ui, palette: &Palette, error: bool, add: impl FnOnce(&mut Ui)) 
             .fill(palette.surface.lerp_to_gamma(palette.danger, 0.12))
             .stroke(Stroke::NONE);
     } else if bg_slot.is_none() {
-        let stroke = native
-            .as_deref()
-            .and_then(crate::native_theme::paint::region_stroke)
-            .unwrap_or_else(|| Stroke::new(1.0, palette.hairline()));
-        frame = frame.stroke(stroke);
+        let own = Stroke::new(1.0, palette.hairline());
+        let cards = crate::native_theme::RegionKind::Cards;
+        frame = frame.stroke(
+            native
+                .as_deref()
+                .map_or(own, |nt| nt.edge_of(cards).stroke(own)),
+        );
     }
     let resp = frame
         .show(ui, |ui| {
@@ -1219,16 +1458,14 @@ fn card(ui: &mut Ui, palette: &Palette, error: bool, add: impl FnOnce(&mut Ui)) 
         } else {
             Stroke::new(1.0, palette.hairline())
         };
-        widgets::paint_native_region_into(
+        widgets::paint_page_card_into(
             ui,
             slot,
             resp.rect,
             radius,
-            crate::native_theme::RegionKind::Cards,
             nt,
             palette.surface,
             fallback_stroke,
-            egui::epaint::Shadow::NONE,
         );
     }
     resp
@@ -1426,6 +1663,21 @@ fn submit_install(
     field.pending = Some((crate::luna::normalize_plugin_url(v), seen));
 }
 
+/// What is said of a finished install. The update of a plugin that is off
+/// leaves it off.
+fn installed_message(snapshot: &LunaSnapshot, name: &str, locale: Locale) -> String {
+    let off = snapshot
+        .plugins
+        .iter()
+        .find(|p| p.name == name && !p.enabled);
+    match off.and_then(|p| p.version.as_deref()) {
+        Some(version) => gettext(locale, "{name} updated to {version}")
+            .replace("{name}", name)
+            .replace("{version}", version),
+        None => gettext(locale, "Loaded plugin {name}!").replace("{name}", name),
+    }
+}
+
 fn resolve_install(
     field: &mut InstallField,
     snapshot: &LunaSnapshot,
@@ -1447,7 +1699,7 @@ fn resolve_install(
     field.pending = None;
     match &o.result {
         Ok(name) => {
-            let msg = gettext(locale, "Loaded plugin {name}!").replace("{name}", name);
+            let msg = installed_message(snapshot, name, locale);
             field.value.clear();
             field.error = None;
             field.success = Some((msg.clone(), now));
@@ -1681,14 +1933,29 @@ fn plugins_tab(
     }
 
     // Filter bar directly under nav + right-aligned `Update all (N)` when updates exist.
+    // Where the button has no room at the end of the line it gets its own.
+    let beside = store::segmented_bar_width(ui, &filter_items)
+        + 10.0
+        + store::update_all_width(ui, locale, snapshot)
+        <= ui.available_width();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.spacing_mut().item_spacing.y = 8.0;
         store::segmented_bar(ui, palette, &filter_items, &mut page.plugin_filter);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            store::update_all_button(ui, palette, locale, snapshot, out);
-        });
+        if beside {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                store::update_all_button(ui, palette, locale, snapshot, out);
+            });
+        }
     });
+    if !beside {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                store::update_all_button(ui, palette, locale, snapshot, out);
+            });
+        });
+    }
     ui.add_space(16.0);
 
     let key = plugins_view_key(snapshot, index, locale, now);
@@ -2164,10 +2431,11 @@ fn plugin_compact_card(
 
 // ------------------------------------------------------------ plugin settings
 
+/// The words of React's text: `Bearer <token>` is not HTML there.
 fn meta_text(meta: &SettingsMeta) -> (String, String) {
     (
         meta.title.clone().unwrap_or_default(),
-        meta.desc.as_deref().map(strip_html).unwrap_or_default(),
+        meta.desc.clone().unwrap_or_default(),
     )
 }
 
@@ -2362,12 +2630,11 @@ pub(crate) fn settings_tree(
             secure,
             multiline,
             placeholder,
+            heard,
         } => {
             let (title, desc) = meta_text(meta);
-            let draft_id = egui::Id::new(("luna-setting-draft", plugin, id));
-            let mut draft: String = ui
-                .data(|d| d.get_temp(draft_id))
-                .unwrap_or_else(|| value.clone());
+            let field = egui::Id::new(("luna-text", plugin, id));
+            let mut text = typing::shown(ui, field, value, *heard);
             ui.add_enabled_ui(meta.disabled != Some(true), |ui| {
                 widgets::setting_row(ui, palette, &title, &desc, |ui| {
                     let hint =
@@ -2378,36 +2645,28 @@ pub(crate) fn settings_tree(
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             let edit = if *multiline == Some(true) {
-                                egui::TextEdit::multiline(&mut draft)
+                                egui::TextEdit::multiline(&mut text)
                                     .desired_rows(3)
                                     .hint_text(hint)
                                     .font(theme::regular(13.0))
                                     .frame(egui::Frame::NONE)
                                     .desired_width(220.0)
                             } else {
-                                egui::TextEdit::singleline(&mut draft)
+                                egui::TextEdit::singleline(&mut text)
+                                    .return_key(None)
                                     .password(*secure)
                                     .hint_text(hint)
                                     .font(theme::regular(13.0))
                                     .frame(egui::Frame::NONE)
                                     .desired_width(180.0)
                             };
-                            widgets::text_edit(ui, locale, edit)
+                            widgets::text_edit(ui, locale, edit.id(field))
                         })
                         .inner;
                     ui.ctx()
                         .accesskit_node_builder(r.id, |node| node.set_label(title.as_str()));
-                    let enter = *multiline != Some(true)
-                        && (r.has_focus() || r.lost_focus())
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let commit = r.lost_focus() || enter;
-                    if commit && draft != *value {
-                        changes.push((id.clone(), SettingValue::Text(draft.clone())));
-                    }
-                    if r.has_focus() || (commit && draft != *value) {
-                        ui.data_mut(|d| d.insert_temp(draft_id, draft.clone()));
-                    } else {
-                        ui.data_mut(|d| d.remove_temp::<String>(draft_id));
+                    for did in typing::inputs(ui, &r, &text, *multiline == Some(true)) {
+                        changes.push((id.clone(), SettingValue::Field(did)));
                     }
                 });
             });
@@ -2638,14 +2897,10 @@ pub(crate) fn settings_tree(
             } else {
                 theme::regular(13.0)
             };
-            ui.label(
-                RichText::new(strip_html(text))
-                    .font(font)
-                    .color(palette.text),
-            );
+            ui.label(RichText::new(text).font(font).color(palette.text));
             if let Some(desc) = desc {
                 ui.label(
-                    RichText::new(strip_html(desc))
+                    RichText::new(desc)
                         .font(theme::regular(12.0))
                         .color(palette.secondary),
                 );
@@ -3239,6 +3494,7 @@ fn luna_look(
             secure,
             multiline,
             placeholder,
+            heard,
         } if named(
             meta,
             &[
@@ -3253,10 +3509,7 @@ fn luna_look(
             let (title, desc) = meta_text(meta);
             let name = meta.mui.as_deref().unwrap_or_default();
             let key = egui::Id::new(("luna-text", plugin, id));
-            let draft_id = egui::Id::new(("luna-setting-draft", plugin, id));
-            let mut draft: String = ui
-                .data(|d| d.get_temp(draft_id))
-                .unwrap_or_else(|| value.clone());
+            let mut text = typing::shown(ui, key, value, *heard);
             let hint = placeholder.clone().unwrap_or_default();
             let is_multiline = *multiline == Some(true);
             let in_setting_row = name.ends_with("Setting");
@@ -3265,7 +3518,7 @@ fn luna_look(
                     let r = if is_multiline {
                         let hint_text = if !hint.is_empty() {
                             hint.as_str()
-                        } else if in_setting_row {
+                        } else if in_setting_row || name == "TextField" {
                             ""
                         } else {
                             title.as_str()
@@ -3279,7 +3532,7 @@ fn luna_look(
                                 widgets::text_edit(
                                     ui,
                                     locale,
-                                    egui::TextEdit::multiline(&mut draft)
+                                    egui::TextEdit::multiline(&mut text)
                                         .id(key)
                                         .desired_rows(3)
                                         .hint_text(RichText::new(hint_text).color(palette.dim))
@@ -3290,30 +3543,21 @@ fn luna_look(
                             })
                             .inner
                     } else {
-                        let label = if !hint.is_empty() {
+                        let label = if name == "TextField" {
+                            FieldLabel::Floating(&title, &hint)
+                        } else if !hint.is_empty() {
                             FieldLabel::Placeholder(&hint)
                         } else if in_setting_row {
                             FieldLabel::Placeholder("")
-                        } else if name == "LunaSecureText" || name == "OutlinedInput" {
-                            FieldLabel::Placeholder(&title)
                         } else {
-                            FieldLabel::Floating(&title)
+                            FieldLabel::Placeholder(&title)
                         };
-                        look::text_field(ui, &mui, key, &mut draft, label, *secure, width)
+                        look::text_field(ui, &mui, key, &mut text, label, *secure, width)
                     };
                     ui.ctx()
                         .accesskit_node_builder(r.id, |node| node.set_label(title.as_str()));
-                    let enter = !is_multiline
-                        && (r.has_focus() || r.lost_focus())
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let commit = r.lost_focus() || enter;
-                    if commit && draft != *value {
-                        changes.push((id.clone(), SettingValue::Text(draft.clone())));
-                    }
-                    if r.has_focus() || (commit && draft != *value) {
-                        ui.data_mut(|d| d.insert_temp(draft_id, draft.clone()));
-                    } else {
-                        ui.data_mut(|d| d.remove_temp::<String>(draft_id));
+                    for did in typing::inputs(ui, &r, &text, is_multiline) {
+                        changes.push((id.clone(), SettingValue::Field(did)));
                     }
                 };
                 if in_setting_row {
@@ -3331,7 +3575,15 @@ fn luna_look(
                         |ui, w| field(ui, w),
                     );
                 } else {
-                    field(ui, ui.available_width());
+                    let width = ui.available_width();
+                    if is_multiline && name == "TextField" && !title.is_empty() {
+                        look::title_block(ui, &mui, &title, "", width);
+                    }
+                    field(ui, width);
+                    if !desc.is_empty() {
+                        look::title_block(ui, &mui, "", &desc, width);
+                    }
+                    look::inline_links(ui, &mui, meta_links(meta), links);
                 }
             });
             true
@@ -3372,7 +3624,7 @@ fn luna_look(
                         changes.push((id.clone(), SettingValue::Json(options[i].value.clone())));
                     }
                 };
-                if named(meta, &["LunaSelectSetting"]) {
+                if named(meta, &["LunaSelectSetting", "TextField"]) {
                     let basis = look::select_width(ui, &labels);
                     look::row(
                         ui,

@@ -44,6 +44,8 @@ pub(super) struct CreatorPluginItem {
     pub(super) stars: u32,
     pub(super) updated: Option<i64>,
     pub(super) installed_name: Option<String>,
+    /// Where the installed copy came from; updates come from there.
+    pub(super) installed_url: Option<String>,
     pub(super) update_available: bool,
     pub(super) dev: bool,
 }
@@ -243,6 +245,7 @@ impl CreatorIndex {
                         stars: dates.stars,
                         updated: dates.updated,
                         installed_name: inst.map(|i| i.name.clone()),
+                        installed_url: inst.map(|i| i.url.clone()),
                         update_available: inst.is_some_and(|i| i.update_available),
                         dev: inst.is_some_and(super::is_dev),
                     },
@@ -292,6 +295,7 @@ impl CreatorIndex {
                     stars: dates.stars,
                     updated: dates.updated,
                     installed_name: Some(p.name.clone()),
+                    installed_url: Some(p.url.clone()),
                     update_available: p.update_available,
                     dev: super::is_dev(p),
                 },
@@ -337,7 +341,7 @@ impl CreatorIndex {
                     description: ct.description.clone(),
                     url: Some(ct.url.clone()),
                     native_id: native
-                        .and_then(|nt| nt.store.find_by_source_url(&ct.url))
+                        .and_then(|nt| nt.store.imported_by_source_url(&ct.url))
                         .map(|t| t.id.clone()),
                     stars: ct.stars,
                     updated: ct.updated,
@@ -386,7 +390,7 @@ impl CreatorIndex {
                     description: th.description.clone().unwrap_or_default(),
                     url: Some(th.url.clone()),
                     native_id: native
-                        .and_then(|nt| nt.store.find_by_source_url(&th.url))
+                        .and_then(|nt| nt.store.imported_by_source_url(&th.url))
                         .map(|t| t.id.clone()),
                     stars: 0,
                     updated: None,
@@ -589,6 +593,7 @@ impl CreatorIndex {
                 }
                 if cur.installed_name.is_none() && rp.item.installed_name.is_some() {
                     cur.installed_name = rp.item.installed_name;
+                    cur.installed_url = rp.item.installed_url;
                     cur.update_available = rp.item.update_available;
                     cur.dev = rp.item.dev;
                 }
@@ -632,7 +637,14 @@ impl CreatorIndex {
                 if cur.description.is_empty() && !rt.item.description.is_empty() {
                     cur.description = rt.item.description;
                 }
-                if cur.native_id.is_none() {
+                // A saved copy is not the theme it was made from.
+                if cur.native_id.is_none()
+                    && rt
+                        .item
+                        .native_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("luna:"))
+                {
                     cur.native_id = rt.item.native_id;
                 }
                 if cur.preview.is_none() {
@@ -880,7 +892,7 @@ pub(super) fn paint_author_avatar(
 /// custom titlebar and above docked or floating player bar).
 pub(super) fn slide_drawer_rect(ctx: &egui::Context) -> Rect {
     let scr = ctx.content_rect();
-    let titlebar_h = super::super::titlebar::height(ctx);
+    let titlebar_h = super::super::right_dock_top(ctx);
     let player_h = super::super::player_bar::reserved_height(ctx);
     let floating_bar = super::super::player_bar::page_runs_under(ctx);
     let w = 440.0_f32.min((scr.width() - 24.0).max(280.0));
@@ -890,7 +902,8 @@ pub(super) fn slide_drawer_rect(ctx: &egui::Context) -> Rect {
     Rect::from_min_max(pos2(scr.right() - w, top), pos2(scr.right(), bottom))
 }
 
-fn paint_drawer_shell(ui: &Ui, palette: &Palette, scr: Rect, rect: Rect) {
+fn paint_drawer_shell(ui: &mut Ui, palette: &Palette, scr: Rect, rect: Rect) {
+    theme::apply_colors(ui, palette);
     let native = crate::native_theme::active();
     let mut native_painted_border = false;
     if let Some(nt) = native.as_deref() {
@@ -903,7 +916,7 @@ fn paint_drawer_shell(ui: &Ui, palette: &Palette, scr: Rect, rect: Rect) {
                 crate::native_theme::RegionKind::Queue,
                 nt,
             );
-            native_painted_border = nt.border.is_some();
+            native_painted_border = nt.edge_of(crate::native_theme::RegionKind::Queue).is_said();
         } else {
             ui.painter().rect_filled(rect, 0.0, palette.panel);
         }
@@ -911,10 +924,11 @@ fn paint_drawer_shell(ui: &Ui, palette: &Palette, scr: Rect, rect: Rect) {
         ui.painter().rect_filled(rect, 0.0, palette.panel);
     }
     if !native_painted_border {
+        let own = Stroke::new(1.0, palette.hairline());
+        let queue = crate::native_theme::RegionKind::Queue;
         let border_col = native
             .as_deref()
-            .and_then(crate::native_theme::paint::region_stroke)
-            .unwrap_or_else(|| Stroke::new(1.0, palette.hairline()));
+            .map_or(own, |nt| nt.edge_of(queue).stroke(own));
         ui.painter()
             .line_segment([rect.left_top(), rect.left_bottom()], border_col);
         if rect.top() > scr.top() {
@@ -1035,6 +1049,7 @@ pub(super) fn draw_creator_drawer(
     let scr = ctx.content_rect();
     let rect = slide_drawer_rect(ctx);
     let mut close_now = paint_scrim(ctx, palette, scr, rect, "luna-creator-scrim", popup_open);
+    let palette = &super::super::on_region::beside_page(palette);
     let mut go_back = false;
     let mut jump_to_plugin: Option<String> = None;
 
@@ -1477,7 +1492,8 @@ fn draw_creator_plugin_card(
     out: &mut Vec<Do>,
 ) {
     let t = |s: &'static str| gettext(locale, s).into_owned();
-    let norm_url = crate::luna::normalize_plugin_url(&item.url);
+    let norm_url =
+        crate::luna::normalize_plugin_url(item.installed_url.as_deref().unwrap_or(&item.url));
     let is_pending = store_pending.contains_key(&norm_url);
     let card_h = if item.description.is_empty() {
         76.0
@@ -1521,10 +1537,11 @@ fn draw_creator_plugin_card(
             None,
         )
         .clicked()
+            && let Some(url) = &item.installed_url
         {
             store_pending.insert(norm_url.clone(), (seen_seq, now_s));
             store_errors.remove(&norm_url);
-            out.push(Do::Install(item.url.clone()));
+            out.push(Do::Update(url.clone()));
         }
     } else if let Some(inst_name) = &item.installed_name {
         if store::store_action_btn(
@@ -1841,6 +1858,7 @@ pub(super) fn draw_store_detail_drawer(
         "luna-store-detail-scrim",
         popup_open,
     );
+    let palette = &super::super::on_region::beside_page(palette);
     let mut open_creator_id: Option<AuthorId> = None;
     let mut open_settings_for: Option<String> = None;
 
@@ -1860,7 +1878,7 @@ pub(super) fn draw_store_detail_drawer(
             || crate::luna::plugin_identity(&i.url) == crate::luna::plugin_identity(&plugin.url)
             || i.name == raw_name
     });
-    let norm_url = crate::luna::normalize_plugin_url(&plugin.url);
+    let norm_url = crate::luna::normalize_plugin_url(installed.map_or(&plugin.url, |i| &i.url));
     let is_pending = page.store_pending.contains_key(&norm_url)
         || installed
             .is_some_and(|i| matches!(i.status, PluginStatus::Installing | PluginStatus::Loading));
@@ -2125,7 +2143,7 @@ pub(super) fn draw_store_detail_drawer(
                             page.store_pending
                                 .insert(norm_url.clone(), (seen_seq, now_s));
                             page.store_errors.remove(&norm_url);
-                            out.push(Do::Install(plugin.url.clone()));
+                            out.push(Do::Update(inst.url.clone()));
                         }
                         if store::store_action_btn(
                             ui,

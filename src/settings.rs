@@ -634,6 +634,11 @@ pub struct Settings {
     /// succeeds. This flag is only in memory and is never persisted.
     #[serde(skip)]
     pub proxy_password_legacy: bool,
+    /// `settings.json` failed to read due to a non-`NotFound` OS I/O error
+    /// (such as a sharing lock or denied permission). Kept in memory only so
+    /// saves never overwrite the user's real file with defaults.
+    #[serde(skip)]
+    pub unreadable_on_load: bool,
     /// Send the random install id with update checks. See [`crate::install_id`].
     pub anonymous_install_id: bool,
     /// Settings → Plugins: native plugin switches and Luna compatibility.
@@ -767,6 +772,7 @@ impl Default for Settings {
             proxy_username: String::new(),
             proxy_password: String::new(),
             proxy_password_legacy: false,
+            unreadable_on_load: false,
             anonymous_install_id: true,
             plugins: crate::plugins::PluginSettings::default(),
         }
@@ -897,24 +903,70 @@ impl Settings {
         pins
     }
 
+    /// Reads settings without side-effect disk writes (safe from background
+    /// workers). Retries briefly on transient OS read locks and marks
+    /// `unreadable_on_load` if a non-`NotFound` I/O error persists.
     pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                // A file edited in Notepad or Windows PowerShell can start with
-                // a byte order mark, which JSON does not allow.
-                let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-                let mut settings: Self = read_lenient(text, path);
-                settings.migrate_proxy(text);
-                settings.migrate_theme(text);
-                settings.migrate_resampler();
-                settings.proxy_password_legacy = !settings.proxy_password.is_empty();
-                settings
+        Self::load_inner(path, false)
+    }
+
+    /// Primary startup load: behaves like [`Self::load`], and atomically keeps
+    /// a syntactically unreadable non-empty file as `settings.unreadable.json`
+    /// before the app can write over it.
+    pub fn load_primary(path: &Path) -> Self {
+        Self::load_inner(path, true)
+    }
+
+    fn load_inner(path: &Path, write_backup: bool) -> Self {
+        let bytes = match read_with_retry(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Self::default();
             }
-            Err(_) => Self::default(),
-        }
+            Err(error) => {
+                log::warn!(
+                    "unable to read settings from {}: {error}; keeping defaults in memory without overwriting the file",
+                    path.display()
+                );
+                return Self {
+                    unreadable_on_load: true,
+                    ..Self::default()
+                };
+            }
+        };
+        let read = std::str::from_utf8(&bytes).ok().and_then(|text| {
+            // A file edited in Notepad or Windows PowerShell can start with
+            // a byte order mark, which JSON does not allow.
+            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+            Some((text, read_object::<Self>(text, path)?))
+        });
+        let Some((text, mut settings)) = read else {
+            if write_backup && !bytes.trim_ascii().is_empty() {
+                // The next save writes over the file: a slip in a hand edit
+                // must not cost what else it holds.
+                let aside = path.with_extension("unreadable.json");
+                match fastframe_file::write(&aside, &bytes) {
+                    Ok(()) => log::warn!("kept as {}", aside.display()),
+                    Err(error) => log::warn!("unable to keep {}: {error}", aside.display()),
+                }
+            }
+            return Self::default();
+        };
+        settings.migrate_proxy(text);
+        settings.migrate_theme(text);
+        settings.migrate_resampler();
+        settings.proxy_password_legacy = !settings.proxy_password.is_empty();
+        settings
     }
 
     pub fn save(&self, path: &Path) {
+        if self.unreadable_on_load {
+            log::warn!(
+                "refusing to overwrite {} because it could not be read on startup",
+                path.display()
+            );
+            return;
+        }
         let text = match serde_json::to_string_pretty(self) {
             Ok(text) => text,
             Err(error) => {
@@ -1005,18 +1057,50 @@ impl Settings {
     }
 }
 
+fn is_transient_read_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+        return true;
+    }
+    false
+}
+
+fn read_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
+    const BACKOFF_MS: [u64; 4] = [10, 25, 50, 100];
+    let mut attempt = 0;
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) if attempt < BACKOFF_MS.len() && is_transient_read_error(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Reads a JSON object of `T`'s fields, leaving out only the fields that
 /// cannot be read. A value this version does not know (a newer version's
 /// choice, a hand edit) used to make the whole file unreadable, and the
 /// next save wrote the defaults over every other preference.
-pub(crate) fn read_lenient<T: serde::de::DeserializeOwned + Default>(text: &str, path: &Path) -> T {
+/// `None` when the text is not a JSON object.
+fn read_object<T: serde::de::DeserializeOwned + Default>(text: &str, path: &Path) -> Option<T> {
     let error = match serde_json::from_str(text) {
-        Ok(value) => return value,
+        Ok(value) => return Some(value),
         Err(error) => error,
     };
     let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(text) else {
         log::warn!("{} is unreadable: {error}", path.display());
-        return T::default();
+        return None;
     };
     let mut kept = serde_json::Map::new();
     for (key, value) in fields {
@@ -1031,7 +1115,7 @@ pub(crate) fn read_lenient<T: serde::de::DeserializeOwned + Default>(text: &str,
             );
         }
     }
-    serde_json::from_value(serde_json::Value::Object(kept)).unwrap_or_default()
+    Some(serde_json::from_value(serde_json::Value::Object(kept)).unwrap_or_default())
 }
 
 fn infer_legacy_proxy_mode(proxy: &str) -> ProxyMode {
@@ -1346,6 +1430,98 @@ mod tests {
         // Not JSON at all still starts from the defaults.
         std::fs::write(&file, "{\"volume\":").unwrap();
         assert_eq!(Settings::load(&file).volume, Settings::default().volume);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file that cannot be read at all (a missing comma after a hand edit,
+    /// or saved as UTF-16) starts from the defaults, and the next save writes
+    /// over it: the text is kept beside it atomically on primary startup load,
+    /// while secondary `Settings::load` calls remain side-effect free.
+    #[test]
+    fn an_unreadable_settings_file_is_kept_beside_the_new_one() {
+        let dir = crate::paths::unique_test_dir("settings-unreadable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let aside = dir.join("settings.unreadable.json");
+        let typo: &[u8] = br#"{"tidal_client_id":"mine" "volume":37}"#;
+        let utf16: &[u8] = &[0xff, 0xfe, b'{', 0, b'}', 0];
+        for broken in [typo, utf16] {
+            std::fs::write(&file, broken).unwrap();
+            // Secondary background reads must not write settings.unreadable.json.
+            let _ = Settings::load(&file);
+            assert!(!aside.exists());
+            // Primary startup load keeps the backup atomically.
+            Settings::load_primary(&file).save(&file);
+            assert_eq!(std::fs::read(&aside).ok().as_deref(), Some(broken));
+            std::fs::remove_file(&aside).unwrap();
+        }
+        // A file that reads, and an empty one, leave no copy.
+        for fine in ["{\"volume\":37}", "", "\n"] {
+            std::fs::write(&file, fine).unwrap();
+            Settings::load_primary(&file);
+            assert!(!aside.exists(), "{fine:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn os_read_errors_retry_briefly_and_guard_against_overwriting_real_settings() {
+        let dir = crate::paths::unique_test_dir("settings-io-guard");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing file (NotFound) is normal first launch: not guarded.
+        let missing = dir.join("missing.json");
+        let fresh = Settings::load_primary(&missing);
+        assert!(!fresh.unreadable_on_load);
+
+        // Non-NotFound OS error (path is a directory) sets unreadable_on_load.
+        let as_dir = dir.join("settings.json");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        let guarded = Settings::load_primary(&as_dir);
+        assert!(guarded.unreadable_on_load);
+        assert!(!dir.join("settings.unreadable.json").exists());
+        std::fs::remove_dir(&as_dir).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let file = dir.join("locked.json");
+            let original = r#"{"volume":42,"tidal_client_id":"kept"}"#;
+            std::fs::write(&file, original).unwrap();
+
+            // Brief sharing lock: retry succeeds and loads real preferences.
+            let brief_lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&file)
+                .unwrap();
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(35));
+                drop(brief_lock);
+            });
+            let loaded = Settings::load_primary(&file);
+            releaser.join().unwrap();
+            assert!(!loaded.unreadable_on_load);
+            assert_eq!(loaded.volume, 42);
+            assert_eq!(loaded.tidal_client_id, "kept");
+
+            // Persistent sharing lock: returns defaults with unreadable_on_load,
+            // and saving after lock release refuses to overwrite the real file.
+            let held_lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&file)
+                .unwrap();
+            let failed = Settings::load_primary(&file);
+            assert!(failed.unreadable_on_load);
+            assert_eq!(failed.volume, Settings::default().volume);
+            drop(held_lock);
+
+            failed.save(&file);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
+
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2062,7 +2238,8 @@ pub struct WindowMode {
 impl SessionState {
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path)
-            .map(|text| read_lenient(&text, path))
+            .ok()
+            .and_then(|text| read_object(&text, path))
             .unwrap_or_default()
     }
 

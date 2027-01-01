@@ -6,19 +6,19 @@ use std::hash::{Hash, Hasher};
 use std::io::Read as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use egui::{
-    Color32, ColorImage, CornerRadius, Rect, Stroke, StrokeKind, TextureHandle, TextureOptions,
-};
+use egui::{Color32, ColorImage, CornerRadius, Rect, Stroke, TextureHandle, TextureOptions};
 
 use crate::images::ArtLoader;
 use crate::ui::backdrop;
 
-use super::resolve::{RegionKind, ResolvedTheme, composite_over};
+pub use super::edge::{RegionEdge, edge_shape};
+use super::resolve::{RegionKind, ResolvedRegion, ResolvedTheme, composite_over};
 use super::schema::{
-    BackgroundLayer, BackgroundSpec, MAX_BLUR_PX, MAX_DOTS_SPACING, MAX_GRADIENT_STOPS,
-    MAX_WALLPAPER_BYTES, WallpaperSource, finite_angle, finite_clamp,
+    BackgroundLayer, BackgroundSpec, DataUriPayload, MAX_BLUR_PX, MAX_DOTS_SPACING,
+    MAX_GRADIENT_STOPS, MAX_WALLPAPER_BYTES, WallpaperSource, finite_angle, finite_clamp,
 };
 
 const BAKE_W: usize = 320;
@@ -29,6 +29,10 @@ const MAX_CANVAS_SLOTS: usize = 8;
 const MAX_WALLPAPER_SLOTS: usize = 8;
 const MAX_DOT_TILE_SLOTS: usize = 16;
 const MAX_DIRECT_DOTS: usize = 512;
+/// Backoff before re-querying `ArtLoader` after a remote wallpaper load error,
+/// avoiding per-frame lock/clone churn while still letting transient/offline
+/// failures recover once `ArtLoader::evict()` clears them.
+const REMOTE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 struct BakedCanvas {
     key: u64,
@@ -41,6 +45,7 @@ struct WallpaperSlot {
     pending: Arc<Mutex<Option<Result<ColorImage, String>>>>,
     loading: bool,
     failed: bool,
+    retry_after: Option<Instant>,
 }
 
 struct DotTile {
@@ -76,7 +81,20 @@ pub fn paint_region_bg(
     kind: RegionKind,
     resolved: &ResolvedTheme,
 ) -> bool {
-    let reg = resolved.region(kind);
+    let edge = resolved.edge_of(kind);
+    paint_region(ui, rect, corners, kind, resolved.region(kind), edge)
+}
+
+/// [`paint_region_bg`] with the region and its line given, as a plugin's
+/// rules leave them.
+pub fn paint_region(
+    ui: &egui::Ui,
+    rect: Rect,
+    corners: CornerRadius,
+    kind: RegionKind,
+    reg: &ResolvedRegion,
+    edge: RegionEdge,
+) -> bool {
     if !reg.has_fill {
         return false;
     }
@@ -99,16 +117,19 @@ pub fn paint_region_bg(
     if fill.a() > 0 {
         painter.rect_filled(rect, corners, fill);
     }
-    if let Some(stroke) = region_stroke(resolved) {
-        if kind == RegionKind::Topbar && fill.a() < 250 {
-            let y = rect.bottom() - stroke.width * 0.5;
+    match edge {
+        RegionEdge::Line(border)
+            if kind == RegionKind::Topbar
+                && fill.a() < 250
+                && border.sides == super::resolve::ALL_SIDES =>
+        {
+            let y = rect.bottom() - border.width * 0.5;
             painter.line_segment(
                 [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-                stroke,
+                Stroke::new(border.width, border.color),
             );
-        } else {
-            painter.rect_stroke(rect, corners, stroke, StrokeKind::Inside);
         }
+        edge => edge.paint(painter, rect, corners),
     }
     true
 }
@@ -156,12 +177,13 @@ pub fn paint_background(
     }
     match bg {
         BackgroundSpec::Solid(color) => {
-            if color.a() > 0 {
-                ui.painter().rect_filled(rect, 0.0, *color);
+            let shown = composite_over_rgba(*color, fallback);
+            if shown.a() > 0 {
+                ui.painter().rect_filled(rect, 0.0, shown);
             }
         }
         BackgroundSpec::LinearGradient { .. } | BackgroundSpec::RadialGradient { .. } => {
-            let tex = cached_spec_texture(ui.ctx(), bg, fallback);
+            let tex = cached_spec_texture(ui.ctx(), bg, fallback, rect.width() / rect.height());
             paint_full_texture(ui, rect, &tex, Color32::WHITE);
         }
         BackgroundSpec::Wallpaper {
@@ -186,7 +208,9 @@ pub fn paint_background(
             }
         }
         BackgroundSpec::Layered { base, layers } => {
-            let base_col = composite_over(*base, fallback);
+            // Keeps its alpha over a see-through fallback: a wash over the
+            // blurred cover must not turn into a sheet on black.
+            let base_col = composite_over_rgba(*base, fallback);
             let mut idx = 0usize;
             let mut painted_base = false;
             while idx < layers.len() {
@@ -209,7 +233,9 @@ pub fn paint_background(
                     } else {
                         Color32::TRANSPARENT
                     };
-                    let tex = cached_layers_texture(ui.ctx(), run_base, &layers[start..idx]);
+                    let aspect = rect.width() / rect.height();
+                    let tex =
+                        cached_layers_texture(ui.ctx(), run_base, &layers[start..idx], aspect);
                     paint_full_texture(ui, rect, &tex, Color32::WHITE);
                 } else {
                     if !painted_base {
@@ -398,22 +424,72 @@ fn cached_canvas_or_bake(
     })
 }
 
+/// The shape to bake `layers` for. A canvas is stretched over its box, so a
+/// slanted gradient's angle and a circle need the box's, in steps: a window
+/// being resized does not bake a new one every frame. Other layers look the
+/// same in every shape.
+fn bake_aspect<'a>(aspect: f32, layers: impl IntoIterator<Item = &'a BackgroundLayer>) -> f32 {
+    let (mut slanted, mut round) = (false, false);
+    for layer in layers {
+        match layer {
+            BackgroundLayer::Linear { angle_deg, .. } => slanted |= is_slanted(*angle_deg),
+            BackgroundLayer::Radial { is_circle, .. } => round |= is_circle,
+            _ => {}
+        }
+    }
+    let aspect = finite_clamp(aspect, BAKE_ASPECT, 0.1, 10.0);
+    if round {
+        (aspect * 32.0).round() / 32.0
+    } else if slanted {
+        slant_aspect(aspect)
+    } else {
+        BAKE_ASPECT
+    }
+}
+
+fn is_slanted(angle_deg: f32) -> bool {
+    angle_deg.rem_euclid(90.0) != 0.0
+}
+
+/// Steps of a tenth: a gradient's angle is told apart no finer.
+fn slant_aspect(aspect: f32) -> f32 {
+    let aspect = finite_clamp(aspect, BAKE_ASPECT, 0.1, 10.0);
+    let step = 1.1f32.ln();
+    BAKE_ASPECT * (((aspect / BAKE_ASPECT).ln() / step).round() * step).exp()
+}
+
+fn shaped_key(key: u64, shape: f32) -> u64 {
+    let mut h = DefaultHasher::new();
+    (key, shape.to_bits()).hash(&mut h);
+    h.finish()
+}
+
 fn cached_spec_texture(
     ctx: &egui::Context,
     bg: &BackgroundSpec,
     fallback: Color32,
+    aspect: f32,
 ) -> TextureHandle {
-    let key = spec_key(bg, fallback);
-    cached_canvas_or_bake(ctx, key, || bake_canvas(bg, fallback))
+    let shape = match bg {
+        BackgroundSpec::LinearGradient { angle_deg, .. } if is_slanted(*angle_deg) => {
+            slant_aspect(aspect)
+        }
+        BackgroundSpec::Layered { layers, .. } => bake_aspect(aspect, layers),
+        _ => BAKE_ASPECT,
+    };
+    let key = shaped_key(spec_key(bg, fallback), shape);
+    cached_canvas_or_bake(ctx, key, || bake_canvas(bg, fallback, shape))
 }
 
 fn cached_layers_texture(
     ctx: &egui::Context,
     base: Color32,
     layers: &[BackgroundLayer],
+    aspect: f32,
 ) -> TextureHandle {
-    let key = layers_key(base, layers);
-    cached_canvas_or_bake(ctx, key, || bake_layers_run(base, layers))
+    let shape = bake_aspect(aspect, layers.iter());
+    let key = shaped_key(layers_key(base, layers), shape);
+    cached_canvas_or_bake(ctx, key, || bake_layers_run(base, layers, shape))
 }
 
 fn composite_over_rgba(src: Color32, dst: Color32) -> Color32 {
@@ -447,7 +523,7 @@ fn composite_over_rgba(src: Color32, dst: Color32) -> Color32 {
     )
 }
 
-fn bake_layers_run(base: Color32, layers: &[BackgroundLayer]) -> ColorImage {
+fn bake_layers_run(base: Color32, layers: &[BackgroundLayer], aspect: f32) -> ColorImage {
     let mut pixels = vec![base; BAKE_W * BAKE_H];
     for layer in layers {
         match layer {
@@ -455,20 +531,20 @@ fn bake_layers_run(base: Color32, layers: &[BackgroundLayer]) -> ColorImage {
                 angle_deg,
                 stops,
                 oklab,
-            } => paint_linear_pixels(&mut pixels, *angle_deg, stops, *oklab),
+            } => paint_linear_pixels(&mut pixels, *angle_deg, stops, *oklab, aspect),
             BackgroundLayer::Radial {
                 center,
                 radius,
                 stops,
                 is_circle,
-            } => paint_radial_pixels(&mut pixels, *center, *radius, stops, *is_circle),
+            } => paint_radial_pixels(&mut pixels, *center, *radius, stops, *is_circle, aspect),
             BackgroundLayer::Dots { .. } | BackgroundLayer::Wallpaper { .. } => {}
         }
     }
     ColorImage::new([BAKE_W, BAKE_H], pixels)
 }
 
-fn bake_canvas(bg: &BackgroundSpec, fallback: Color32) -> ColorImage {
+pub(super) fn bake_canvas(bg: &BackgroundSpec, fallback: Color32, aspect: f32) -> ColorImage {
     let mut pixels = vec![fallback; BAKE_W * BAKE_H];
     match bg {
         BackgroundSpec::Solid(c) => {
@@ -480,18 +556,19 @@ fn bake_canvas(bg: &BackgroundSpec, fallback: Color32) -> ColorImage {
             stops,
             oklab,
         } => {
-            paint_linear_pixels(&mut pixels, *angle_deg, stops, *oklab);
+            paint_linear_pixels(&mut pixels, *angle_deg, stops, *oklab, aspect);
         }
         BackgroundSpec::RadialGradient {
             center,
             radius,
             stops,
         } => {
-            paint_radial_pixels(&mut pixels, *center, [*radius, *radius], stops, false);
+            let radius = [*radius, *radius];
+            paint_radial_pixels(&mut pixels, *center, radius, stops, false, aspect);
         }
         BackgroundSpec::Layered { base, layers } => {
             let col = composite_over(*base, fallback);
-            return bake_layers_run(col, layers);
+            return bake_layers_run(col, layers, aspect);
         }
         BackgroundSpec::Wallpaper { .. } => {}
     }
@@ -614,6 +691,7 @@ pub(crate) fn eval_linear_at(
     angle_deg: f32,
     stops: &[(f32, Color32)],
     oklab: bool,
+    aspect: f32,
 ) -> Color32 {
     if stops.is_empty() {
         return Color32::TRANSPARENT;
@@ -621,8 +699,11 @@ pub(crate) fn eval_linear_at(
     let rad = finite_angle(angle_deg).to_radians();
     let dx = rad.sin();
     let dy = -rad.cos();
-    let half_span = (dx.abs() + dy.abs()).max(1e-4) * 0.5;
-    let t = (((nx - 0.5) * dx + (ny - 0.5) * dy) / (2.0 * half_span) + 0.5).clamp(0.0, 1.0);
+    // CSS measures the angle in the box itself, so one that is wider than high
+    // has its bands steeper than a square stretched to fit would.
+    let wide = finite_clamp(aspect, BAKE_ASPECT, 0.1, 10.0);
+    let span = (wide * dx.abs() + dy.abs()).max(1e-4);
+    let t = (((nx - 0.5) * wide * dx + (ny - 0.5) * dy) / span + 0.5).clamp(0.0, 1.0);
     sample_stops(stops, t, oklab)
 }
 
@@ -661,6 +742,7 @@ fn paint_linear_pixels(
     angle_deg: f32,
     stops: &[(f32, Color32)],
     oklab: bool,
+    aspect: f32,
 ) {
     if stops.is_empty() {
         return;
@@ -670,7 +752,7 @@ fn paint_linear_pixels(
         let ny = y as f32 / (BAKE_H - 1) as f32;
         for x in 0..BAKE_W {
             let nx = x as f32 / (BAKE_W - 1) as f32;
-            let sample = eval_linear_at(nx, ny, angle, stops, oklab);
+            let sample = eval_linear_at(nx, ny, angle, stops, oklab, aspect);
             let idx = y * BAKE_W + x;
             pixels[idx] = composite_over_rgba(sample, pixels[idx]);
         }
@@ -683,6 +765,7 @@ fn paint_radial_pixels(
     radius: [f32; 2],
     stops: &[(f32, Color32)],
     is_circle: bool,
+    aspect: f32,
 ) {
     if stops.is_empty() {
         return;
@@ -691,7 +774,7 @@ fn paint_radial_pixels(
         let ny = y as f32 / (BAKE_H - 1) as f32;
         for x in 0..BAKE_W {
             let nx = x as f32 / (BAKE_W - 1) as f32;
-            let sample = eval_radial_at(nx, ny, center, radius, stops, is_circle, BAKE_ASPECT);
+            let sample = eval_radial_at(nx, ny, center, radius, stops, is_circle, aspect);
             if sample.a() > 0 {
                 let idx = y * BAKE_W + x;
                 pixels[idx] = composite_over_rgba(sample, pixels[idx]);
@@ -811,9 +894,9 @@ fn cached_dot_tile(
 fn wallpaper_key(source: &WallpaperSource, blur_px: f32) -> u64 {
     let mut h = DefaultHasher::new();
     match source {
-        WallpaperSource::Url(u) => (0u8, u.as_bytes()).hash(&mut h),
+        WallpaperSource::Url(u) => (0u8, u.trim().as_bytes()).hash(&mut h),
         WallpaperSource::File(p) => (1u8, p).hash(&mut h),
-        WallpaperSource::DataUri(d) => (2u8, d.len(), d.as_bytes()).hash(&mut h),
+        WallpaperSource::DataUri(d) => (2u8, d.len(), d.content_hash()).hash(&mut h),
     }
     ((finite_clamp(blur_px, 0.0, 0.0, MAX_BLUR_PX) * 2.0).round() as u16).hash(&mut h);
     h.finish()
@@ -835,6 +918,7 @@ fn touch_wallpaper_slot(slots: &mut Vec<WallpaperSlot>, key: u64) -> &mut Wallpa
             pending: Arc::new(Mutex::new(None)),
             loading: false,
             failed: false,
+            retry_after: None,
         });
     }
     slots.last_mut().unwrap()
@@ -883,12 +967,31 @@ fn cached_wallpaper(
         if !slot.loading {
             match source {
                 WallpaperSource::Url(url) => {
+                    let url = url.trim();
+                    if !crate::luna::themes::is_safe_remote_https_url(url) {
+                        slot.failed = true;
+                        return None;
+                    }
+                    if slot.retry_after.is_some_and(|at| Instant::now() < at) {
+                        return None;
+                    }
                     let loader = art?;
-                    if let Some(path) = loader.cached_file(url) {
-                        slot.loading = true;
-                        spawn_decode_file(ctx.clone(), Arc::clone(&slot.pending), path, blur);
-                    } else {
-                        loader.prefetch(ctx, url);
+                    match egui::load::BytesLoader::load(loader, ctx, url) {
+                        Ok(egui::load::BytesPoll::Ready { bytes, .. }) => {
+                            slot.retry_after = None;
+                            loader.release_bytes(url);
+                            slot.loading = true;
+                            spawn_decode_bytes(ctx.clone(), Arc::clone(&slot.pending), bytes, blur);
+                        }
+                        Ok(egui::load::BytesPoll::Pending { .. }) => {
+                            slot.retry_after = None;
+                        }
+                        Err(egui::load::LoadError::Loading(_)) => {
+                            slot.retry_after = Some(Instant::now() + REMOTE_RETRY_BACKOFF);
+                        }
+                        Err(_) => {
+                            slot.failed = true;
+                        }
                     }
                 }
                 WallpaperSource::File(path) => {
@@ -933,6 +1036,25 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn spawn_decode_bytes(
+    ctx: egui::Context,
+    slot: Arc<Mutex<Option<Result<ColorImage, String>>>>,
+    bytes: egui::load::Bytes,
+    blur_px: f32,
+) {
+    let _ = std::thread::Builder::new()
+        .name("native-theme-wp".into())
+        .spawn(move || {
+            let res = if bytes.len() > MAX_WALLPAPER_BYTES {
+                Err("Wallpaper exceeds 8 MB limit".into())
+            } else {
+                decode_wallpaper_bytes(&bytes, blur_px)
+            };
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(res);
+            ctx.request_repaint();
+        });
+}
+
 fn spawn_decode_file(
     ctx: egui::Context,
     slot: Arc<Mutex<Option<Result<ColorImage, String>>>>,
@@ -952,7 +1074,7 @@ fn spawn_decode_file(
 fn spawn_decode_data_uri(
     ctx: egui::Context,
     slot: Arc<Mutex<Option<Result<ColorImage, String>>>>,
-    uri: String,
+    uri: DataUriPayload,
     blur_px: f32,
 ) {
     let _ = std::thread::Builder::new()
@@ -1016,8 +1138,8 @@ mod tests {
         s.push_str(&"a".repeat(73));
         s.push('é');
         s.push_str("AAAA");
-        let k1 = wallpaper_key(&WallpaperSource::DataUri(s.clone()), 4.0);
-        let k2 = wallpaper_key(&WallpaperSource::DataUri(format!("{s}B")), 4.0);
+        let k1 = wallpaper_key(&WallpaperSource::DataUri(s.clone().into()), 4.0);
+        let k2 = wallpaper_key(&WallpaperSource::DataUri(format!("{s}B").into()), 4.0);
         assert_ne!(k1, k2);
     }
 
@@ -1245,6 +1367,76 @@ mod tests {
     }
 
     #[test]
+    fn a_translucent_wash_stays_see_through_without_an_opaque_fallback() {
+        let wash = BackgroundLayer::Linear {
+            angle_deg: 135.0,
+            stops: vec![
+                (0.0, Color32::from_rgba_unmultiplied(255, 143, 220, 173)),
+                (1.0, Color32::from_rgba_unmultiplied(143, 210, 255, 173)),
+            ],
+            oklab: false,
+        };
+        // Every pixel baked for a canvas, and every solid rect painted.
+        let paint = |bg: &BackgroundSpec, fallback: Color32| {
+            invalidate_caches();
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 300.0));
+                paint_background(ui, rect, bg, fallback, None);
+            });
+            let manager = ctx.tex_manager();
+            let mut alphas = Vec::new();
+            for (id, deltas) in &out.textures_delta.set {
+                let canvas = manager
+                    .read()
+                    .meta(*id)
+                    .is_some_and(|meta| meta.name.starts_with("native-theme-canvas-"));
+                if canvas {
+                    for delta in deltas {
+                        let egui::ImageData::Color(image) = &delta.image;
+                        alphas.extend(image.pixels.iter().map(Color32::a));
+                    }
+                }
+            }
+            alphas.extend(out.shapes.iter().filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) => Some(r.fill.a()),
+                _ => None,
+            }));
+            out.textures_delta.clear();
+            alphas
+        };
+        let layered = |layers: Vec<BackgroundLayer>| BackgroundSpec::Layered {
+            base: Color32::TRANSPARENT,
+            layers,
+        };
+
+        let washed = paint(&layered(vec![wash.clone()]), Color32::TRANSPARENT);
+        assert!(!washed.is_empty());
+        assert!(
+            washed.iter().all(|a| *a < 255),
+            "the wash must leave what is under it showing: {:?}",
+            washed.iter().max()
+        );
+
+        let dots = BackgroundLayer::Dots {
+            spacing: 120.0,
+            spacing_y: None,
+            radius: 2.0,
+            color: Color32::WHITE,
+            offset: [0.0, 0.0],
+        };
+        let dotted = paint(&layered(vec![dots]), Color32::TRANSPARENT);
+        assert!(
+            dotted.iter().all(|a| *a < 255),
+            "dots alone must not paint a black sheet under themselves"
+        );
+
+        // Over an opaque fallback the same wash is flattened onto it.
+        let flat = paint(&layered(vec![wash]), Color32::BLACK);
+        assert!(!flat.is_empty() && flat.iter().all(|a| *a == 255));
+    }
+
+    #[test]
     fn translucent_topbar_paints_bottom_hairline_only() {
         let mut v = ThemeVariant {
             border: BorderStyle::Subtle,
@@ -1274,5 +1466,226 @@ mod tests {
             !has_stroked_rect,
             "translucent topbar should not draw a 4-sided box stroke"
         );
+    }
+
+    #[test]
+    fn a_long_oklab_gradient_keeps_its_last_colour() {
+        let colors = [
+            "#ff0000", "#ff8800", "#ffff00", "#00ff00", "#00ffff", "#0000ff",
+        ];
+        let stops: Vec<String> = colors
+            .iter()
+            .map(|c| format!("color-mix(in srgb, {c} 100%, black)"))
+            .collect();
+        let css = format!(
+            "body {{ background-image: linear-gradient(90deg, {}); }}",
+            stops.join(", ")
+        );
+        let (theme, _) = crate::native_theme::importer::import_css(
+            "luna:long".into(),
+            "Long".into(),
+            None,
+            None,
+            &css,
+        );
+        let theme = theme.sanitized();
+        let bg = theme.dark.or(theme.light).expect("a side").background;
+        let stops = match &bg {
+            BackgroundSpec::LinearGradient { stops, .. } => stops.clone(),
+            BackgroundSpec::Layered { layers, .. } => match &layers[0] {
+                BackgroundLayer::Linear { stops, .. } => stops.clone(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        assert!(stops.len() <= MAX_GRADIENT_STOPS);
+        assert_eq!(stops.first(), Some(&(0.0, Color32::from_rgb(255, 0, 0))));
+        assert_eq!(stops.last(), Some(&(1.0, Color32::from_rgb(0, 0, 255))));
+        // Every colour written is still at its place on the line.
+        for (i, hex) in [(1, (255, 136, 0)), (2, (255, 255, 0)), (4, (0, 255, 255))] {
+            let shown = sample_stops(&stops, i as f32 / 5.0, true);
+            let want = [hex.0, hex.1, hex.2];
+            assert!(
+                (0..3).all(|k| shown[k].abs_diff(want[k]) <= 6),
+                "stop {i}: {shown:?} instead of {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_circle_gradient_is_round_in_a_window_of_any_shape() {
+        let bg = BackgroundSpec::Layered {
+            base: Color32::BLACK,
+            layers: vec![BackgroundLayer::Radial {
+                center: [0.5, 0.5],
+                radius: [0.2, 0.2],
+                stops: vec![
+                    (0.0, Color32::WHITE),
+                    (0.99, Color32::WHITE),
+                    (1.0, Color32::BLACK),
+                ],
+                is_circle: true,
+            }],
+        };
+        for size in [egui::vec2(640.0, 480.0), egui::vec2(1000.0, 400.0)] {
+            invalidate_caches();
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+                paint_background(ui, rect, &bg, Color32::BLACK, None);
+            });
+            let manager = ctx.tex_manager();
+            let mut image = None;
+            for (id, deltas) in &out.textures_delta.set {
+                let canvas = manager
+                    .read()
+                    .meta(*id)
+                    .is_some_and(|meta| meta.name.starts_with("native-theme-canvas-"));
+                if canvas {
+                    for delta in deltas {
+                        let egui::ImageData::Color(data) = &delta.image;
+                        image = Some(data.clone());
+                    }
+                }
+            }
+            out.textures_delta.clear();
+            let image = image.expect("a canvas");
+            let [w, h] = image.size;
+            let lit = |x: usize, y: usize| image.pixels[y * w + x].r() > 127;
+            let across = (0..w).filter(|x| lit(*x, h / 2)).count() as f32 * size.x / w as f32;
+            let down = (0..h).filter(|y| lit(w / 2, *y)).count() as f32 * size.y / h as f32;
+            assert!(
+                (across - down).abs() < 0.04 * down,
+                "a circle in {size:?} is {across} wide and {down} high"
+            );
+        }
+        invalidate_caches();
+    }
+
+    #[test]
+    fn a_diagonal_gradient_keeps_its_angle_in_a_wide_window() {
+        // 135deg in a 1600x900 box: from CSS, t at the top right corner is
+        // 1600 / (1600 + 900).
+        let stops = [(0.0, Color32::BLACK), (1.0, Color32::WHITE)];
+        let bg = BackgroundSpec::LinearGradient {
+            angle_deg: 135.0,
+            stops: stops.to_vec(),
+            oklab: false,
+        };
+        let img = bake_canvas(&bg, Color32::BLACK, 16.0 / 9.0);
+        let corner = img.pixels[BAKE_W - 1].r();
+        assert!(corner.abs_diff(163) <= 2, "corner {corner}");
+    }
+
+    #[test]
+    fn data_uri_wallpaper_key_caches_full_hash_and_detects_distinct_payloads() {
+        invalidate_caches();
+        let mut big = "data:image/png;base64,".to_string();
+        big.push_str(&"A".repeat(12_000));
+        let src = WallpaperSource::DataUri(big.clone().into());
+        let k1 = wallpaper_key(&src, 0.0);
+        // Repeated calls and O(1) clones reuse the cached full hash.
+        assert_eq!(k1, wallpaper_key(&src, 0.0));
+        assert_eq!(k1, wallpaper_key(&src.clone(), 0.0));
+        // An identical payload in a separate allocation computes the same key.
+        let separate = WallpaperSource::DataUri(big.clone().into());
+        assert_eq!(k1, wallpaper_key(&separate, 0.0));
+        // JSON wire format stays a plain string value.
+        let json = serde_json::to_string(&src).unwrap();
+        assert_eq!(serde_json::from_str::<WallpaperSource>(&json).unwrap(), src);
+        // Drop originals first so the allocator may reuse the same address, then
+        // mutate a single byte deep inside the payload: no ABA or partial-sample
+        // collision can occur.
+        drop(src);
+        drop(separate);
+        let mut mutated = big.into_bytes();
+        mutated[6_000] = b'B';
+        let diff = WallpaperSource::DataUri(String::from_utf8(mutated).unwrap().into());
+        assert_ne!(k1, wallpaper_key(&diff, 0.0));
+        invalidate_caches();
+    }
+
+    #[test]
+    fn remote_wallpaper_backs_off_transient_failures_and_recovers() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        invalidate_caches();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock proxy");
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut req = [0u8; 256];
+                    let _ = stream.read(&mut req);
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = crate::paths::unique_test_dir("native-theme-paint-fail");
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{addr}")).unwrap())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let loader = ArtLoader::new(client, rt.handle().clone(), dir.clone());
+        let ctx = egui::Context::default();
+        let url = "https://cdn.example/missing-wallpaper.png";
+        let src = WallpaperSource::Url(url.into());
+
+        // Frame 1 initiates the fetch; wait for the 502 failure.
+        assert!(cached_wallpaper(&ctx, &src, 0.0, Some(&loader)).is_none());
+        loader.wait_idle();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Frame 2 observes ArtLoader's failure: backs off without permanent lockout.
+        assert!(cached_wallpaper(&ctx, &src, 0.0, Some(&loader)).is_none());
+        let key = wallpaper_key(&src, 0.0);
+        let (failed, has_backoff) = WALLPAPER_CACHE.with(|cell| {
+            let slot = cell
+                .borrow()
+                .iter()
+                .find(|s| s.key == key)
+                .map(|s| (s.failed, s.retry_after.is_some()));
+            slot.expect("wallpaper slot exists")
+        });
+        assert!(
+            !failed && has_backoff,
+            "transient/remote failure must use backoff rather than permanent lockout"
+        );
+
+        // Even if ArtLoader evicts the transient failure right away, the per-slot
+        // backoff avoids immediate per-frame re-requests.
+        egui::load::BytesLoader::forget(&loader, url);
+        assert!(cached_wallpaper(&ctx, &src, 0.0, Some(&loader)).is_none());
+        loader.wait_idle();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Once the backoff elapses, a subsequent frame retries and can recover.
+        WALLPAPER_CACHE.with(|cell| {
+            for slot in cell.borrow_mut().iter_mut() {
+                if slot.key == key {
+                    slot.retry_after = Some(Instant::now() - Duration::from_secs(1));
+                }
+            }
+        });
+        assert!(cached_wallpaper(&ctx, &src, 0.0, Some(&loader)).is_none());
+        loader.wait_idle();
+        let _ = srv.join();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        invalidate_caches();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

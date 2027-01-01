@@ -85,7 +85,7 @@
 			}
 		}
 		try {
-			callOp("log", { plugin, level: "error", msg: `Uncaught ${err?.stack ? `${err.message}\n${err.stack}` : String(err)}` });
+			callOp("log", { plugin, level: "error", msg: `Uncaught ${err?.stack ? `${err.message}\n${L.frames(err)}` : String(err)}` });
 		} catch {}
 		exit(1);
 	};
@@ -97,6 +97,7 @@
 
 	// ---------------------------------------------------------------- modules
 	const esm = L.node.esm;
+	L.nodeLib.leavePage();
 	let fs;
 	let coreRequire;
 	const cache = Object.create(null);
@@ -205,10 +206,11 @@
 			process.emit("disconnect");
 		}
 	};
-	// Nothing is scheduled: 1 while something still keeps the process alive
-	// (a channel with a listener, an op, program or socket in flight);
-	// otherwise 'beforeExit', and the second time in a row, the exit.
+	// 1 while something keeps the process alive (a timer, a channel with a
+	// listener, an op, program or socket in flight); otherwise 'beforeExit',
+	// and the second time in a row, the exit.
 	g.__fork_idle = (final) => {
+		if (L.timersHold()) return 1;
 		const listening = connected && (process.listenerCount("message") > 0 || process.listenerCount("disconnect") > 0);
 		if (listening || L.pendingOps() > 0 || L.node.openHandles() > 0) return 1;
 		if (!final) {

@@ -343,15 +343,11 @@ fn activity_card_radius() -> f32 {
 }
 
 fn paint_card_border(ui: &egui::Ui, rect: Rect, radius: f32) {
-    if let Some(stroke) = crate::native_theme::active()
-        .as_deref()
-        .and_then(crate::native_theme::paint::region_stroke)
-    {
-        ui.painter().rect_stroke(
+    if let Some(nt) = crate::native_theme::active() {
+        nt.edge_of(crate::native_theme::RegionKind::Cards).paint(
+            ui.painter(),
             rect,
             CornerRadius::same(radius.round() as u8),
-            stroke,
-            egui::StrokeKind::Inside,
         );
     }
 }
@@ -1099,6 +1095,7 @@ pub fn top_artists(app: &mut App, ui: &mut egui::Ui) {
     let target_id = ui.id().with("activity-tabs-target");
     let mut selected_tab_x: Option<(f32, f32)> = None;
     let mut tabs_origin_x: f32 = 0.0;
+    let painted = super::paint_list_end(ui);
     let output = ui
         .push_id("activity-tabs", |ui| {
             ui.style_mut().always_scroll_the_only_direction = true;
@@ -1174,6 +1171,7 @@ pub fn top_artists(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(target) = widgets::horizontal_scroll_arrows(
         ui,
+        painted,
         &palette,
         &gettext(locale, "Previous"),
         &gettext(locale, "Next"),
@@ -1700,7 +1698,7 @@ struct OpenArtistMenu {
 fn show_artist_menu(app: &mut App, menu: OpenArtistMenu) {
     let palette = app.palette;
     let locale = app.locale;
-    egui::Popup::context_menu(&menu.response)
+    super::widgets::context_popup(&menu.response)
         .id(menu.id)
         .frame(super::widgets::menu_frame(&palette))
         .show(|ui| {

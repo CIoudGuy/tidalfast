@@ -217,23 +217,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     );
 
     let native = crate::native_theme::active();
-    let fill = if let Some(nt) = native.as_deref() {
-        let reg = nt.region(crate::native_theme::RegionKind::Menu);
-        if reg.has_fill {
-            crate::native_theme::resolve::composite_over(reg.fill, nt.palette.window)
-        } else {
-            nt.palette.overlay
-        }
-    } else {
-        app.palette.overlay
-    };
+    let own = super::on_region::palette(&app.palette, crate::native_theme::RegionKind::Dialog);
+    let fill = own.overlay;
     let modal_key = crate::luna::dom_anchors::keys::MODAL;
     let effective_fill = if native.is_some() {
         fill
     } else {
         super::plugin_dom::card_surface_fill(modal_key, fill, app.palette.window)
     };
-    let palette = super::dialogs::overlay_palette(&app.palette, effective_fill);
+    let palette = super::dialogs::overlay_palette(&own, effective_fill);
     let native_stroke = Stroke::new(1.0, palette.outline);
     let native_corners = native.as_deref().map_or_else(
         || CornerRadius::same(theme::RADIUS + 6),
@@ -283,13 +275,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .frame(Frame::NONE)
         .backdrop_color(Color32::TRANSPARENT)
         .show(ctx, |ui| {
+            if shown < 1.0 {
+                ui.multiply_opacity(shown);
+            }
             let bg_slot = ui.painter().add(egui::Shape::Noop);
             let card = Frame::new().inner_margin(Margin::same(22)).show(ui, |ui| {
-                theme::apply_local(ui, &palette);
+                theme::apply_colors(ui, &palette);
                 super::cursor::keep_arrow_around(ui);
-                if shown < 1.0 {
-                    ui.multiply_opacity(shown);
-                }
                 ui.set_width(card_width);
 
                 // Header: Title + X close button
@@ -767,7 +759,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     bg_slot,
                     card.response.rect,
                     native_corners,
-                    crate::native_theme::RegionKind::Menu,
+                    crate::native_theme::RegionKind::Dialog,
                     nt,
                     fill,
                     native_stroke,
@@ -907,6 +899,113 @@ mod tests {
             "update dialog title {title_ink:?} must contrast against dark overlay {:?}",
             mixed.overlay
         );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_dialog_open_fade_scales_native_card_background() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                crate::native_theme::clear();
+            }
+        }
+        let _guard = ResetGuard;
+        let root = crate::paths::unique_test_dir("update-open-fade");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = crate::app::App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        let card_fill = egui::Color32::from_rgb(36, 48, 86);
+        let variant = crate::native_theme::ThemeVariant {
+            regions: crate::native_theme::RegionsSpec {
+                dialog: Some(crate::native_theme::RegionGlassSpec {
+                    fill: Some(card_fill),
+                    opacity: 1.0,
+                    ..crate::native_theme::RegionGlassSpec::default()
+                }),
+                ..crate::native_theme::RegionsSpec::default()
+            },
+            ..crate::native_theme::ThemeVariant::default()
+        };
+        let resolved =
+            crate::native_theme::resolve_variant("test:update-fade".into(), &variant, true, 1);
+        let expected_rgb = resolved
+            .region(crate::native_theme::RegionKind::Dialog)
+            .fill
+            .to_srgba_unmultiplied();
+        app.palette = resolved.palette;
+        crate::native_theme::set(Some(std::sync::Arc::new(resolved)));
+        app.show_update = true;
+        app.update = Some(crate::updates::Release {
+            version: "9.9.9".into(),
+            url: "https://example.invalid/release".into(),
+        });
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        crate::motion::apply(&ctx, false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut run = |time: f64| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| super::show(&mut app, ui.ctx()),
+            );
+            out.textures_delta.clear();
+            let mut fills = Vec::new();
+            fn walk(s: &egui::Shape, fills: &mut Vec<(egui::Rect, egui::Color32)>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, fills)),
+                    egui::Shape::Rect(r) if r.blur_width == 0.0 && r.rect.width() >= 250.0 => {
+                        fills.push((r.rect, r.fill));
+                    }
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|c| walk(&c.shape, &mut fills));
+            fills.into_iter().find_map(|(_, c)| {
+                let [r, g, b, a] = c.to_srgba_unmultiplied();
+                (a > 0
+                    && r.abs_diff(expected_rgb[0]) <= 6
+                    && g.abs_diff(expected_rgb[1]) <= 6
+                    && b.abs_diff(expected_rgb[2]) <= 6)
+                    .then_some(a)
+            })
+        };
+
+        let mut mid_alpha = None;
+        for step in 0..5 {
+            mid_alpha = run(1.0 + step as f64 * 0.02);
+        }
+        let mid_alpha = mid_alpha.expect("mid-fade update card fill");
+        assert!(
+            mid_alpha < 220,
+            "mid-fade update card background alpha must fade in with content, got {mid_alpha}"
+        );
+        let mut final_alpha = None;
+        for step in 5..35 {
+            final_alpha = run(1.0 + step as f64 * 0.02);
+        }
+        assert_eq!(final_alpha.expect("settled update card fill"), 255);
+
+        crate::native_theme::clear();
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

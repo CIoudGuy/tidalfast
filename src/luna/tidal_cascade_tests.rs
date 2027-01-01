@@ -873,3 +873,42 @@ R.log = els.map((e) => getComputedStyle(e).backgroundColor).join("|");
         "{r}"
     );
 }
+
+/// A box that paints no background shows the one round it: StarryNight and
+/// CoverTheme paint `body` and clear `#wimp`, which took their sky and glows
+/// off the page. A colour `#wimp` has of its own covers `body`'s.
+#[test]
+fn a_cleared_root_shows_what_body_paints() {
+    let sky = "linear-gradient(180deg, rgb(0, 0, 0) 0, rgb(20, 43, 68) 100%)";
+    for (name, rules, colour, picture) in [
+        (
+            "sky.css",
+            format!("body {{ background: {sky} fixed !important; }} #wimp {{ background: unset !important; }}"),
+            "transparent",
+            true,
+        ),
+        (
+            "plain.css",
+            "body { background: rgb(1, 2, 3) !important; } #wimp { background: unset !important; }".into(),
+            "rgb(1, 2, 3)",
+            false,
+        ),
+        (
+            "covered.css",
+            "body { background: rgb(1, 2, 3) !important; } #wimp { background: rgb(4, 5, 6) !important; }".into(),
+            "rgb(4, 5, 6)",
+            false,
+        ),
+        (
+            "bare.css",
+            "body, #wimp { background: unset !important; }".into(),
+            "transparent",
+            false,
+        ),
+    ] {
+        let page = overlay_of(name, &rules).page.clone();
+        assert_eq!(page.background_color.as_deref(), Some(colour), "{name}");
+        let shown = page.background_image.is_some_and(|i| i.contains("20, 43, 68"));
+        assert_eq!(shown, picture, "{name}");
+    }
+}

@@ -446,7 +446,7 @@ fn menu_header_claims_context_menu_title_against_unreadable_underlay_ink() {
     crate::theme::install(&ctx);
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         let _ = plugin_dom::test_frame_reset(None);
-        let popup_ui = egui::Ui::new(
+        let mut popup_ui = egui::Ui::new(
             ui.ctx().clone(),
             popup.id,
             egui::UiBuilder::new()
@@ -460,7 +460,10 @@ fn menu_header_claims_context_menu_title_against_unreadable_underlay_ink() {
             egui::FontId::proportional(14.0),
             Color32::WHITE,
         );
-        plugin_dom::menu_header(&popup_ui, crate::luna::dom_anchors::MenuHeader::default());
+        plugin_dom::menu_header(
+            &mut popup_ui,
+            crate::luna::dom_anchors::MenuHeader::default(),
+        );
         plugin_dom::test_underlay_flush(ui.ctx(), Arc::clone(&tree));
     });
     output.textures_delta.clear();

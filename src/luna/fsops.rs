@@ -21,8 +21,27 @@ use serde_json::{Value, json};
 
 use super::RuntimeId;
 
+/// Node's name for what went wrong.
 fn code_of(e: &std::io::Error) -> &'static str {
     use std::io::ErrorKind::*;
+    // What the system says and Rust has no kind for, or a wider one.
+    #[cfg(windows)]
+    match e.raw_os_error() {
+        Some(5) => return "EPERM",
+        Some(32 | 33) => return "EBUSY",
+        Some(4) => return "EMFILE",
+        Some(123) => return "ENOENT",
+        Some(206) => return "ENAMETOOLONG",
+        _ => {}
+    }
+    #[cfg(unix)]
+    match e.raw_os_error() {
+        Some(libc::EPERM) => return "EPERM",
+        Some(libc::EMFILE) => return "EMFILE",
+        Some(libc::ENAMETOOLONG) => return "ENAMETOOLONG",
+        Some(libc::ELOOP) => return "ELOOP",
+        _ => {}
+    }
     match e.kind() {
         NotFound => "ENOENT",
         PermissionDenied => "EACCES",
@@ -31,11 +50,16 @@ fn code_of(e: &std::io::Error) -> &'static str {
         NotADirectory => "ENOTDIR",
         IsADirectory => "EISDIR",
         InvalidInput => "EINVAL",
+        CrossesDevices => "EXDEV",
+        ResourceBusy => "EBUSY",
+        StorageFull => "ENOSPC",
+        ReadOnlyFilesystem => "EROFS",
+        FileTooLarge => "EFBIG",
         _ => "EIO",
     }
 }
 
-fn io_err(e: std::io::Error, op: &str, p: &str) -> String {
+pub(super) fn io_err(e: std::io::Error, op: &str, p: &str) -> String {
     format!("{}: {e}, {op} '{p}'", code_of(&e))
 }
 
@@ -105,6 +129,8 @@ fn is_pipe_namespace(p: &str) -> bool {
 
 /// Resolve a plugin path inside `home`, or refuse.
 fn resolve(home: &Path, p: &str) -> Result<PathBuf, String> {
+    let denied =
+        || format!("EACCES: permission denied, '{p}' is outside this plugin's data folder");
     let raw = Path::new(p);
     let joined = if raw.is_absolute() || p.starts_with('\\') || p.starts_with('/') {
         raw.to_path_buf()
@@ -113,37 +139,48 @@ fn resolve(home: &Path, p: &str) -> Result<PathBuf, String> {
     };
     let norm = normalize(&joined);
     let home_norm = normalize(home);
-    if !norm.starts_with(&home_norm) {
-        return Err(format!(
-            "EACCES: permission denied, '{p}' is outside this plugin's data folder"
-        ));
+    let fold = cfg!(windows);
+    if !path_starts_with_folded(&norm, &home_norm, fold) {
+        return Err(denied());
     }
     // An NTFS alternate data stream (`file.txt:name`) is not in the
     // folder's file sizes, so the quota would never see it.
     #[cfg(windows)]
-    if norm
-        .strip_prefix(&home_norm)
-        .is_ok_and(|rest| rest.as_os_str().to_string_lossy().contains(':'))
-    {
+    if has_ntfs_ads(&norm) {
         return Err(format!(
             "EINVAL: invalid argument, '{p}' names a file stream"
         ));
     }
-    // No symlink escapes: the deepest existing ancestor must still be inside.
+    // No symlink escapes (including dangling symlinks and broken junctions):
+    // walk up to the deepest existing entry with `symlink_metadata` and fail
+    // closed if canonicalisation fails or lands outside `home`.
     let mut probe = norm.clone();
-    while !probe.exists() {
-        if !probe.pop() {
-            break;
-        }
-    }
-    if probe.exists() {
-        let canon_home = std::fs::canonicalize(home).unwrap_or_else(|_| home_norm.clone());
-        if let Ok(canon) = std::fs::canonicalize(&probe)
-            && !canon.starts_with(&canon_home)
-        {
-            return Err(format!(
-                "EACCES: permission denied, '{p}' is outside this plugin's data folder"
-            ));
+    loop {
+        match std::fs::symlink_metadata(&probe) {
+            Ok(_) => {
+                let canon_probe = std::fs::canonicalize(&probe).map_err(|_| denied())?;
+                if let Ok(canon_home) = std::fs::canonicalize(home) {
+                    if !path_starts_with_folded(&canon_probe, &canon_home, fold) {
+                        return Err(denied());
+                    }
+                } else if path_eq_folded(&home_norm, &probe, fold)
+                    || !path_starts_with_folded(&home_norm, &probe, fold)
+                {
+                    return Err(denied());
+                }
+                break;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                if !probe.pop() {
+                    break;
+                }
+            }
+            Err(_) => return Err(denied()),
         }
     }
     Ok(norm)
@@ -164,7 +201,7 @@ fn list_discord(dir: &Path) -> Vec<Value> {
 
 /// Whose a pick or an alias is: a plugin of one runtime (a plugin's name
 /// is unique only within its runtime, see [`RuntimeId`]).
-type Owner = (RuntimeId, String);
+pub(super) type Owner = (RuntimeId, String);
 
 fn owner(runtime: RuntimeId, plugin: &str) -> Owner {
     (runtime, plugin.to_string())
@@ -246,6 +283,7 @@ pub fn restore_picks(runtime: RuntimeId, plugin: &str, picks: &[Picked]) {
 /// `runtime`'s plugin was reset to its defaults: nothing the user picked
 /// for it in a file dialog opens to it any more.
 pub fn forget_picks(runtime: RuntimeId, plugin: &str) {
+    super::fsfiles::forget(&owner(runtime, plugin));
     if let Some(all) = GRANTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         all.remove(&owner(runtime, plugin));
     }
@@ -283,7 +321,7 @@ const ALIASES_PER_PLUGIN: usize = 256;
 
 /// The form a named path is matched in: the same file however its
 /// separators (and, on Windows, letters) are written.
-fn alias_key(p: &str) -> String {
+pub(super) fn alias_key(p: &str) -> String {
     let k = p.trim().replace('\\', "/");
     if cfg!(windows) { k.to_lowercase() } else { k }
 }
@@ -475,70 +513,73 @@ fn ancestor_op(path: &Path, p: &str, op: &str, arg: &Value) -> Result<Value, Str
 /// `fs.stat`'s answer for `path`.
 fn stat_json(path: &Path, p: &str) -> Result<Value, String> {
     let m = std::fs::metadata(path).map_err(|e| io_err(e, "stat", p))?;
-    let mtime = m
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as f64)
-        .unwrap_or(0.0);
-    Ok(
-        json!({ "size": m.len(), "file": m.is_file(), "dir": m.is_dir(), "mtimeMs": mtime, "mode": if m.is_dir() { 0o40755 } else { 0o100644 } }),
-    )
+    let ms = |t: std::io::Result<std::time::SystemTime>| {
+        t.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as f64 * 1e3 + f64::from(d.subsec_nanos()) / 1e6)
+    };
+    let modified = ms(m.modified()).unwrap_or(0.0);
+    Ok(json!({
+        "size": m.len(),
+        "file": m.is_file(),
+        "dir": m.is_dir(),
+        "mtimeMs": modified,
+        "atimeMs": ms(m.accessed()).unwrap_or(modified),
+        "birthtimeMs": ms(m.created()).unwrap_or(modified),
+        "mode": mode_of(&m),
+    }))
 }
 
-/// An operation on a path the user picked in a file dialog.
-fn granted_op(path: &Path, p: &str, op: &str, arg: &Value) -> Result<Value, String> {
-    match op {
-        "exists" => Ok(json!(path.exists())),
-        "read" => std::fs::read(path)
-            .map(|b| json!(B64.encode(b)))
-            .map_err(|e| io_err(e, "open", p)),
-        "write" => {
-            let data = B64
-                .decode(arg["data"].as_str().unwrap_or_default())
-                .map_err(|e| format!("EINVAL: {e}"))?;
-            write_granted(path, p, &data, arg["append"].as_bool() == Some(true))?;
-            Ok(Value::Null)
-        }
-        "mkdir" => {
-            let r = if arg["recursive"].as_bool() == Some(true) {
-                std::fs::create_dir_all(path)
-            } else {
-                std::fs::create_dir(path)
-            };
-            r.map(|_| Value::Null).map_err(|e| io_err(e, "mkdir", p))
-        }
-        "readdir" => {
-            let mut v = Vec::new();
-            for e in std::fs::read_dir(path).map_err(|e| io_err(e, "scandir", p))? {
-                let e = e.map_err(|e| io_err(e, "scandir", p))?;
-                v.push(json!({ "name": e.file_name().to_string_lossy(), "dir": e.file_type().map(|t| t.is_dir()).unwrap_or(false) }));
-            }
-            Ok(Value::Array(v))
-        }
-        "stat" => stat_json(path, p),
-        "realpath" => Ok(json!(path.to_string_lossy())),
-        _ => Err(format!(
-            "EACCES: permission denied, '{p}' is outside this plugin's data folder"
-        )),
+/// Its kind and who may do what with it, as `stat` packs them.
+#[cfg(unix)]
+fn mode_of(m: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    m.mode()
+}
+
+/// Its kind and, as Node makes them up on Windows, everybody's rights.
+#[cfg(not(unix))]
+fn mode_of(m: &std::fs::Metadata) -> u32 {
+    let kind = if m.is_dir() { 0o40000 } else { 0o100_000 };
+    kind | if m.permissions().readonly() {
+        0o444
+    } else {
+        0o666
     }
 }
 
 /// A write to a path the user picked.
-fn write_granted(path: &Path, p: &str, data: &[u8], append: bool) -> Result<(), String> {
+fn write_granted(
+    path: &Path,
+    p: &str,
+    data: &[u8],
+    append: bool,
+    in_folder: bool,
+) -> Result<(), String> {
+    use std::io::Write;
     if data.len() as u64 > PLUGIN_QUOTA {
         return Err(format!("ENOSPC: no space left on device, write '{p}'"));
     }
     if append {
-        use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .map_err(|e| io_err(e, "open", p))?;
         f.write_all(data).map_err(|e| io_err(e, "write", p))?;
+    } else if !in_folder {
+        // Single-file grant (`folder: false`): write the granted path directly
+        // so we never create or clobber a sibling `.tmp` outside the grant.
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|e| io_err(e, "open", p))?;
+        f.write_all(data).map_err(|e| io_err(e, "write", p))?;
+        let _ = f.sync_all();
     } else {
-        super::storage::write_atomic(path, data).map_err(|e| io_err(e, "open", p))?;
+        super::storage::write_atomic_unique(path, data).map_err(|e| io_err(e, "open", p))?;
     }
     Ok(())
 }
@@ -576,22 +617,108 @@ fn write_within(
 /// Maximum bytes returned by one [`read_range`] call (4 MiB).
 pub const MAX_READ_RANGE: usize = 4 << 20;
 
-/// Resolve `p` inside the plugin's sandbox (either a user-picked path granted
-/// via file dialog, or inside `home`).
+/// Where a path a plugin named is.
+pub(super) enum Place {
+    /// In its data folder.
+    Home(PathBuf),
+    /// What the user picked for it in a file dialog, or in it.
+    Picked(PathBuf),
+}
+
+impl Place {
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::Home(path) | Self::Picked(path) => path,
+        }
+    }
+}
+
+/// What one plugin's `fs` reaches: its data folder, up to a quota, and what
+/// the user picked for it.
+pub(super) struct Reach<'a> {
+    pub(super) owner: Owner,
+    pub(super) home: &'a Path,
+    pub(super) quota: u64,
+    granted: Vec<Pick>,
+}
+
+impl<'a> Reach<'a> {
+    fn of(runtime: RuntimeId, plugin: &str, home: &'a Path) -> Self {
+        Self {
+            owner: owner(runtime, plugin),
+            home,
+            quota: PLUGIN_QUOTA,
+            granted: granted_to(runtime, plugin),
+        }
+    }
+
+    /// Where `p` is, or a refusal. The data folder exists after it.
+    pub(super) fn place(&self, p: &str) -> Result<Place, String> {
+        if let Some(path) = granted_path(&self.granted, p) {
+            return Ok(Place::Picked(path));
+        }
+        std::fs::create_dir_all(self.home)
+            .map_err(|e| io_err(e, "mkdir", &self.home.to_string_lossy()))?;
+        resolve(self.home, p).map(Place::Home)
+    }
+
+    /// Whether `path` is the data folder itself.
+    pub(super) fn is_home(&self, path: &Path) -> bool {
+        path_eq_folded(path, &normalize(self.home), cfg!(windows))
+    }
+
+    /// Whether `path` is covered by a granted folder pick (`folder: true`),
+    /// allowing safe sibling temp files inside that folder.
+    fn in_granted_folder(&self, path: &Path) -> bool {
+        self.granted
+            .iter()
+            .any(|(base, folder)| *folder && matches_granted_pick(path, base, true))
+    }
+}
+
+/// [`Reach::place`] of `p`, or of the file the app saved under that name.
 fn resolve_readable(
     runtime: RuntimeId,
     plugin: &str,
     home: &Path,
     p: &str,
 ) -> Result<PathBuf, String> {
-    let real = real_path(runtime, plugin, p);
-    match granted_path(&granted_to(runtime, plugin), &real) {
-        Some(path) => Ok(path),
-        None => {
-            std::fs::create_dir_all(home)
-                .map_err(|e| io_err(e, "mkdir", &home.to_string_lossy()))?;
-            resolve(home, &real)
+    let place = Reach::of(runtime, plugin, home).place(&real_path(runtime, plugin, p))?;
+    Ok(place.path().to_path_buf())
+}
+
+/// The operations whose bytes go beside their description: `read` (all, or
+/// `length` bytes from `offset` on), `write` and `writeAt`.
+pub fn bytes_op(
+    runtime: RuntimeId,
+    plugin: &str,
+    home: &Path,
+    arg: &Value,
+    data: Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, String> {
+    let p = arg["path"].as_str().unwrap_or_default();
+    let offset = arg["offset"].as_u64();
+    let data = data.unwrap_or_default();
+    match arg["op"].as_str().unwrap_or_default() {
+        "read" => match (offset, arg["length"].as_u64()) {
+            (None, None) => read_bytes(runtime, plugin, home, p),
+            (offset, length) => {
+                let length =
+                    length.map_or(MAX_READ_RANGE, |n| n.min(MAX_READ_RANGE as u64) as usize);
+                read_range(runtime, plugin, home, p, offset.unwrap_or(0), length)
+            }
         }
+        .map(Some),
+        "write" => {
+            let append = arg["append"].as_bool() == Some(true);
+            write_bytes(runtime, plugin, home, p, &data, append).map(|()| None)
+        }
+        "writeAt" => {
+            let reach = Reach::of(runtime, plugin, home);
+            let place = reach.place(&real_path(runtime, plugin, p))?;
+            super::fsfiles::write_at(&reach, &place, p, offset.unwrap_or(0), &data).map(|()| None)
+        }
+        op => Err(format!("EINVAL: fs {op} has no bytes")),
     }
 }
 
@@ -652,13 +779,23 @@ pub fn write_bytes(
     data: &[u8],
     append: bool,
 ) -> Result<(), String> {
-    let real = real_path(runtime, plugin, p);
-    if let Some(path) = granted_path(&granted_to(runtime, plugin), &real) {
-        return write_granted(&path, p, data, append);
-    }
-    std::fs::create_dir_all(home).map_err(|e| io_err(e, "mkdir", &home.to_string_lossy()))?;
-    let path = resolve(home, &real)?;
-    write_within(home, &path, p, data, append, PLUGIN_QUOTA)
+    let reach = Reach::of(runtime, plugin, home);
+    let place = reach.place(&real_path(runtime, plugin, p))?;
+    write_to(&reach, &place, p, data, append)
+}
+
+/// A file's new contents, or more of them, at `place`.
+fn write_to(
+    reach: &Reach,
+    place: &Place,
+    p: &str,
+    data: &[u8],
+    append: bool,
+) -> Result<(), String> {
+    super::fsfiles::making(reach, place, |path| match place {
+        Place::Picked(_) => write_granted(path, p, data, append, reach.in_granted_folder(path)),
+        Place::Home(_) => write_within(reach.home, path, p, data, append, reach.quota),
+    })
 }
 
 /// The most a plugin may keep in its data folder.
@@ -690,7 +827,7 @@ fn dir_size(dir: &Path) -> u64 {
 
 /// Reserve `grow` more bytes in `home` (a write replacing `old` bytes with
 /// `grow + old`), or refuse when that passes `quota`.
-fn reserve(home: &Path, grow: u64, quota: u64, p: &str) -> Result<(), String> {
+pub(super) fn reserve(home: &Path, grow: u64, quota: u64, p: &str) -> Result<(), String> {
     let mut usage = USAGE.lock().unwrap_or_else(|e| e.into_inner());
     let map = usage.get_or_insert_with(Default::default);
     let now = std::time::Instant::now();
@@ -716,7 +853,7 @@ fn reserve(home: &Path, grow: u64, quota: u64, p: &str) -> Result<(), String> {
 }
 
 /// The folder's size is unknown after a removal or rename: measure again.
-fn forget_usage(home: &Path) {
+pub(super) fn forget_usage(home: &Path) {
     if let Some(map) = USAGE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         map.remove(home);
     }
@@ -728,6 +865,7 @@ fn forget_usage(home: &Path) {
 pub fn forget_plugin(runtime: RuntimeId, plugin: &str, home: &Path) {
     forget_usage(home);
     let owner = owner(runtime, plugin);
+    super::fsfiles::forget(&owner);
     if let Some(all) = GRANTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         all.remove(&owner);
     }
@@ -740,6 +878,7 @@ pub fn forget_plugin(runtime: RuntimeId, plugin: &str, home: &Path) {
 /// (the picks are saved with the plugins' records, and the next runtime
 /// restores them from there).
 pub fn stop_runtime(runtime: RuntimeId) {
+    super::fsfiles::forget_runtime(runtime);
     if let Some(all) = GRANTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         all.retain(|(r, _), _| *r != runtime);
     }
@@ -751,7 +890,7 @@ pub fn stop_runtime(runtime: RuntimeId) {
 /// Run one fs operation in the sandbox `home`, with no dialog picks.
 #[cfg(test)]
 pub fn fs_op(home: &Path, arg: &Value) -> Result<Value, String> {
-    fs_op_within(home, arg, PLUGIN_QUOTA, &[])
+    fs_op_within(&Reach::of(RuntimeId::unique(), "", home), arg)
 }
 
 /// [`fs_op`] for `runtime`'s plugin: its data folder, and what the user
@@ -768,10 +907,11 @@ pub fn fs_op_for(
             arg[k] = json!(real.to_string_lossy());
         }
     }
-    fs_op_within(home, &arg, PLUGIN_QUOTA, &granted_to(runtime, plugin))
+    fs_op_within(&Reach::of(runtime, plugin, home), &arg)
 }
 
-fn fs_op_within(home: &Path, arg: &Value, quota: u64, granted: &[Pick]) -> Result<Value, String> {
+fn fs_op_within(reach: &Reach, arg: &Value) -> Result<Value, String> {
+    let home = reach.home;
     let op = arg["op"].as_str().unwrap_or_default();
     if op == "home" {
         std::fs::create_dir_all(home).map_err(|e| io_err(e, "mkdir", &home.to_string_lossy()))?;
@@ -811,103 +951,45 @@ fn fs_op_within(home: &Path, arg: &Value, quota: u64, granted: &[Pick]) -> Resul
         ));
     }
 
-    if let Some(path) = granted_path(granted, p) {
-        return granted_op(&path, p, op, arg);
-    }
-    std::fs::create_dir_all(home).map_err(|e| io_err(e, "mkdir", &home.to_string_lossy()))?;
-    let path = match resolve(home, p) {
-        Ok(path) => path,
+    let place = match reach.place(p) {
+        Ok(place) => place,
         Err(refused) => {
-            return match ancestor_of_pick(granted, p) {
+            return match ancestor_of_pick(&reach.granted, p) {
                 Some(path) => ancestor_op(&path, p, op, arg),
                 None => Err(refused),
             };
         }
     };
+    let path = place.path();
     match op {
         "exists" => Ok(json!(path.exists())),
-        "read" => std::fs::read(&path)
+        "read" => std::fs::read(path)
             .map(|b| json!(B64.encode(b)))
             .map_err(|e| io_err(e, "open", p)),
         "write" => {
             let data = B64
                 .decode(arg["data"].as_str().unwrap_or_default())
                 .map_err(|e| format!("EINVAL: {e}"))?;
-            write_within(
-                home,
-                &path,
-                p,
-                &data,
-                arg["append"].as_bool() == Some(true),
-                quota,
-            )?;
+            let append = arg["append"].as_bool() == Some(true);
+            write_to(reach, &place, p, &data, append)?;
             Ok(Value::Null)
-        }
-        "mkdir" => {
-            let r = if arg["recursive"].as_bool() == Some(true) {
-                std::fs::create_dir_all(&path)
-            } else {
-                std::fs::create_dir(&path)
-            };
-            r.map(|_| Value::Null).map_err(|e| io_err(e, "mkdir", p))
         }
         "readdir" => {
             let mut v = Vec::new();
-            for e in std::fs::read_dir(&path).map_err(|e| io_err(e, "scandir", p))? {
+            for e in std::fs::read_dir(path).map_err(|e| io_err(e, "scandir", p))? {
                 let e = e.map_err(|e| io_err(e, "scandir", p))?;
                 v.push(json!({ "name": e.file_name().to_string_lossy(), "dir": e.file_type().map(|t| t.is_dir()).unwrap_or(false) }));
             }
             Ok(Value::Array(v))
         }
-        "stat" => {
-            let m = std::fs::metadata(&path).map_err(|e| io_err(e, "stat", p))?;
-            let mtime = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as f64)
-                .unwrap_or(0.0);
-            Ok(
-                json!({ "size": m.len(), "file": m.is_file(), "dir": m.is_dir(), "mtimeMs": mtime, "mode": if m.is_dir() { 0o40755 } else { 0o100644 } }),
-            )
-        }
-        "remove" => {
-            if path == normalize(home) {
-                return Err(format!("EPERM: operation not permitted, rm '{p}'"));
-            }
-            let r = if path.is_dir() {
-                if arg["recursive"].as_bool() == Some(true) {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_dir(&path)
-                }
-            } else {
-                std::fs::remove_file(&path)
-            };
-            forget_usage(home);
-            r.map(|_| Value::Null).map_err(|e| io_err(e, "rm", p))
-        }
-        "rename" | "copy" => {
-            let to_raw = arg["to"].as_str().unwrap_or_default();
-            let to = resolve(home, to_raw)?;
-            let r = if op == "rename" {
-                forget_usage(home);
-                std::fs::rename(&path, &to)
-            } else {
-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let old = std::fs::metadata(&to).map(|m| m.len()).unwrap_or(0);
-                reserve(home, size.saturating_sub(old), quota, p)?;
-                std::fs::copy(&path, &to).map(|_| ())
-            };
-            r.map(|_| Value::Null).map_err(|e| io_err(e, op, p))
-        }
+        "stat" => stat_json(path, p),
         "realpath" => {
             if !path.exists() {
                 return Err(format!("ENOENT: no such file or directory, realpath '{p}'"));
             }
             Ok(json!(path.to_string_lossy()))
         }
-        other => Err(format!("EINVAL: unsupported fs operation {other}")),
+        _ => super::fsfiles::op(reach, &place, p, op, arg),
     }
 }
 
@@ -922,7 +1004,11 @@ mod tests {
         let home = std::env::temp_dir().join(format!("tidalfast-quota-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let quota = 1000;
-        let op = |a: Value| fs_op_within(&home, &a, quota, &[]);
+        let reach = Reach {
+            quota,
+            ..Reach::of(RuntimeId::unique(), "", &home)
+        };
+        let op = |a: Value| fs_op_within(&reach, &a);
         let data = |n: usize| B64.encode(vec![b'x'; n]);
         op(json!({ "op": "write", "path": "a", "data": data(600) })).unwrap();
         let e = op(json!({ "op": "write", "path": "b", "data": data(600) })).unwrap_err();
@@ -1275,5 +1361,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resolve_rejects_dangling_symlink_escape_from_home() {
+        let base = std::env::temp_dir().join(format!("luna-fs-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let outside = base.join("outside_target");
+        std::fs::create_dir_all(&home).unwrap();
+        let link = home.join("escape");
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        #[cfg(windows)]
+        let linked = {
+            std::fs::create_dir_all(&outside).unwrap();
+            let ok = std::os::windows::fs::symlink_dir(&outside, &link).is_ok()
+                || std::process::Command::new("cmd")
+                    .args(["/d", "/c", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&outside)
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+            let _ = std::fs::remove_dir(&outside);
+            ok
+        };
+        assert!(linked, "failed to create dangling symlink/junction");
+
+        // Both the dangling link itself and paths beneath it must fail closed with EACCES.
+        let err = resolve(&home, "escape").unwrap_err();
+        assert!(err.starts_with("EACCES"), "{err}");
+        let err = resolve(&home, "escape/created.txt").unwrap_err();
+        assert!(err.starts_with("EACCES"), "{err}");
+        let err = fs_op(
+            &home,
+            &json!({ "op": "write", "path": "escape", "data": B64.encode("pwn"), "append": true }),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("EACCES"), "{err}");
+        assert!(!outside.exists(), "must not create target outside home");
+
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&link);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn single_file_grant_does_not_create_or_clobber_tmp_sibling() {
+        let base = std::env::temp_dir().join(format!("luna-fs-single-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("export.json");
+        let sibling_tmp = outside.join("export.json.tmp");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(&sibling_tmp, b"keep-sibling").unwrap();
+
+        let rt = RuntimeId::unique();
+        grant(rt, "exporter", &target, false);
+        write_bytes(
+            rt,
+            "exporter",
+            &home,
+            &target.to_string_lossy(),
+            b"updated",
+            false,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"updated");
+        assert_eq!(std::fs::read(&sibling_tmp).unwrap(), b"keep-sibling");
+
+        forget_plugin(rt, "exporter", &home);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

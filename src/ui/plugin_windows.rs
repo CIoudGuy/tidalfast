@@ -14,7 +14,7 @@
 //! (`pace`). With no plugin window open, a frame here is one atomic load.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -25,7 +25,7 @@ use crate::luna::Luna;
 use crate::luna::dom::{DomEvent, DomOverlay, DomTarget, HostTree, Style, VNode};
 use crate::luna::page::{PageWindow, WindowSpec};
 
-use super::plugin_dom::{self, HoverKey, PageScope};
+use super::plugin_dom::{self, PageScope};
 use super::plugin_slots::{self, css};
 
 type OpenedBounds = ([f32; 2], Option<[f32; 2]>);
@@ -39,9 +39,10 @@ struct Win {
     prepared: Option<(u64, Arc<VNode>, Arc<Style>)>,
     /// The overlay version the window last drew.
     drawn: u64,
-    hovered: HashSet<HoverKey>,
     /// The `:hover` target last told to the page.
     hover_sent: Option<DomTarget>,
+    /// The plugin element on top under the pointer on the previous pass.
+    last_under_pointer: Option<u64>,
     /// The tree last sent to the page.
     sent: Option<Arc<HostTree>>,
     bounds: Option<[f32; 4]>,
@@ -552,7 +553,7 @@ fn page_host_tree(
     HostTree {
         viewport: [rect.width(), rect.height()],
         light: crate::native_theme::active()
-            .map_or_else(|| ctx.theme() == egui::Theme::Light, |nt| !nt.palette.dark),
+            .map_or_else(|| ctx.theme() == egui::Theme::Light, |nt| !nt.chosen.dark),
         reduced_motion: crate::motion::reduced(ctx),
         laid_out,
         node_rects,
@@ -639,7 +640,7 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
             .and_then(css::color)
             .unwrap_or_else(|| {
                 crate::native_theme::active()
-                    .map(|nt| nt.palette.window)
+                    .map(|nt| nt.chosen.window)
                     .unwrap_or_else(|| {
                         if ctx.theme() == egui::Theme::Light {
                             crate::theme::Palette::light().window
@@ -655,7 +656,7 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
     // install even while the app's window is not drawn.
     plugin_dom::page_overlay(w.id, &overlay);
     plugin_dom::fonts_tick(&ctx);
-    let (root, canvas, hovered, version_changed) = WINDOWS.with(|m| {
+    let (root, canvas, version_changed, last_under_pointer) = WINDOWS.with(|m| {
         let mut m = m.borrow_mut();
         let win = m.entry(w.id).or_default();
         if win
@@ -670,8 +671,8 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
         (
             win.prepared.as_ref().map(|(_, r, _)| r.clone()),
             win.prepared.as_ref().map(|(_, _, c)| c.clone()),
-            std::mem::take(&mut win.hovered),
             changed,
+            win.last_under_pointer,
         )
     });
     if version_changed {
@@ -681,7 +682,7 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
         vars: overlay.vars.clone_arc(),
         overlay: overlay.clone(),
         viewport: [rect.width(), rect.height()],
-        hovered,
+        last_under_pointer,
         ..PageScope::default()
     };
     let ((), scope) = plugin_dom::with_page(scope, || {
@@ -697,7 +698,7 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
     {
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
-    let pointer_id = scope.pointer_node.map(|(id, _, _)| id);
+    let pointer_id = scope.under_pointer.top().map(|h| h.id);
     // `:hover` follows the element under the pointer.
     let hover = overlay.hover.then(|| pointer_target(pointer_id));
     let active = active_events(&ctx, &overlay, pointer_id);
@@ -705,7 +706,7 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
     WINDOWS.with(|m| {
         let mut m = m.borrow_mut();
         let win = m.entry(w.id).or_default();
-        win.hovered = scope.hovered_now;
+        win.last_under_pointer = pointer_id;
         if let Some(t) = hover
             && win.hover_sent.as_ref() != Some(&t)
         {
@@ -713,7 +714,7 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
             w.dom_event(DomEvent {
                 target: t,
                 kind: "hover".into(),
-                data: serde_json::Value::Null,
+                data: scope.under_pointer.hover(&ctx, pointer),
             });
         }
         for e in active.into_iter().chain(scope.events).chain(keys) {
@@ -1399,21 +1400,18 @@ mod tests {
         let mut events = Vec::new();
         let mut regions = Vec::new();
         let mut rects = Vec::new();
-        let mut hovered = HashSet::new();
         let _ = plugin_dom::take_test_events();
         for frame in frames {
             let mut out = ctx.run_ui(input(frame), |ui| {
                 let scope = PageScope {
                     overlay: o.clone(),
                     viewport: [size.x, size.y],
-                    hovered: std::mem::take(&mut hovered),
                     ..PageScope::default()
                 };
                 let rect = ui.max_rect();
                 let ((), scope) = plugin_dom::with_page(scope, || {
                     plugin_slots::page(ui, &root, &canvas, rect);
                 });
-                hovered = scope.hovered_now;
                 events.extend(scope.events);
                 regions = scope.regions;
                 rects = scope.node_rects;
@@ -1742,7 +1740,7 @@ mod tests {
                 let ((), scope) = plugin_dom::with_page(scope, || {
                     plugin_slots::page(ui, &root, &canvas, rect);
                 });
-                let pid = scope.pointer_node.map(|(id, _, _)| id);
+                let pid = scope.under_pointer.top().map(|h| h.id);
                 active_seen.extend(active_events(ui.ctx(), &o, pid));
             });
             out.textures_delta.clear();

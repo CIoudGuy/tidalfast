@@ -12,9 +12,10 @@ use std::hash::{Hash, Hasher};
 use egui::{Color32, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions};
 use serde::{Deserialize, Serialize};
 
+use crate::native_theme::boxes::BoxSpec;
 use crate::native_theme::{
-    BackgroundLayer, BackgroundSpec, BorderStyle, FontStyle, ImportReport, MAX_BG_LAYERS,
-    NativeTheme, PlayerBarStyle, RegionKind, ResolvedRegion, SidebarStyle, ThemeMode,
+    BackgroundLayer, BackgroundSpec, BorderStyle, ImportReport, MAX_BG_LAYERS, NativeTheme,
+    PlayerBarStyle, RegionKind, ResolvedRegion, SidebarStyle, ThemeMode,
 };
 use crate::theme::Palette;
 
@@ -59,6 +60,19 @@ pub struct ThemePreview {
     /// Optional explicit crisp/subtle/accent border colour.
     #[serde(default)]
     pub border: Option<Color32>,
+    /// The lines of the sidebar, the player bar and the cards: clear where
+    /// the theme has lines but not there, `None` in a theme without any.
+    #[serde(default)]
+    pub lines: [Option<Color32>; 3],
+    /// The text, the second lines and the accent on the sidebar, the player
+    /// bar, the top bar and the cards, where they are not the page's.
+    #[serde(default)]
+    pub inks: [Option<[Color32; 3]>; 4],
+    /// The sidebar's entries where the theme gives them a look: the box and
+    /// the words of an idle one and of the open page's, and how round they
+    /// are, of a half circle.
+    #[serde(default)]
+    pub entries: Option<([[Color32; 2]; 2], f32)>,
     /// Whether any chrome region uses frosted glass blur/translucency.
     #[serde(default)]
     pub has_glass: bool,
@@ -189,6 +203,9 @@ fn default_preview(dark: bool, styled: bool) -> ThemePreview {
         topbar: Some(p.panel),
         corner_r: Some(10.0),
         border: None,
+        lines: [None; 3],
+        inks: [None; 4],
+        entries: None,
         has_glass: false,
         side_glass: false,
         bar_glass: false,
@@ -379,6 +396,37 @@ pub fn from_native(theme: &NativeTheme, dark: bool) -> ThemePreview {
     };
     let crisp_boxed =
         resolved.corners.card <= 0.5 && matches!(resolved.border_style, BorderStyle::Crisp);
+    let inks = [
+        RegionKind::Sidebar,
+        RegionKind::PlayerBar,
+        RegionKind::Topbar,
+        RegionKind::Cards,
+    ]
+    .map(|kind| {
+        let on = resolved.palette_on(kind, p, None);
+        let own = if on.accent == p.accent {
+            accent
+        } else {
+            on.accent
+        };
+        let words = [on.text, on.secondary, own];
+        (words != [p.text, p.secondary, accent]).then_some(words)
+    });
+    let entries = resolved.boxes.entries.map(|e| {
+        // An entry is 40 points high and round by 12.
+        let of = |b: BoxSpec| [b.fill.unwrap_or_default(), b.ink.unwrap_or(p.text)];
+        let round = e.open.radius.unwrap_or(12.0) / 20.0;
+        ([of(e.idle), of(e.open)], round.clamp(0.0, 1.0))
+    });
+    let lines = [
+        RegionKind::Sidebar,
+        RegionKind::PlayerBar,
+        RegionKind::Cards,
+    ]
+    .map(|kind| {
+        let line = resolved.border_of(kind).map(|b| b.color);
+        line.or(resolved.border.map(|_| Color32::TRANSPARENT))
+    });
     ThemePreview {
         dark: p.dark,
         window,
@@ -397,13 +445,16 @@ pub fn from_native(theme: &NativeTheme, dark: bool) -> ThemePreview {
         topbar,
         corner_r: Some(resolved.corners.card),
         border: resolved.border.map(|b| b.color),
+        lines,
+        inks,
+        entries,
         has_glass,
         side_glass,
         bar_glass,
         topbar_glass,
         card_glass,
         pure_glass,
-        is_mono: resolved.font == FontStyle::Monospace,
+        is_mono: resolved.is_monospaced(),
         crisp_boxed,
         side_flush_left: resolved.sidebar_flush_left,
     }
@@ -670,6 +721,14 @@ fn hash_preview(p: &ThemePreview) -> u64 {
         None => 0u8.hash(&mut h),
     }
     hash_opt_color(&mut h, p.border);
+    p.lines
+        .iter()
+        .for_each(|&line| hash_opt_color(&mut h, line));
+    p.inks.hash(&mut h);
+    if let Some((colours, round)) = p.entries {
+        colours.hash(&mut h);
+        hash_f32(&mut h, round);
+    }
     p.has_glass.hash(&mut h);
     p.side_glass.hash(&mut h);
     p.bar_glass.hash(&mut h);
@@ -1440,6 +1499,9 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         side_x1
     };
 
+    let page_ink = [preview.text, preview.secondary, preview.accent];
+    let [side_ink, bar_ink, topbar_ink, card_ink] = preview.inks.map(|own| own.unwrap_or(page_ink));
+
     // Main page fill (transparent when gradients/starfields drive the canvas).
     buf.fill_rounded_rect(main_x0, 0.0, wf, above, [0.0; 4], preview.main);
 
@@ -1499,7 +1561,7 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         search_x0 + search_w * 0.55,
         search_y + search_h * 0.65,
         [pill_r(search_h * 0.3); 4],
-        preview.secondary.gamma_multiply(0.6),
+        topbar_ink[1].gamma_multiply(0.6),
     );
     // Subtle profile indicator on right of topbar.
     let av_r = (search_h * 0.42).clamp(2.2, 4.5);
@@ -1507,7 +1569,7 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         wf - pad - av_r,
         top_h * 0.5,
         av_r,
-        preview.secondary.gamma_multiply(0.45),
+        topbar_ink[1].gamma_multiply(0.45),
     );
 
     // Floating sidebar shadow + flush-left (`0 R R 0`) or detached 4-corner card,
@@ -1542,17 +1604,19 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
     if side_rim {
         buf.fill_top_rim(side_x0, side_y0, side_x1, side_r, glass_rim);
     }
+    let [side_line, bar_line, card_line] = preview.lines;
     if preview.side_float.is_some() {
-        if let Some(bc) = preview.border {
+        if let Some(bc) = side_line {
             buf.stroke_rounded_rect([side_x0, side_y0, side_x1, side_y1], side_radii, 1.0, bc);
         }
     } else if preview.crisp_boxed
         && let Some(bc) = preview.border
     {
-        buf.stroke_rounded_rect([side_x0, side_y0, side_x1, side_y1], [0.0; 4], 1.0, bc);
+        let side = side_line.unwrap_or(bc);
+        buf.stroke_rounded_rect([side_x0, side_y0, side_x1, side_y1], [0.0; 4], 1.0, side);
         buf.stroke_rounded_rect([main_x0, 0.0, wf, above], [0.0; 4], 1.0, bc);
     } else {
-        let div = preview.border.unwrap_or(preview.hairline);
+        let div = side_line.unwrap_or(preview.hairline);
         buf.fill_rounded_rect(side_x1 - 1.0, 0.0, side_x1, above, [0.0; 4], div);
     }
 
@@ -1568,7 +1632,7 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         sx_in + brand_h,
         brand_y + brand_h,
         [pill_r(brand_h * 0.6); 4],
-        preview.accent,
+        side_ink[2],
     );
     buf.fill_rounded_rect(
         sx_in + brand_h + unit * 0.35,
@@ -1576,7 +1640,7 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         sx_in + sw_in * 0.68,
         brand_y + brand_h * 0.85,
         [pill_r(brand_h * 0.7); 4],
-        preview.text.gamma_multiply(0.85),
+        side_ink[0].gamma_multiply(0.85),
     );
 
     for k in 0..4 {
@@ -1585,23 +1649,29 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         if y + t > side_y1 - 4.0 {
             break;
         }
-        if k == 1 {
-            let row_pad = (unit * 0.25).max(1.5);
-            let rh = t + row_pad * 2.0;
+        let row_pad = (unit * 0.25).max(1.5);
+        let rh = t + row_pad * 2.0;
+        let own = preview.entries.map(|(colours, round)| {
+            let [back, ink] = colours[usize::from(k == 1)];
+            (back, ink, rh * 0.5 * round)
+        });
+        let round = if sharp { 0.0 } else { (rh * 0.35).min(4.0) };
+        let (back, c, round) = own.unwrap_or(if k == 1 {
+            (side_ink[2].gamma_multiply(0.22), side_ink[2], round)
+        } else {
+            let ink = side_ink[0].gamma_multiply(0.54);
+            (Color32::TRANSPARENT, ink, round)
+        });
+        if back.a() > 0 {
             buf.fill_rounded_rect(
                 sx_in - row_pad,
                 y - row_pad,
                 sx_in + sw_in + row_pad * 0.5,
                 y + t + row_pad,
-                [if sharp { 0.0 } else { (rh * 0.35).min(4.0) }; 4],
-                preview.accent.gamma_multiply(0.22),
+                [round; 4],
+                back,
             );
         }
-        let c = if k == 1 {
-            preview.accent
-        } else {
-            preview.text.gamma_multiply(0.54)
-        };
         let frac = [0.72, 0.86, 0.64, 0.78][k];
         buf.fill_rounded_rect(sx_in, y, sx_in + sw_in * frac, y + t, [pill_r(t); 4], c);
     }
@@ -1684,7 +1754,7 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         if card_rim {
             buf.fill_top_rim(cx0, card_y, cx1, card_r, glass_rim);
         }
-        if let Some(bc) = preview.border {
+        if let Some(bc) = card_line {
             buf.stroke_rounded_rect([cx0, card_y, cx1, cy1], [card_r; 4], 1.0, bc);
         }
 
@@ -1725,7 +1795,7 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
                 ax0 + aw * 0.72,
                 cap_y + cap_h,
                 [pill_r(cap_h); 4],
-                preview.text.gamma_multiply(0.84),
+                card_ink[0].gamma_multiply(0.84),
             );
         }
     }
@@ -1766,15 +1836,15 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         buf.fill_top_rim(bar_x0, bar_y0, bar_x1, bar_r, glass_rim);
     }
     if preview.bar_float.is_some() {
-        if let Some(bc) = preview.border {
+        if let Some(bc) = bar_line {
             buf.stroke_rounded_rect([bar_x0, bar_y0, bar_x1, bar_y1], [bar_r; 4], 1.0, bc);
         }
     } else if preview.crisp_boxed
-        && let Some(bc) = preview.border
+        && let Some(bc) = bar_line
     {
         buf.stroke_rounded_rect([bar_x0, bar_y0, bar_x1, bar_y1], [0.0; 4], 1.0, bc);
     } else {
-        let top_div = preview.border.unwrap_or(preview.hairline);
+        let top_div = bar_line.unwrap_or(preview.hairline);
         buf.fill_rounded_rect(bar_x0, bar_y0, bar_x1, bar_y0 + 1.0, [0.0; 4], top_div);
     }
 
@@ -1789,7 +1859,7 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         cov_x + cover,
         cy + cover * 0.5,
         [cov_r; 4],
-        preview.secondary.gamma_multiply(0.55),
+        bar_ink[1].gamma_multiply(0.55),
     );
     let lt = (unit * 0.34).clamp(2.0, 3.5);
     buf.fill_rounded_rect(
@@ -1798,7 +1868,7 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         cov_x + cover + unit * 0.5 + wf * 0.13,
         cy - unit * 0.42 + lt,
         [pill_r(lt); 4],
-        preview.text,
+        bar_ink[0],
     );
     buf.fill_rounded_rect(
         cov_x + cover + unit * 0.5,
@@ -1806,7 +1876,7 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         cov_x + cover + unit * 0.5 + wf * 0.085,
         cy + unit * 0.16 + lt,
         [pill_r(lt); 4],
-        preview.secondary,
+        bar_ink[1],
     );
     let center_x = (bar_x0 + bar_x1) * 0.5 + wf * 0.04;
     let track_w = wf * 0.32;
@@ -1818,7 +1888,7 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         center_x + track_w * 0.5,
         ty0 + track_h,
         [pill_r(track_h); 4],
-        preview.secondary.gamma_multiply(0.35),
+        bar_ink[1].gamma_multiply(0.35),
     );
     buf.fill_rounded_rect(
         center_x - track_w * 0.5,
@@ -1826,13 +1896,13 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
         center_x - track_w * 0.5 + track_w * 0.45,
         ty0 + track_h,
         [pill_r(track_h); 4],
-        preview.accent,
+        bar_ink[2],
     );
     buf.fill_circle(
         center_x,
         cy - bar_h * 0.12,
         (bar_h * 0.17).max(2.5),
-        preview.text,
+        bar_ink[0],
     );
 
     buf.into_image()
@@ -1842,6 +1912,52 @@ fn rasterize_preview(preview: &ThemePreview, w: usize, h: usize) -> ColorImage {
 mod tests {
     use super::*;
     use crate::native_theme::presets;
+
+    /// The sidebar's words in a preview are of the sidebar, not of the page:
+    /// white ones on a light sidebar were not seen.
+    #[test]
+    fn a_previews_words_read_on_a_light_sidebar() {
+        use crate::native_theme::{RegionGlassSpec, RegionsSpec, ThemeVariant};
+        let light = Color32::from_rgb(240, 240, 236);
+        let theme = NativeTheme {
+            id: "test:light-sidebar".into(),
+            dark: Some(ThemeVariant {
+                regions: RegionsSpec {
+                    sidebar: RegionGlassSpec {
+                        fill: Some(light),
+                        opacity: 1.0,
+                        ..RegionGlassSpec::default()
+                    },
+                    ..RegionsSpec::default()
+                },
+                ..ThemeVariant::default()
+            }),
+            ..presets::by_id("builtin:default").unwrap().clone()
+        };
+        let image = rasterize_preview(&from_native(&theme, true), 300, 180);
+        let of = |x: usize, y: usize| image.pixels[y * 300 + x];
+        assert_eq!(of(60, 100), light);
+        let seen = (4..60)
+            .flat_map(|x| (4..100).map(move |y| (x, y)))
+            .filter(|&(x, y)| crate::ui::plugin_dom::contrast(of(x, y), light) > 3.0)
+            .count();
+        assert!(seen > 100, "{seen}");
+    }
+
+    /// A theme's pills round the sidebar's entries are in its preview, the
+    /// open page's in its own colour.
+    #[test]
+    fn a_preview_has_the_themes_sidebar_pills() {
+        let css = "body { background: #101018; }
+            ._navigationItem_4e9deae { background: #803060; border-radius: 28px; }
+            ._navigationItem_4e9deae._selected_29027d1 { background: #f0a0e0; }";
+        let [dark, _] = resolve_both(css);
+        let image = rasterize_preview(&dark, 300, 180);
+        let share = |c: Color32| image.pixels.iter().filter(|p| **p == c).count();
+        let idle = share(Color32::from_rgb(0x80, 0x30, 0x60));
+        let open = share(Color32::from_rgb(0xf0, 0xa0, 0xe0));
+        assert!(open > 60 && idle > 2 * open, "{idle} {open}");
+    }
 
     /// A theme with every rule under one `prefers-color-scheme` shows only
     /// in that mode; a rule outside it shows in both.
@@ -1868,8 +1984,10 @@ mod tests {
 @media (prefers-color-scheme: light) { :root { --wave-color-solid-base-fill: #f0f0f8; } }
 [class="has-footer-player is-desktop-app"]{ ._player_8c80ae6 { max-width: 95vw !important; } [data-test=footer-player]{ bottom: 10px; border-radius: 1em; } }
 #footerPlayer { background-color: #223344 !important; }
+#footerPlayer::before, #footerPlayer::after { display: none; }
 ._player_8c80ae6 { background-color: #000000; }
 [class*="_sidebarWrapper_"] { top: 2vh; border-radius: 0 20px 20px 0; background: #334455; }
+#sidebar { background: transparent; }
 body { background-color: var(--wave-color-solid-base-fill); background-image: linear-gradient(180deg, rgba(255, 0, 170, 0.12), transparent); }
 #footerPlayer:hover { background-color: #ffffff; }
 "#;
@@ -2014,6 +2132,7 @@ body { background-color: var(--wave-color-solid-base-fill); background-image: li
         let mono = from_native(presets::by_id("builtin:monospace-terminal").unwrap(), true);
         assert_eq!(mono.corner_r, Some(0.0));
         assert!(mono.border.is_some());
+        assert_eq!(mono.lines, [mono.border; 3]);
         assert!(mono.is_mono);
         assert!(mono.crisp_boxed);
         assert_eq!(rasterize_preview(&mono, 160, 104).size, [160, 104]);

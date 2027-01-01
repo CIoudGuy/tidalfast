@@ -11,8 +11,11 @@
 //! entries sit where TIDAL keeps its equivalents: Download next to My
 //! Collection, Luna plugins' entries at the bottom, as TidaLuna adds them.
 
+use std::borrow::Cow;
+
 use egui::{Color32, Rect, Sense, Ui, pos2, vec2};
 
+use super::plugin_dom::MenuRow;
 use super::widgets::{
     self, MENU_ITEM_HEIGHT, menu_item, menu_row, menu_submenu, menu_submenu_with_field,
     paint_cover, playlist_picker,
@@ -247,6 +250,17 @@ fn subtitle_color(palette: &Palette) -> Color32 {
 /// high, a 24-point plus) and Share's links (42 high, 16-point glyphs, the
 /// label 36 in).
 pub(crate) fn icon_row(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str, big: bool) -> bool {
+    let row = MenuRow {
+        icon: Some(icon),
+        ..MenuRow::default()
+    };
+    if super::plugin_dom::menu_row_gone(ui, palette, label, row).is_some() {
+        return false;
+    }
+    super::plugin_dom::menu_row_start(ui, palette);
+    let native = label;
+    let label = super::plugin_dom::next_menu_label(ui, native);
+    let label = label.as_ref();
     let height = if big { 48.0 } else { MENU_ITEM_HEIGHT };
     let (rect, response) = ui.allocate_exact_size(
         vec2(widgets::menu_row_width(ui, 0.0), height),
@@ -285,7 +299,7 @@ pub(crate) fn icon_row(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str, 
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
     theme::focus_ring(ui, &response);
-    let clicked = response.clicked();
+    let clicked = super::plugin_dom::menu_row(ui, native, row, &response) || response.clicked();
     if clicked {
         ui.close();
     }
@@ -389,6 +403,32 @@ fn share_heading(ui: &mut Ui, app: &App) {
         .galley(pos2(x, rect.top() + 36.0), line, secondary);
 }
 
+/// A row of a Share menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareRow {
+    Invite,
+    Link,
+    Embed,
+}
+
+impl ShareRow {
+    fn icon(self) -> Icon {
+        match self {
+            ShareRow::Invite => Icon::Users,
+            ShareRow::Link => Icon::Link,
+            ShareRow::Embed => Icon::Code,
+        }
+    }
+
+    fn label(self, locale: crate::i18n::Locale) -> Cow<'static, str> {
+        match self {
+            ShareRow::Invite => gettext(locale, "Invite as collaborator"),
+            ShareRow::Link => gettext(locale, "Copy link"),
+            ShareRow::Embed => gettext(locale, "Copy embed code"),
+        }
+    }
+}
+
 /// What a Share menu offers for one thing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShareOpts {
@@ -424,6 +464,16 @@ impl ShareOpts {
         }
     }
 
+    fn rows(&self) -> impl Iterator<Item = ShareRow> + use<> {
+        [
+            self.invite_playlist.is_some().then_some(ShareRow::Invite),
+            Some(ShareRow::Link),
+            self.embed.then_some(ShareRow::Embed),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     pub fn named(mut self, title: &str, subtitle: &str, duration_ms: u32) -> Self {
         self.title = title.to_string();
         self.subtitle = subtitle.to_string();
@@ -442,8 +492,18 @@ impl ShareOpts {
 
 /// Own playlist's "Invite as collaborator": the people icon, the title and
 /// the line saying every link works once.
-fn invite_row(ui: &mut Ui, app: &App) -> bool {
+fn invite_row(ui: &mut Ui, app: &App, label: &str) -> bool {
     let palette = app.palette;
+    let row = MenuRow {
+        icon: Some(Icon::Users),
+        ..MenuRow::default()
+    };
+    if super::plugin_dom::menu_row_gone(ui, &palette, label, row).is_some() {
+        return false;
+    }
+    super::plugin_dom::menu_row_start(ui, &palette);
+    let native = label;
+    let label = super::plugin_dom::next_menu_label(ui, native);
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
     if ui.is_rect_visible(rect) {
         if response.hovered() {
@@ -458,14 +518,7 @@ fn invite_row(ui: &mut Ui, app: &App) -> bool {
         theme::paint_icon(ui, Icon::Users, icon_rect, 12.0, glyph_color);
         let x = icon_rect.right() + 8.0;
         let width = (rect.right() - 12.0 - x).max(0.0);
-        let title = widgets::ellipsized(
-            ui,
-            &gettext(app.locale, "Invite as collaborator"),
-            theme::semibold(12.0),
-            words,
-            width,
-            1,
-        );
+        let title = widgets::ellipsized(ui, &label, theme::semibold(12.0), words, width, 1);
         ui.painter()
             .galley(pos2(x, rect.top() + 10.0), title, words);
         let secondary = subtitle_color(&palette);
@@ -484,7 +537,7 @@ fn invite_row(ui: &mut Ui, app: &App) -> bool {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Invite")
     });
     theme::focus_ring(ui, &response);
-    let clicked = response.clicked();
+    let clicked = super::plugin_dom::menu_row(ui, native, row, &response) || response.clicked();
     if clicked {
         ui.close();
     }
@@ -498,45 +551,56 @@ pub fn share_items(ui: &mut Ui, app: &mut App, uri: &str, opts: &ShareOpts) {
     if opts.heading {
         share_heading(ui, app);
     }
-    if let Some(id) = &opts.invite_playlist
-        && invite_row(ui, app)
-    {
-        app.actions.push(Action::InviteCollaborator(id.clone()));
+    for row in opts.rows() {
+        let label = row.label(app.locale);
+        if match row {
+            ShareRow::Invite => invite_row(ui, app, &label),
+            _ => icon_row(ui, &palette, row.icon(), &label, false),
+        } {
+            share(app, uri, opts, row);
+        }
     }
-    if icon_row(
-        ui,
-        &palette,
-        Icon::Link,
-        &gettext(app.locale, "Copy link"),
-        false,
-    ) {
-        app.actions.push(Action::CopyLink(uri.to_string()));
-    }
-    if opts.embed
-        && icon_row(
-            ui,
-            &palette,
-            Icon::Code,
-            &gettext(app.locale, "Copy embed code"),
-            false,
-        )
-    {
-        app.actions.push(Action::ShowDialog(Dialog::Embed {
+}
+
+/// Does what the Share menu's `row` says.
+fn share(app: &mut App, uri: &str, opts: &ShareOpts, row: ShareRow) {
+    let action = match row {
+        ShareRow::Invite => match &opts.invite_playlist {
+            Some(id) => Action::InviteCollaborator(id.clone()),
+            None => return,
+        },
+        ShareRow::Link => Action::CopyLink(uri.to_string()),
+        ShareRow::Embed => Action::ShowDialog(Dialog::Embed {
             uri: uri.to_string(),
             title: opts.title.clone(),
             subtitle: opts.subtitle.clone(),
             duration_ms: opts.duration_ms,
-        }));
-    }
+        }),
+    };
+    app.actions.push(action);
 }
 
 /// TIDAL's Share submenu.
 pub fn share_submenu(ui: &mut Ui, app: &mut App, uri: &str, opts: ShareOpts) {
     let palette = app.palette;
     let label = gettext(app.locale, "Share");
-    menu_submenu(ui, &palette, Some(Icon::Share), &label, |ui| {
+    let shown = menu_submenu(ui, &palette, Some(Icon::Share), &label, |ui| {
         share_items(ui, app, uri, &opts);
     });
+    if shown.is_some() {
+        return;
+    }
+    let rows = || {
+        opts.rows()
+            .map(|row| (Some(row.icon()), row.label(app.locale)))
+            .collect()
+    };
+    if let Some(i) = super::plugin_dom::closed_submenu(ui, rows)
+        && let Some(row) = opts.rows().nth(i)
+    {
+        share(app, uri, &opts, row);
+        ui.close();
+    }
 }
 
 /// TIDAL's Add to playlist: "Create new playlist", "Show all playlists"
@@ -570,7 +634,7 @@ pub fn add_to_playlist_menu(ui: &mut Ui, app: &mut App, items: &[PlayableItem]) 
     let all_id = ui.make_persistent_id("add-to-playlist-all");
     let query_id = ui.make_persistent_id("add-to-playlist-query");
     menu_scroll(ui, SUBMENU_WIDTH, |ui| {
-        menu_dom_start(ui);
+        super::plugin_dom::menu_start(ui);
         add_to_playlist_content(ui, app, items, all_id, query_id);
         let target = match items {
             [item] => util::uri_id(item.uri()).map(|id| ContextTarget::AddTo(id.to_string())),
@@ -774,7 +838,7 @@ pub(crate) fn go_to_artist(ui: &mut Ui, app: &mut App, artists: &[ArtistRef]) {
             )));
         }
     } else if artists.len() > 1 {
-        menu_submenu(ui, &palette, None, &label, |ui| {
+        let shown = menu_submenu(ui, &palette, None, &label, |ui| {
             fixed_width(ui, SUBMENU_WIDTH);
             for artist in &artists {
                 if menu_item(ui, &palette, None, &artist.name) {
@@ -784,6 +848,15 @@ pub(crate) fn go_to_artist(ui: &mut Ui, app: &mut App, artists: &[ArtistRef]) {
                 }
             }
         });
+        if shown.is_some() {
+            return;
+        }
+        let names = || artists.iter().map(|a| (None, a.name.as_str())).collect();
+        if let Some(i) = super::plugin_dom::closed_submenu(ui, names) {
+            let id = artists[i].id.clone().unwrap_or_default();
+            app.actions.push(Action::Open(Page::Artist(id)));
+            ui.close();
+        }
     }
 }
 
@@ -869,61 +942,7 @@ fn track_download(ui: &mut Ui, app: &mut App, uri: &str) {
 /// and buttons), which TIDAL shows under every context menu.
 pub(crate) fn plugin_entries(ui: &mut Ui, app: &mut App, target: Option<ContextTarget>) {
     luna_entries(ui, app, target);
-    menu_dom_end(ui);
-}
-
-/// What plugins prepended to `[data-test=contextmenu]` (drawn at the top
-/// of the menu, mirroring [`menu_dom_end`]).
-fn menu_dom_start(ui: &mut Ui) {
-    menu_dom_edge(ui, crate::luna::dom::Position::Prepend);
-}
-
-/// What plugins appended to `[data-test=contextmenu]`. That element is the
-/// menu's whole box in TIDAL, its rows' 4 points inside it their own, so
-/// what is appended is laid out from the menu's edges: element-hider's
-/// buttons, padded 16, put their labels where the rows' are (4 and 12 in),
-/// and its divider 8 in from each edge.
-fn menu_dom_end(ui: &mut Ui) {
-    menu_dom_edge(ui, crate::luna::dom::Position::Append);
-}
-
-fn menu_dom_edge(ui: &mut Ui, position: crate::luna::dom::Position) {
-    let inset = f32::from(widgets::MENU_INSET);
-    let rows = ui.min_rect();
-    let left = if rows.width() > 0.0 {
-        rows.left()
-    } else {
-        ui.max_rect().left()
-    };
-    let right = if rows.width() > 0.0 {
-        rows.right()
-    } else {
-        ui.max_rect().right()
-    };
-    let top = ui.cursor().top();
-    let box_rect = Rect::from_min_max(
-        pos2(left - inset, top),
-        pos2(right + inset, ui.max_rect().bottom().max(top)),
-    );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(box_rect)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    let clip = ui.clip_rect();
-    child.set_clip_rect(Rect::from_min_max(
-        pos2(clip.left() - inset, clip.top()),
-        pos2(clip.right() + inset, clip.bottom()),
-    ));
-    super::plugin_slots::column(
-        &mut child,
-        crate::luna::dom_anchors::keys::CONTEXT_MENU,
-        position,
-    );
-    let height = child.min_rect().height();
-    if height > 0.0 {
-        ui.allocate_space(vec2(0.0, height));
-    }
+    super::plugin_dom::menu_end(ui);
 }
 
 fn luna_entries(ui: &mut Ui, app: &mut App, target: Option<ContextTarget>) {
@@ -931,8 +950,23 @@ fn luna_entries(ui: &mut Ui, app: &mut App, target: Option<ContextTarget>) {
     let (Some(target), Some(luna)) = (target, app.plugins.luna.as_ref()) else {
         return;
     };
+    // Each opening is told to plugins, the same song's again too, there or
+    // from another place: what they put in the last menu went with it, and
+    // their words may have changed.
+    // The menu closes when the page behind it changes, as TIDAL's.
+    let seen = egui::Id::new("luna-menu-seen");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let menu = ui.layer_id();
+    let page = app.page().clone();
+    let last: Option<(u64, egui::LayerId, Page)> = ui.data(|d| d.get_temp(seen));
+    let open = last.filter(|(drawn, was, _)| drawn + 1 >= pass && *was == menu);
+    if open.as_ref().is_some_and(|(_, _, was)| *was != page) {
+        ui.close();
+    }
+    let open = open.is_some();
+    ui.data_mut(|d| d.insert_temp(seen, (pass, menu, page)));
     match &app.luna_menu {
-        Some((asked, version)) if *asked == target => {
+        Some((asked, version)) if open && *asked == target => {
             let snapshot = luna.snapshot();
             if snapshot.version > *version {
                 let visible: Vec<_> = snapshot
@@ -972,7 +1006,7 @@ fn luna_entries(ui: &mut Ui, app: &mut App, target: Option<ContextTarget>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn luna_menu_row(
+pub(super) fn luna_menu_row(
     ui: &mut Ui,
     palette: &Palette,
     label: &str,
@@ -990,6 +1024,9 @@ fn luna_menu_row(
     };
     let svg_icon = icon_svg.and_then(|svg| luna_menu_svg_image(svg, icon_color));
     let leading_pad = if svg_icon.is_some() { 24.0 } else { 0.0 };
+    // The menu stays open under a click, as TIDAL's under one on a row Luna
+    // put in: the plugin closes it (`contextMenu/CLOSE`), or tells in the row
+    // how it goes ("Downloading 40%", "Link copied!").
     let (response, clicked) = widgets::menu_row_tinted_with_pad(
         ui,
         palette,
@@ -997,10 +1034,14 @@ fn luna_menu_row(
         label,
         enabled,
         false,
-        true,
+        false,
         tint,
         leading_pad,
+        3,
     );
+    if response.contains_pointer() {
+        widgets::menu_row_stays(ui.ctx());
+    }
     if let (Some(slot), Some(p)) = (bg_slot, progress)
         && ui.is_rect_visible(response.rect)
     {
@@ -1288,9 +1329,10 @@ mod menu_dom_tests {
                 let shown = widgets::menu_frame(&palette).show(ui, |ui| {
                     ui.set_width(widgets::MENU_MIN_CONTENT);
                     menu_item(ui, &palette, None, "Play next");
-                    menu_dom_end(ui);
+                    crate::ui::plugin_dom::menu_end(ui);
                 });
                 frame_rect = shown.response.rect;
+                crate::ui::plugin_dom::end_frame(ui.ctx());
             });
             out.textures_delta.clear();
             shapes = out.shapes;
@@ -1508,7 +1550,7 @@ fn track_menu_inner(
     let palette = app.palette;
     let locale = app.locale;
     super::plugin_dom::menu_subject("track");
-    menu_dom_start(ui);
+    super::plugin_dom::menu_start(ui);
     let uri = item.uri().to_string();
     let is_video = crate::tidal_engine::video::is_video_uri(&uri);
     let PlayableItem::Track(track) = item;
@@ -1679,7 +1721,7 @@ fn picked_menu_at_inner(
 ) {
     let palette = app.palette;
     let locale = app.locale;
-    menu_dom_start(ui);
+    super::plugin_dom::menu_start(ui);
     let count = songs.len();
     let uris: Vec<String> = songs.iter().map(|item| item.uri().to_string()).collect();
     let (rect, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, MENU_ITEM_HEIGHT), Sense::hover());
@@ -1999,7 +2041,7 @@ fn context_menu_with_head_inner(
 ) {
     let palette = app.palette;
     let locale = app.locale;
-    menu_dom_start(ui);
+    super::plugin_dom::menu_start(ui);
     let head_data = head_data.map(|mut data| {
         if data.artists.is_empty()
             && let Some(known) = lookup_head(app, uri)
@@ -2619,6 +2661,75 @@ mod share_tests {
             "standalone Add to playlist menu must open ContextTarget::AddTo, got {:?}",
             app.actions
         );
+        app.plugins.stop_luna();
+        app.backend.shutdown();
+    }
+
+    /// The same song's menu opened from another place while its first one is
+    /// open (its row, then the queue's): plugins are told of it like of any
+    /// other. What they had put in the first one went with it, and they were
+    /// not asked again.
+    #[test]
+    fn the_same_songs_menu_in_another_place_is_told_to_plugins() {
+        let mut app = test_app("same-song-luna");
+        app.settings.plugins.luna_enabled = true;
+        app.plugins.start_luna(app.dirs.config.clone());
+        let item = PlayableItem::Track(
+            Track {
+                id: Some("777".into()),
+                uri: "tidal:track:777".into(),
+                name: "Track".into(),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut told = Vec::new();
+        for x in [30.0, 700.0] {
+            let at = pos2(x, 30.0);
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for events in [
+                vec![egui::Event::PointerMoved(at)],
+                vec![press(true)],
+                vec![press(false)],
+                Vec::new(),
+                Vec::new(),
+            ] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        for x in [10.0, 680.0] {
+                            let row = ui.allocate_rect(
+                                Rect::from_min_size(pos2(x, 10.0), vec2(60.0, 60.0)),
+                                egui::Sense::click(),
+                            );
+                            widgets::show_context_menu(&row, None, app.palette, |ui| {
+                                item_menu(ui, &mut app, &item, None, None);
+                            });
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+                for action in app.actions.drain(..) {
+                    if let Action::OpenLunaMenu(target) = action {
+                        app.luna_menu = Some((target.clone(), 0));
+                        told.push(target);
+                    }
+                }
+            }
+        }
+        let song = ContextTarget::Tracks(vec!["777".into()]);
+        assert_eq!(told, [song.clone(), song]);
         app.plugins.stop_luna();
         app.backend.shutdown();
     }

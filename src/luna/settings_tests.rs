@@ -198,15 +198,19 @@ fn send(luna: &Luna, title: &str, v: SettingValue) {
 }
 
 fn until(luna: &Luna, mut cond: impl FnMut(&[String]) -> bool) -> Vec<String> {
-    let mut last = Vec::new();
-    wait_until(luna, 10, |s| {
-        last = plugin(s, "SetTest")
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        luna.sync(Duration::from_secs(10));
+        let now = plugin(&luna.snapshot(), "SetTest")
             .and_then(|p| p.settings.as_ref())
             .map(describe)
             .unwrap_or_default();
-        cond(&last)
-    });
-    last
+        if cond(&now) {
+            return now;
+        }
+        assert!(Instant::now() < end, "the settings stay {now:#?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn stored(dir: &std::path::Path) -> Value {
@@ -771,6 +775,102 @@ export const Settings = () => h(ui.LunaSettings, null,
     assert!(d.iter().any(|l| l.contains("unknown thing text")), "{d:?}");
 }
 
+/// Rows with the same key, and a button without one beside rows with a key
+/// like its place: each control still acts for itself, as on a page.
+#[test]
+fn rows_with_the_same_key_are_each_their_own_control() {
+    let (luna, _dir) = start(
+        r#"
+export const Settings = () => {
+	const [on, setOn] = React.useState([false, false]);
+	const [last, say] = React.useState("none");
+	const flip = (i) => setOn((v) => v.map((x, n) => (n === i ? !x : x)));
+	return h("div", null,
+		on.map((checked, i) => h(ui.LunaSwitchSetting, { key: "same", title: "Switch " + i, checked, onChange: () => flip(i) })),
+		h("button", { onClick: () => say("clear") }, "Clear"),
+		...["a", "b"].map((name, i) => h("button", { key: i + 1, onClick: () => say(name) }, "Row " + name)),
+		h("p", null, "last " + last));
+};
+"#,
+    );
+    send(&luna, "Switch 0", SettingValue::Bool(true));
+    until(&luna, |d| {
+        d.contains(&"switch:Switch 0=true".to_string())
+            && d.contains(&"switch:Switch 1=false".to_string())
+    });
+    send(&luna, "Clear", SettingValue::Click);
+    until(&luna, |d| d.iter().any(|l| l.contains("last clear")));
+}
+
+/// `placeholder={30}` is words as well: the field stays a field.
+#[test]
+fn a_number_as_placeholder_or_title_keeps_the_field() {
+    let (luna, _dir) = start(
+        r#"
+export const Settings = () => h("div", null,
+	h("input", { type: "number", title: 5, placeholder: 30, defaultValue: 7 }),
+	h(ui.LunaTextSetting, { title: "Limit", placeholder: 100, defaultValue: "x" }));
+"#,
+    );
+    let d = describe(&tree(&luna));
+    assert_eq!(d, vec!["number:5=7", "text:Limit=x"], "{d:?}");
+}
+
+/// Words that are not an element's children: HTML put in as it is, a label
+/// that is an element, and what MUI's parts take as `title` or `primary`.
+#[test]
+fn words_that_are_not_children_reach_the_panel() {
+    let (luna, _dir) = start(
+        r#"
+const html = (__html) => ({ dangerouslySetInnerHTML: { __html } });
+export const Settings = () => h("div", null,
+	h("p", html("<b>Bold</b> &amp; plain<style>.a {}</style>")),
+	h("button", { onClick() {}, ...html("<i>Go</i>") }),
+	h(mui.TextField, { label: h("span", null, "API ", h("b", null, "key")), defaultValue: "x" }),
+	h(mui.CardHeader, { title: "Sync", subheader: "Every hour", action: h("button", { onClick() {} }, "Now") }),
+	h(mui.List, null,
+		h(mui.ListItem, { secondaryAction: h("button", { onClick() {} }, "Remove") },
+			h(mui.ListItemText, { primary: "One", secondary: "first" }))),
+	h(mui.Alert, { action: h("button", { onClick() {} }, "Undo") }, "Gone"));
+"#,
+    );
+    let d = describe(&tree(&luna));
+    assert_eq!(
+        d,
+        vec![
+            "text:Bold & plain",
+            "button:Go",
+            "text:API key=x",
+            "text:Sync",
+            "text:Every hour",
+            "button:Now",
+            "text:One",
+            "text:first",
+            "button:Remove",
+            "text:Gone",
+            "button:Undo",
+        ],
+        "{d:?}"
+    );
+}
+
+/// A field's helper text is shown under what the setting itself says.
+#[test]
+fn a_helper_text_goes_with_the_description() {
+    let (luna, _dir) = start(
+        r#"
+export const Settings = () => h(ui.LunaTextSetting, { title: "Cover", desc: "Its address", helperText: "Enter an http(s) link", value: "x" });
+"#,
+    );
+    let mut desc = None;
+    tree(&luna).walk(&mut |n| {
+        if let SettingsNode::Text { meta, .. } = n {
+            desc = meta.desc.clone();
+        }
+    });
+    assert_eq!(desc.as_deref(), Some("Its address\nEnter an http(s) link"));
+}
+
 #[test]
 fn settings_survive_a_restart_and_a_plugin_update() {
     let body = r#"
@@ -993,4 +1093,163 @@ export const Settings = () => {
     luna.settings_input("SetTest", &id, SettingValue::Json(json!("flat")));
     let d = until(&luna, |d| d.contains(&"text:Picked=flat".to_string()));
     assert!(d.contains(&"text:Picked=flat".to_string()), "{d:?}");
+}
+
+/// A plugin hears of its text field what it hears in TidaLuna: each edit as
+/// it is made, Enter (TiDLoad adds the link then, tidal-remote the device)
+/// and that it was left. What it makes of the text comes back, and the field
+/// stays the same one when a row comes in above it. It heard of the text
+/// only once the field was left, and of no key.
+#[test]
+fn a_text_field_is_heard_as_the_user_is_in_it() {
+    let (luna, _dir) = start(
+        r#"
+export const Settings = () => {
+	const [name, setName] = React.useState("");
+	const [added, setAdded] = React.useState([]);
+	const [log, setLog] = React.useState("");
+	const note = (e) => setLog((l) => `${l} ${e.type}${e.key ? `:${e.key}` : ""}`);
+	return h("div", null,
+		added.map((n) => h("p", { key: n }, `Added ${n}`)),
+		h("input", {
+			"aria-label": "Device",
+			value: name,
+			onFocus: note,
+			onBlur: note,
+			onChange: (e) => {
+				note(e);
+				setName(e.target.value.toUpperCase());
+			},
+			onKeyDown: (e) => {
+				note(e);
+				if (e.key !== "Enter") return;
+				setAdded([...added, name]);
+				setName("");
+			},
+		}),
+		h("p", null, `Heard${log}`));
+};
+"#,
+    );
+    let id = id_of(&tree(&luna), "Device");
+    let field = || {
+        let mut at = None;
+        tree(&luna).walk(&mut |n| {
+            if let SettingsNode::Text {
+                id, value, heard, ..
+            } = n
+            {
+                at = Some((id.clone(), value.clone(), *heard));
+            }
+        });
+        at.expect("the field")
+    };
+    let did = |input| luna.settings_input("SetTest", &id, SettingValue::Field(input));
+    let typed = |text: &str, edit| FieldInput::Typed {
+        text: text.into(),
+        edit,
+    };
+    did(typed("a", 4));
+    until(&luna, |d| d.contains(&"text:Device=A".to_string()));
+    assert_eq!(field(), (id.clone(), "A".into(), 4));
+    did(typed("Ab", 9));
+    did(FieldInput::Key("Enter".into()));
+    until(&luna, |d| d.contains(&"text:Added AB".to_string()));
+    assert_eq!(field(), (id.clone(), String::new(), 9));
+    did(FieldInput::Left);
+    let d = until(&luna, |d| d.iter().any(|l| l.contains("blur")));
+    let heard = "text:Heard focus change change keydown:Enter blur";
+    assert!(d.contains(&heard.to_string()), "{d:?}");
+}
+
+/// A panel's elements are elements to the plugin that made them: a `ref`
+/// holds one, and an event's target is asked for its row or measured. The
+/// refs stayed empty and the targets had only a value.
+#[test]
+fn a_panels_refs_and_event_targets_are_elements() {
+    let (luna, _dir) = start(
+        r#"
+export const Settings = () => {
+	const own = React.useRef(null);
+	const field = React.useRef(null);
+	const [said, say] = React.useState("");
+	const press = (e) => {
+		e.preventDefault();
+		field.current.value = "set";
+		say([
+			e.target === own.current,
+			e.currentTarget.closest(".row").dataset.id,
+			e.target.closest(".row").querySelector("input") === field.current,
+			own.current.tagName,
+			typeof own.current.getBoundingClientRect().width,
+			e.nativeEvent instanceof MouseEvent,
+			field.current.value,
+		].join());
+	};
+	return h("div", null,
+		h("div", { className: "row", "data-id": "7" },
+			h("input", { ref: field, defaultValue: "first", "aria-label": "Name" }),
+			h("button", { ref: own, onClick: press }, "Press")),
+		h("p", null, `Said ${said}`));
+};
+"#,
+    );
+    let mut button = None;
+    tree(&luna).walk(&mut |n| {
+        if let SettingsNode::Button { id, .. } = n {
+            button = Some(id.clone());
+        }
+    });
+    luna.settings_input("SetTest", &button.expect("the button"), SettingValue::Click);
+    until(&luna, |d| {
+        d.contains(&"text:Said true,7,true,BUTTON,number,true,set".to_string())
+    });
+}
+
+/// Drawing a panel does not count as changing the app's page, nor does what a
+/// plugin does with the panel's own elements: the page is listed among what a
+/// plugin does only once its own code touches it.
+#[test]
+fn a_panel_alone_does_not_use_the_page() {
+    let (luna, _dir) = start(
+        r#"
+export const Settings = () => {
+	const [on, setOn] = React.useState(false);
+	const box = React.useRef(null);
+	React.useEffect(() => {
+		const el = box.current;
+		el.getBoundingClientRect();
+		el.classList.toggle("on", on);
+		el.style.opacity = on ? "1" : ".5";
+		el.querySelector("p").title = "state";
+		el.onscroll = () => {};
+		const seen = new ResizeObserver(() => {});
+		seen.observe(el);
+		return () => seen.disconnect();
+	}, [on]);
+	return h("div", { ref: box },
+		h("button", { onClick: () => setOn(!on) }, "Turn"),
+		h("p", null, on ? "It is on" : "It is off"),
+		h("button", { onClick: () => document.body.appendChild(document.createElement("i")) }, "Mark"));
+};
+"#,
+    );
+    let buttons = || {
+        let mut ids = Vec::new();
+        tree(&luna).walk(&mut |n| {
+            if let SettingsNode::Button { id, .. } = n {
+                ids.push(id.clone());
+            }
+        });
+        ids
+    };
+    let uses = || plugin(&luna.snapshot(), "SetTest").unwrap().uses_dom;
+    let press = |i: usize| luna.settings_input("SetTest", &buttons()[i], SettingValue::Click);
+    press(0);
+    until(&luna, |d| d.contains(&"text:It is on".to_string()));
+    luna.sync(std::time::Duration::from_secs(5));
+    let logs = plugin(&luna.snapshot(), "SetTest").unwrap().logs.clone();
+    assert!(!uses(), "only its own panel: {logs:#?}");
+    press(1);
+    wait_until(&luna, 15, |s| plugin(s, "SetTest").unwrap().uses_dom);
 }

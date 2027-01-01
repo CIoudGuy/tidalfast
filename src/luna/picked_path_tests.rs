@@ -103,6 +103,7 @@ const answer = async (f) => {
 	}
 };
 module.exports = {
+	sizes: (files) => Promise.all(files.map((f) => answer(async () => (await fs.stat(f)).size))),
 	pickFolder: async () => (await lib.showOpenDialog({ properties: ["openDirectory", "createDirectory"] })).filePaths[0] ?? null,
 	pickFile: async (name) => {
 		const r = await lib.showSaveDialog({ defaultPath: name, filters: [{ name: "", extensions: [name] }] });
@@ -197,7 +198,9 @@ say({{ dir, picked: await fsn("useFolder", dir), other: await fsn("useFolder", o
     let picked = &note["picked"];
     assert_eq!(picked["access"], json!("ok"), "{note}");
     assert_eq!(picked["stat"], json!(true), "{note}");
-    assert_eq!(picked["mkdir"], json!("ok"), "{note}");
+    // The first folder it made, as Node answers.
+    let made = json!(out.join("Artist").to_string_lossy());
+    assert_eq!(picked["mkdir"], made, "{note}");
     assert_eq!(picked["write"], json!("ok"), "{note}");
     assert_eq!(picked["exists"], json!(true), "{note}");
     assert_eq!(picked["read"], json!("la la"), "{note}");
@@ -283,7 +286,7 @@ const file = await fsn("pickFile", "Artist - Album - Song.flac");
 const used = await fsn("useFile", file);
 const item = await lib.MediaItem.fromId(5);
 const saved = await item.download(file, "LOSSLESS").then(() => "ok", (e) => String(e?.message ?? e));
-say({ file, used, saved });
+say({ file, used, saved, after: await fsn("sizes", [file, file.replace(/flac$/, "wav")]) });
 "#,
     );
     let end = Instant::now() + Duration::from_secs(30);
@@ -303,6 +306,11 @@ say({ file, used, saved });
         std::fs::read(chosen.join("Artist - Album - Song.wav")).unwrap(),
         MADE_UP_AUDIO,
         "the song is saved where the user chose, with its own extension"
+    );
+    assert_eq!(
+        note["after"],
+        json!([MADE_UP_AUDIO.len(), MADE_UP_AUDIO.len()]),
+        "the plugin opens the song by either name: {note}"
     );
     assert_eq!(note["file"], json!(file.to_string_lossy()), "{note}");
     let used = &note["used"];

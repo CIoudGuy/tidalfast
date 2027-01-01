@@ -3,7 +3,9 @@
 use egui::Color32;
 
 use super::background::extract_background_layers;
+use super::looks::{Finder, Looks};
 use super::parse::parse_pass;
+use super::parts::weighed;
 use super::{import_css, prepare_stylesheet};
 use crate::native_theme::resolve::{contrast_ratio, relative_luminance};
 use crate::native_theme::schema::{
@@ -43,7 +45,8 @@ body, #main { background: var(--tui-main); color: var(--tui-highlight); font-fam
     assert_eq!(v.palette.window, Some(Color32::from_rgb(0, 0, 0)));
     assert_eq!(v.palette.accent, Some(Color32::from_rgb(0x15, 0xcf, 0xa0)));
     assert_eq!(v.corners, CornerStyle::Sharp);
-    assert_eq!(v.font, FontStyle::Monospace);
+    assert_eq!(v.font, FontStyle::Custom);
+    assert_eq!(v.font_family.as_deref(), Some("JetBrains Mono, monospace"));
     assert_eq!(v.player_bar, PlayerBarStyle::Docked);
     assert_eq!(v.regions.player_bar.blur_px, 0.0);
     assert!(matches!(v.border, BorderStyle::Crisp));
@@ -402,13 +405,16 @@ fn multilayer_bg_per_layer_vars_16_layer_cap_and_wide_star_spacing() {
     background-size: 100% 100%, 450px 240px, 350px 350px, 380px 600px, 560px 400px, 410px 320px, 100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100% !important;
 }
 "#;
-    let pass = parse_pass(css, false);
+    let pass = parse_pass(css, false, &mut Finder::default());
     let mut vars = std::collections::BTreeMap::new();
     vars.insert("--bg1".into(), "12, 12, 20".into());
     vars.insert("--bg2".into(), "18, 18, 30".into());
     vars.insert("--bg3".into(), "4, 4, 10".into());
     vars.insert("--star1".into(), "60%".into());
     let mut warnings = Vec::new();
+    let looks = Looks::new(&pass.matched, &vars, &pass.properties, false);
+    let pass = weighed(&pass, &looks);
+    let vars = super::extract::Vars::new(vars);
     let (_, raw_layers, _, _) = extract_background_layers(&pass, &vars, false, &mut warnings);
     assert_eq!(raw_layers.len(), 12);
     assert!(raw_layers.iter().any(|l| matches!(
@@ -569,6 +575,7 @@ fn ancestor_universal_and_transient_state_selectors_do_not_pollute() {
 div[class^="_bar_"] > div[class^="_title_"] * { color: rgb(126, 255, 154) !important; }
 [class*="settings"] * { --wave-color-solid-base-fill: #ff00ff !important; }
 ._player_8c80ae6 { background-color: #161822; }
+._player_8c80ae6::before, ._player_8c80ae6::after { display: none; }
 ._player_8c80ae6.nowPlayingVisible { background-color: #ff00aa !important; }
 [class="_rowContainer_ebb4cfc _selected_8f556cc"] [data-wave-color="textDefault"] { color: #050505 !important; }
 "#;
@@ -594,6 +601,7 @@ body { background-color: #0e1018; color: #f2f4fa; }
 [class*="_progressBar_"] { backdrop-filter: blur(22px); }
 [class^="_contentArea_"] > [class^="_header_"] { backdrop-filter: blur(14px); background-color: rgba(18, 20, 32, 0.5); }
 [class*="playQueueWrapper"] { backdrop-filter: blur(10px); background-color: rgba(18, 22, 34, 0.6); }
+#playQueueSidebar { backdrop-filter: none; }
 [data-test="grid-item"] { background-color: rgba(30, 34, 48, 0.7); backdrop-filter: blur(8px) brightness(1.6); }
 ._card_81a423e { background-color: #ff22cc !important; }
 [class*="contextMenu"][role="menu"] { background-color: #d4d3d8; backdrop-filter: blur(9px); }
@@ -843,9 +851,11 @@ body {{
         other => panic!("expected Layered dots + linear, got {other:?}"),
     }
     assert!(v.override_now_playing_bg);
+    // TIDAL's own darkening lies over the theme's gradient.
     assert!(matches!(
-        v.now_playing_bg,
-        Some(BackgroundSpec::LinearGradient { .. })
+        &v.now_playing_bg,
+        Some(BackgroundSpec::Layered { layers, .. })
+            if matches!(layers.first(), Some(BackgroundLayer::Linear { .. }))
     ));
 
     let hide_np = r#"

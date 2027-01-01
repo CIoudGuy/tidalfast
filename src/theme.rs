@@ -144,18 +144,21 @@ impl Palette {
     /// and deep teal switch to bright high-contrast shades so they remain
     /// legible over the black scrim.
     pub fn on_cover(&self, color: Color32) -> Color32 {
-        if color == self.text {
+        let light = Palette::light();
+        let ink = if color == self.text {
             Color32::WHITE
-        } else if !self.dark && !self.themed {
-            if color == self.warning {
-                Palette::dark().warning
-            } else if color == self.accent {
-                Palette::dark().accent
-            } else {
-                color
-            }
+        } else if !self.dark && color == light.warning {
+            Palette::dark().warning
+        } else if !self.dark && color == light.accent {
+            Palette::dark().accent
         } else {
             color
+        };
+        // An accent chosen for a light page can be too dark for the scrim.
+        if crate::native_theme::contrast_ratio(ink, Color32::from_gray(64)) < 2.0 {
+            Color32::WHITE
+        } else {
+            ink
         }
     }
 
@@ -271,6 +274,19 @@ impl Palette {
     pub fn menu_secondary(&self) -> Color32 {
         if self.unstyled_dark_menu() {
             Color32::from_rgb(0xaf, 0xaf, 0xb6)
+        } else {
+            self.secondary
+        }
+    }
+
+    /// The second line on cards, search hits and settings: TIDAL's #afafb6,
+    /// a little brighter than [`Self::secondary`], or a theme's own colour.
+    pub fn second_line(&self) -> Color32 {
+        if self.tidal_dark() && self.secondary == Self::dark().secondary {
+            Color32::from_rgb(0xaf, 0xaf, 0xb6)
+        } else if self.tidal_dark() && self.secondary == Color32::from_white_alpha(0x8c) {
+            // The same over a plugin's picture, which shows through it.
+            Color32::from_white_alpha(0xaf)
         } else {
             self.secondary
         }
@@ -495,8 +511,43 @@ pub fn apply_local(ui: &mut egui::Ui, palette: &Palette) {
     apply_to_style(ui.style_mut(), palette);
 }
 
+/// The colours alone, for a part of the window whose words are not the
+/// page's.
+pub fn apply_colors(ui: &mut egui::Ui, palette: &Palette) {
+    apply_to_visuals(&mut ui.style_mut().visuals, palette);
+}
+
 fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
-    let visuals = &mut style.visuals;
+    apply_to_visuals(&mut style.visuals, palette);
+
+    use egui::FontFamily::{Monospace, Proportional};
+    use egui::{FontId, TextStyle};
+    let ui_family = if monospace_override() {
+        Monospace
+    } else {
+        Proportional
+    };
+    style.text_styles = [
+        (TextStyle::Small, FontId::new(11.5, ui_family.clone())),
+        (TextStyle::Body, FontId::new(14.0, ui_family.clone())),
+        (TextStyle::Button, FontId::new(14.0, ui_family.clone())),
+        (TextStyle::Heading, FontId::new(22.0, ui_family)),
+        (TextStyle::Monospace, FontId::new(13.0, Monospace)),
+    ]
+    .into();
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.spacing.interact_size = Vec2::new(40.0, 28.0);
+    style.spacing.menu_margin = egui::Margin::same(6);
+    style.spacing.window_margin = egui::Margin::same(16);
+    style.spacing.scroll = default_scroll_style();
+    style.interaction.selectable_labels = false;
+    style.interaction.tooltip_delay = 0.4;
+    style.animation_time = crate::motion::ANIMATION_TIME;
+    style.url_in_tooltip = false;
+}
+
+fn apply_to_visuals(visuals: &mut egui::Visuals, palette: &Palette) {
     *visuals = if palette.dark {
         egui::Visuals::dark()
     } else {
@@ -570,32 +621,6 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
     visuals.striped = false;
     visuals.slider_trailing_fill = true;
     visuals.handle_shape = egui::style::HandleShape::Circle;
-
-    use egui::FontFamily::{Monospace, Proportional};
-    use egui::{FontId, TextStyle};
-    let ui_family = if monospace_override() {
-        Monospace
-    } else {
-        Proportional
-    };
-    style.text_styles = [
-        (TextStyle::Small, FontId::new(11.5, ui_family.clone())),
-        (TextStyle::Body, FontId::new(14.0, ui_family.clone())),
-        (TextStyle::Button, FontId::new(14.0, ui_family.clone())),
-        (TextStyle::Heading, FontId::new(22.0, ui_family)),
-        (TextStyle::Monospace, FontId::new(13.0, Monospace)),
-    ]
-    .into();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(12.0, 6.0);
-    style.spacing.interact_size = Vec2::new(40.0, 28.0);
-    style.spacing.menu_margin = egui::Margin::same(6);
-    style.spacing.window_margin = egui::Margin::same(16);
-    style.spacing.scroll = default_scroll_style();
-    style.interaction.selectable_labels = false;
-    style.interaction.tooltip_delay = 0.4;
-    style.animation_time = crate::motion::ANIMATION_TIME;
-    style.url_in_tooltip = false;
 }
 
 /// Tidalfast's native floating scrollbar look before any Luna CSS theme
@@ -1061,6 +1086,19 @@ pub fn player_icon_button(
     )
 }
 
+/// A [`player_icon_button`] called `name`, whose tooltip is the caller's.
+pub fn player_icon(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    size: f32,
+    color: Color32,
+    hover: Color32,
+    name: &str,
+) -> Response {
+    let grows = crate::motion::tidal::HOVER_SCALE;
+    named_icon_button(ui, icon, size, color, hover, name, grows)
+}
+
 fn icon_button_scaled(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -1070,11 +1108,27 @@ fn icon_button_scaled(
     tooltip: &str,
     hover_scale: f32,
 ) -> Response {
+    let response = named_icon_button(ui, icon, size, color, hover, tooltip, hover_scale);
+    if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    }
+}
+
+fn named_icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    size: f32,
+    color: Color32,
+    hover: Color32,
+    name: &str,
+    hover_scale: f32,
+) -> Response {
     let edge = size + ICON_BUTTON_PAD;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(edge), Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
     if ui.is_rect_visible(rect) {
         // TIDAL: `color .15s`, and `scale(.9)` while pressed (`transform .15s`).
         let tint = crate::motion::color(
@@ -1094,11 +1148,7 @@ fn icon_button_scaled(
         paint_icon(ui, icon, rect, size * scale, tint);
     }
     focus_ring(ui, &response);
-    if tooltip.is_empty() {
-        response
-    } else {
-        response.on_hover_text(tooltip)
-    }
+    response
 }
 
 /// Horizontal offset that optically centers play triangles.
@@ -1661,6 +1711,29 @@ pub fn subtle(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
 mod tests {
     use super::*;
 
+    /// The playing song's bars are drawn over its darkened cover in the
+    /// accent, which a light theme picks for its light page: the darkest
+    /// could hardly be seen there.
+    #[test]
+    fn a_light_themes_accent_shows_over_a_darkened_cover() {
+        use crate::native_theme::{ThemeMode, contrast_ratio, presets, resolve};
+        let mut faint = Vec::new();
+        for theme in presets::all() {
+            if theme.mode == ThemeMode::Dark || theme.light.is_none() {
+                continue;
+            }
+            let Some(look) = resolve(theme, false, 1) else {
+                continue;
+            };
+            let ink = look.palette.on_cover(look.palette.accent);
+            let seen = contrast_ratio(ink, Color32::from_gray(64));
+            if seen < 2.0 {
+                faint.push(format!("{}: {seen:.2} {ink:?}", theme.name));
+            }
+        }
+        assert!(faint.is_empty(), "{faint:?}");
+    }
+
     /// Section labels are TIDAL's white at 30 %: the same grey on the black
     /// sidebar, and lighter over a panel a plugin tints (CoverTheme's 30 %
     /// grey over its cover gradient), where an opaque grey disappeared.
@@ -1959,10 +2032,10 @@ mod tests {
         output.textures_delta.clear();
     }
 
-    /// The monochrome emoji face follows Hanken (and the system's symbol face
-    /// when present, so text symbols like `▶` and `⬇` stay crisp symbols
-    /// instead of boxed emoji) at every weight and in monospace, ahead of
-    /// egui's own emoji pair.
+    /// The monochrome emoji face follows Hanken, its Inter companion (for Greek
+    /// and Cyrillic at each weight), and the system's symbol face when present
+    /// (so text symbols like `▶` and `⬇` stay crisp symbols instead of boxed
+    /// emoji) at every weight and in monospace, ahead of egui's own emoji pair.
     #[test]
     fn the_emoji_face_follows_hanken_everywhere() {
         let ctx = egui::Context::default();
@@ -1971,27 +2044,35 @@ mod tests {
             .textures_delta
             .clear();
         let fonts = ctx.fonts(|fonts| fonts.definitions().clone());
-        let after_symbols = |family: &[String]| -> usize {
+        let emoji_index = |family: &[String]| -> usize {
+            let mut idx = 1;
+            if family.get(idx).is_some_and(|k| k.ends_with("-companion")) {
+                idx += 1;
+            }
             if family
-                .get(1)
+                .get(idx)
                 .is_some_and(|k| k.starts_with("luna-symbols:"))
             {
-                2
-            } else {
-                1
+                idx += 1;
             }
+            idx
         };
         for weight in fastframe_fonts::Weight::ALL {
             let family = &fonts.families[&weight.family()];
             assert_eq!(family[0], weight.name(), "{weight:?}");
             assert_eq!(
-                family[after_symbols(family)],
+                family[1],
+                crate::fonts::companion_key(weight),
+                "{weight:?}: {family:?}"
+            );
+            assert_eq!(
+                family[emoji_index(family)],
                 "noto_emoji",
                 "{weight:?}: {family:?}"
             );
         }
         let mono = &fonts.families[&egui::FontFamily::Monospace];
-        assert_eq!(mono[after_symbols(mono)], "noto_emoji", "{mono:?}");
+        assert_eq!(mono[emoji_index(mono)], "noto_emoji", "{mono:?}");
     }
 
     /// A plugin's family falls back to the system's symbol face before the

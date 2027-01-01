@@ -66,6 +66,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     ui.add_space(36.0);
     let needle = filter.trim().to_lowercase();
     let order_id = egui::Id::new(("collection-order", Page::Videos.encode()));
+    let revision = app.library.videos.revision;
     let list = &app.library.videos.items;
     let key = {
         use std::hash::{Hash, Hasher};
@@ -73,6 +74,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         (
             sort,
             &needle,
+            revision,
             list.len(),
             list.first().map(|v| v.id.as_str()),
             list.last().map(|v| v.id.as_str()),
@@ -80,13 +82,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             .hash(&mut hasher);
         hasher.finish()
     };
-    let visible = page_options::cached(ui, order_id, key, || {
-        page_options::video_view(list, &needle, sort).into()
+    // The copies are kept with the order: the grid lays out only what is in
+    // sight, and copying every favourite each frame cost more than that.
+    let videos = page_options::cached(ui, order_id, key, || {
+        page_options::video_view(list, &needle, sort)
+            .into_iter()
+            .map(|index| list[index].clone())
+            .collect()
     });
-    let videos: Vec<Video> = visible
-        .iter()
-        .map(|&index| app.library.videos.items[index].clone())
-        .collect();
     let from = PlayingFrom {
         name: title.into_owned(),
         page: Some(Page::Videos),
@@ -432,11 +435,7 @@ fn card(
         } else {
             ui.painter().galley(t_rect.min, title, palette.text);
         }
-        let secondary = if palette.dark {
-            Color32::from_rgb(0xaf, 0xaf, 0xb6)
-        } else {
-            palette.secondary
-        };
+        let secondary = palette.second_line();
         let a_rect = artist_rect(rect, thumb);
         if !video.artists.is_empty() {
             let mut artist_ui = ui.new_child(
@@ -494,7 +493,7 @@ fn card(
             .frame(widgets::menu_frame(&palette))
             .show(|ui| menu(ui, app, video, list));
     }
-    egui::Popup::context_menu(&response)
+    widgets::context_popup(&response)
         .frame(widgets::menu_frame(&palette))
         .show(|ui| menu(ui, app, video, list));
 }
@@ -688,6 +687,82 @@ mod tests {
     #[test]
     fn the_videos_page_round_trips_through_its_saved_form() {
         assert_eq!(Page::decode(&Page::Videos.encode()), Some(Page::Videos));
+    }
+
+    /// The page used to copy every favourite on each frame, for the few in
+    /// sight. A change of the list still shows at once.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn a_videos_frame_does_not_copy_the_videos_out_of_sight() {
+        let run = |count: usize| {
+            let root = crate::paths::unique_test_dir("videos-frame-cost");
+            let ctx = egui::Context::default();
+            let mut app = App::new(
+                &crate::backend::Waker::default(),
+                crate::paths::AppDirs {
+                    config: root.join("config"),
+                    state: root.join("state"),
+                    cache: root.join("cache"),
+                },
+                crate::settings::Settings::default(),
+                crate::app::AppOptions {
+                    media_controls: false,
+                    restore_sign_in: false,
+                    tray: false,
+                },
+            );
+            app.attach(&ctx);
+            crate::demo::populate(&mut app);
+            app.remote = None;
+            app.reveal_theme_changes = false;
+            app.library.videos.items = (0..count)
+                .map(|index| Video {
+                    id: index.to_string(),
+                    name: format!("Video {index}"),
+                    artist: "Somebody".into(),
+                    ..Video::default()
+                })
+                .collect();
+            app.library.videos.loaded_once = true;
+            app.library.videos.next_offset = None;
+            app.open(Page::Videos);
+            let frame = |app: &mut App| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    app.background_frame(ui.ctx());
+                    app.frame_ui(ui);
+                });
+                out.textures_delta.clear();
+                out.shapes
+            };
+            for _ in 0..10 {
+                frame(&mut app);
+            }
+            let allocations = (0..5)
+                .map(|_| {
+                    let before = crate::bench::thread_allocations();
+                    frame(&mut app);
+                    crate::bench::thread_allocations() - before
+                })
+                .min()
+                .unwrap();
+
+            app.library.videos.items[1].name = "Renamed".into();
+            app.library.videos.revision += 1;
+            frame(&mut app);
+            assert!(frame(&mut app).iter().any(|clipped| matches!(
+                &clipped.shape,
+                egui::Shape::Text(text) if text.galley.text().contains("Renamed")
+            )));
+            app.backend.shutdown();
+            let _ = std::fs::remove_dir_all(&root);
+            allocations
+        };
+        let (few, many) = (run(60), run(1060));
+        assert!(many < few + 500, "{few} allocations, then {many}");
     }
 
     #[test]

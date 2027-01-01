@@ -1,5 +1,5 @@
 use super::*;
-use crate::luna::{InstallOutcome, SelectOption};
+use crate::luna::{FieldInput, InstallOutcome, SelectOption};
 use egui::accesskit::{Action as AkAction, ActionRequest, NodeId, Role, TreeId, TreeUpdate};
 use serde_json::json;
 
@@ -14,7 +14,7 @@ fn tree() -> SettingsNode {
                 id: "displayOnPause".into(),
                 meta: SettingsMeta {
                     title: Some("Display on pause".into()),
-                    desc: Some("Keep the <b>status</b> while paused".into()),
+                    desc: Some("Keep the status while paused".into()),
                     ..SettingsMeta::default()
                 },
                 checked: true,
@@ -41,6 +41,7 @@ fn tree() -> SettingsNode {
                 secure: false,
                 multiline: None,
                 placeholder: None,
+                heard: 0,
             },
             SettingsNode::Select {
                 id: "quality".into(),
@@ -1148,6 +1149,198 @@ fn first_open_triggers_a_store_load_only_when_nothing_is_cached() {
     assert!(!should_load_stores(&snap(vec![cached])));
 }
 
+/// With no network yet as the page was first opened, the stores stayed empty
+/// until the app was started again, and one that failed among others too.
+#[test]
+fn stores_that_failed_are_asked_again() {
+    let mk_store = |url: &str, listed: bool, loading: bool, failed: bool| {
+        let plugins = listed.then(|| store_plugin("A.mjs", false));
+        let mut s = store(url, url, plugins.into_iter().collect());
+        s.loading = loading;
+        s.error = failed.then(|| "offline".into());
+        s
+    };
+    let snap = |version: u64, stores| LunaSnapshot {
+        version,
+        stores,
+        ..LunaSnapshot::default()
+    };
+
+    let mut ver = 1u64;
+    let offline_at = |v| {
+        snap(
+            v,
+            vec![
+                mk_store("https://a.example", false, false, true),
+                mk_store("https://b.example", false, false, true),
+            ],
+        )
+    };
+    let loading_at = |v| {
+        snap(
+            v,
+            vec![
+                mk_store("https://a.example", false, true, false),
+                mk_store("https://b.example", false, true, false),
+            ],
+        )
+    };
+
+    let mut state = StoreRetryState::default();
+    assert_eq!(
+        stores_to_load(&offline_at(ver), &mut state, NOW),
+        StoreLoad::All
+    );
+    // Stale pre-retry frame at the same snapshot version must neither count a
+    // fake failure nor re-dispatch before the runtime publishes `loading`.
+    assert_eq!(
+        stores_to_load(&offline_at(ver), &mut state, NOW),
+        StoreLoad::Nothing
+    );
+    // Stores start loading, then fail 60s later (timeout exceeds 30s wait):
+    // cooldown must measure from completion time, not request start time.
+    ver += 1;
+    assert_eq!(
+        stores_to_load(&loading_at(ver), &mut state, NOW + 30),
+        StoreLoad::Nothing
+    );
+    ver += 1;
+    assert_eq!(
+        stores_to_load(&offline_at(ver), &mut state, NOW + 60),
+        StoreLoad::Later(30)
+    );
+    assert_eq!(
+        stores_to_load(&offline_at(ver), &mut state, NOW + 65),
+        StoreLoad::Later(25)
+    );
+    assert_eq!(
+        stores_to_load(&offline_at(ver), &mut state, NOW + 90),
+        StoreLoad::Again(vec!["https://a.example".into(), "https://b.example".into()])
+    );
+    // Stale pre-retry snapshot right after `Again` must NOT double-count.
+    assert_eq!(
+        stores_to_load(&offline_at(ver), &mut state, NOW + 90),
+        StoreLoad::Nothing
+    );
+
+    // Real sequence (`loading` -> failed at bumped version -> `Again` -> stale
+    // same-version frame) must step backoff cleanly: 60 -> 120 -> 240 -> ... -> 1800s.
+    let mut t = NOW + 90;
+    for expected_wait in [60u64, 120, 240, 480, 960, 1800, 1800] {
+        ver += 1;
+        assert_eq!(
+            stores_to_load(&loading_at(ver), &mut state, t),
+            StoreLoad::Nothing
+        );
+        ver += 1;
+        t += 5;
+        assert_eq!(
+            stores_to_load(&offline_at(ver), &mut state, t),
+            StoreLoad::Later(expected_wait)
+        );
+        t += expected_wait as i64;
+        assert_eq!(
+            stores_to_load(&offline_at(ver), &mut state, t),
+            StoreLoad::Again(vec!["https://a.example".into(), "https://b.example".into()])
+        );
+        assert_eq!(
+            stores_to_load(&offline_at(ver), &mut state, t),
+            StoreLoad::Nothing
+        );
+    }
+
+    // One store among others: it is the store's own trouble, so later (300s).
+    let mut one_ver = 10u64;
+    let one_at = |v| {
+        snap(
+            v,
+            vec![
+                mk_store("https://a.example", true, false, false),
+                mk_store("https://b.example", false, false, true),
+            ],
+        )
+    };
+    let mut one_state = StoreRetryState::default();
+    assert_eq!(
+        stores_to_load(&one_at(one_ver), &mut one_state, NOW),
+        StoreLoad::Later(300)
+    );
+    assert_eq!(
+        stores_to_load(&one_at(one_ver), &mut one_state, NOW + 40),
+        StoreLoad::Later(260)
+    );
+    assert_eq!(
+        stores_to_load(&one_at(one_ver), &mut one_state, NOW + 400),
+        StoreLoad::Again(vec!["https://b.example".into()])
+    );
+
+    // Manual add/reload resets cooldown & backoff and does not fire an
+    // immediate duplicate retry or double-count on the stale snapshot.
+    let manual_time = NOW + 1000;
+    one_state.note_manual_request("https://b.example", one_ver, manual_time);
+    assert_eq!(
+        stores_to_load(&one_at(one_ver), &mut one_state, manual_time),
+        StoreLoad::Nothing
+    );
+    one_ver += 1;
+    let one_loading = snap(
+        one_ver,
+        vec![
+            mk_store("https://a.example", true, false, false),
+            mk_store("https://b.example", false, true, false),
+        ],
+    );
+    assert_eq!(
+        stores_to_load(&one_loading, &mut one_state, manual_time + 1),
+        StoreLoad::Nothing
+    );
+    // Manual request fails 5s later: backoff was reset to 300s from completion.
+    one_ver += 1;
+    assert_eq!(
+        stores_to_load(&one_at(one_ver), &mut one_state, manual_time + 5),
+        StoreLoad::Later(300)
+    );
+
+    // Permanent non-retryable errors (e.g. plain HTTP rejected by
+    // `is_secure_source`) are never auto-retried.
+    let mut insecure = mk_store("http://plain.example", false, false, true);
+    insecure.error = Some(
+        "http://plain.example is not an https:// address; plugins, stores and themes are only installed over HTTPS".into(),
+    );
+    let perm = snap(1, vec![insecure]);
+    let mut perm_state = StoreRetryState::default();
+    assert_eq!(
+        stores_to_load(&perm, &mut perm_state, NOW),
+        StoreLoad::Nothing
+    );
+    assert_eq!(
+        stores_to_load(&perm, &mut perm_state, NOW + 10_000),
+        StoreLoad::Nothing
+    );
+
+    // Nothing to do while one loads, or with every store there.
+    let loading = snap(
+        1,
+        vec![
+            mk_store("https://a.example", false, true, false),
+            mk_store("https://b.example", false, false, true),
+        ],
+    );
+    let mut load_state = StoreRetryState {
+        initialized: true,
+        ..StoreRetryState::default()
+    };
+    assert_eq!(
+        stores_to_load(&loading, &mut load_state, NOW + 400),
+        StoreLoad::Nothing
+    );
+    let fine = snap(2, vec![mk_store("https://a.example", true, false, false)]);
+    assert_eq!(
+        stores_to_load(&fine, &mut load_state, NOW + 4000),
+        StoreLoad::Nothing
+    );
+}
+
 /// Download counts and dates are matched to the plugins the stores list, so
 /// the refresh waits for a store to list some: on the frame the page opens
 /// nothing is loading yet and no store has plugins (7.10.0 refreshed then,
@@ -1294,7 +1487,7 @@ fn installed_plugins_with_a_newer_build_show_an_update_badge_and_update_all() {
         "Update DiscordRPC",
         Role::Button,
     );
-    assert_eq!(out, vec![Do::Install("https://store-a/DiscordRPC".into())]);
+    assert_eq!(out, vec![Do::Update("https://store-a/DiscordRPC".into())]);
     let out = press_with(
         &ctx,
         &dark,
@@ -2534,6 +2727,7 @@ fn an_empty_text_setting_shows_its_box_on_the_card() {
             secure: false,
             multiline: None,
             placeholder: None,
+            heard: 0,
         };
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -2636,6 +2830,7 @@ fn every_setting_row_gets_its_spacing() {
                 secure: false,
                 multiline: None,
                 placeholder: None,
+                heard: 0,
             },
             SettingsNode::Number {
                 id: "d".into(),
@@ -2900,6 +3095,120 @@ fn a_luna_number_steps_by_one_within_its_range() {
     );
     assert!(press(11.0, "Change by +1").is_empty(), "past max");
     assert!(press(1.0, "Change by -1").is_empty(), "under min");
+}
+
+/// `<LunaNumberSetting min={1} max={list.length}>` while the list is empty:
+/// the setting is drawn, and its buttons do nothing.
+#[test]
+fn a_number_with_its_max_under_its_min_is_drawn() {
+    let ctx = context();
+    let node = SettingsNode::Number {
+        id: "first".into(),
+        meta: mui("LunaNumberSetting", "First track", ""),
+        value: 1.0,
+        min: Some(1.0),
+        max: Some(0.0),
+        step: None,
+        slider: None,
+    };
+    let (update, _) = frame(&ctx, &node, vec![]);
+    let plus = find(&update, "First track +1", Role::Button);
+    assert!(frame(&ctx, &node, vec![click(plus)]).1.is_empty());
+}
+
+/// A setting's words are text, as React's are: `<token>` is not a tag.
+#[test]
+fn a_settings_words_keep_what_looks_like_a_tag() {
+    let ctx = context();
+    let words = "Send 'Authorization: Bearer <token>' or '?token=<token>'";
+    let text = |name: &str| SettingsNode::Text {
+        id: name.into(),
+        meta: mui(name, "API token", words),
+        value: String::new(),
+        secure: false,
+        multiline: None,
+        placeholder: None,
+        heard: 0,
+    };
+    let node = SettingsNode::Group {
+        meta: SettingsMeta::default(),
+        children: vec![
+            text("LunaTextSetting"),
+            text(""),
+            SettingsNode::Label {
+                text: words.into(),
+                title: None,
+                desc: Some(words.into()),
+            },
+        ],
+    };
+    let mut shown = texts(&frame(&ctx, &node, vec![]).0);
+    shown.retain(|t| t.contains("Bearer"));
+    assert!(shown.len() >= 4, "{shown:?}");
+    assert!(shown.iter().all(|t| t.contains(words)), "{shown:?}");
+}
+
+/// MUI's `TextField` keeps its label beside a placeholder and shows its
+/// helper text, as a line, a text area and a list (`select`).
+#[test]
+fn a_mui_field_shows_its_label_and_helper_text() {
+    let ctx = context();
+    let palette = Palette::dark();
+    let text = |multiline| SettingsNode::Text {
+        id: "server".into(),
+        meta: mui("TextField", "Server", "Only https"),
+        value: String::new(),
+        secure: false,
+        multiline,
+        placeholder: Some("https://example.com".into()),
+        heard: 0,
+    };
+    let list = SettingsNode::Select {
+        id: "server".into(),
+        meta: mui("TextField", "Server", "Only https"),
+        value: json!("a"),
+        options: vec![SelectOption {
+            value: json!("a"),
+            label: "First".into(),
+            disabled: None,
+        }],
+        multiple: None,
+        display_empty: None,
+    };
+    for node in [text(None), text(Some(true)), list] {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    settings_tree(
+                        ui,
+                        &palette,
+                        Locale::default(),
+                        "Test",
+                        &node,
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                    );
+                });
+            },
+        );
+        output.textures_delta.clear();
+        for words in ["Server", "Only https"] {
+            assert!(
+                output.shapes.iter().any(|c| matches!(
+                    &c.shape,
+                    egui::Shape::Text(t) if t.galley.text() == words
+                )),
+                "{words:?} is not drawn for {node:?}"
+            );
+        }
+    }
 }
 
 /// TidaLuna's rows: switches, buttons, and selects right-align cleanly at the
@@ -3338,6 +3647,7 @@ fn plugin_settings_drawer_opens_switches_views_and_closes_on_escape_and_x() {
     p.has_settings = true;
     p.settings = Some(tree());
     p.permissions = vec![crate::luna::Permission::RunPrograms];
+    p.programs = vec!["/usr/bin/discord".into()];
     p.logs = vec![crate::luna::LogLine {
         at: std::time::SystemTime::now(),
         level: LogLevel::Info,
@@ -4379,4 +4689,654 @@ fn wave18a_permissions_drawer_shows_once_grants_and_denied_programs_and_writes()
         drawer::draw_permissions_view(ui, &dark, Locale::default(), &p, &snap, &mut out);
     });
     assert_eq!(out, vec![Do::ClearDenied(p.name.clone())]);
+}
+
+/// The user types in a plugin's text setting: the plugin is told of each edit
+/// and of Enter as they come, and that the field was left. The field shows
+/// what was typed until the plugin has heard of it, then what the plugin made
+/// of it, and keeps the focus on Enter.
+#[test]
+fn a_text_setting_goes_to_the_plugin_as_it_is_typed() {
+    // A plain `<input>`, and Luna's own.
+    for mui in [None, Some("LunaTextSetting".to_owned())] {
+        let ctx = context();
+        let node = |value: &str, heard| SettingsNode::Text {
+            id: "field1".into(),
+            meta: SettingsMeta {
+                title: Some("Device".into()),
+                mui: mui.clone(),
+                ..SettingsMeta::default()
+            },
+            value: value.into(),
+            secure: false,
+            multiline: None,
+            placeholder: None,
+            heard,
+        };
+        let field = |update: &TreeUpdate| {
+            let id = find(update, "Device", Role::TextInput);
+            let of = update.nodes.iter().find(|(i, _)| *i == id);
+            of.expect("the field").1.clone()
+        };
+        let shown = |update: &TreeUpdate| field(update).value().unwrap_or_default().to_owned();
+        let (update, _) = frame(&ctx, &node("", 0), Vec::new());
+        let at = field(&update).bounds().expect("its box");
+        let at = egui::pos2(
+            ((at.x0 + at.x1) / 2.0) as f32,
+            ((at.y0 + at.y1) / 2.0) as f32,
+        );
+        let click = |at| {
+            [true, false].map(|pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            })
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let text = |t: &str| vec![egui::Event::Text(t.into())];
+        frame(&ctx, &node("", 0), vec![egui::Event::PointerMoved(at)]);
+        let (_, did) = frame(&ctx, &node("", 0), click(at).to_vec());
+        assert_eq!(did, []);
+        let (_, did) = frame(&ctx, &node("", 0), text("a"));
+        let [(_, SettingValue::Field(FieldInput::Typed { text: t, edit }))] = &did[..] else {
+            panic!("the edit: {did:?}");
+        };
+        assert_eq!(t, "a");
+        let first = *edit;
+        // The plugin has not heard of it yet.
+        let (update, did) = frame(&ctx, &node("", 0), Vec::new());
+        assert_eq!((shown(&update).as_str(), did.len()), ("a", 0));
+        // It has, and writes capitals; the next letter goes after them.
+        let (update, _) = frame(&ctx, &node("CODE A", first), Vec::new());
+        assert_eq!(shown(&update), "CODE A");
+        let (_, did) = frame(&ctx, &node("CODE A", first), text("b"));
+        let [(_, SettingValue::Field(FieldInput::Typed { text: t, edit }))] = &did[..] else {
+            panic!("the edit: {did:?}");
+        };
+        assert_eq!(t, "CODE Ab");
+        let second = *edit;
+        assert!(second > first);
+        let said = |did| ("field1".to_string(), SettingValue::Field(did));
+        let (_, did) = frame(&ctx, &node("CODE AB", second), vec![key(egui::Key::Enter)]);
+        assert_eq!(did, [said(FieldInput::Key("Enter".into()))]);
+        // The plugin empties the field; the user is still in it.
+        let (update, _) = frame(&ctx, &node("", second), Vec::new());
+        assert_eq!(shown(&update), "");
+        let (_, did) = frame(&ctx, &node("", second), text("c"));
+        let [(_, SettingValue::Field(FieldInput::Typed { text: t, .. }))] = &did[..] else {
+            panic!("the edit: {did:?}");
+        };
+        assert_eq!(t, "c");
+        let away = egui::pos2(5.0, 700.0);
+        frame(
+            &ctx,
+            &node("", second),
+            vec![egui::Event::PointerMoved(away)],
+        );
+        let (update, did) = frame(&ctx, &node("", second), click(away).to_vec());
+        assert_eq!(did, [said(FieldInput::Left)]);
+        // Not lost on the way, if the plugin has yet to hear of the last edit.
+        assert_eq!(shown(&update), "c");
+        // It is left once.
+        for _ in 0..2 {
+            let (_, did) = frame(&ctx, &node("", second), Vec::new());
+            assert_eq!(did, []);
+        }
+    }
+}
+
+/// Applying a store theme that is not imported imports it, also when a
+/// "Save as new" copy of it is still there.
+#[test]
+fn applying_a_store_theme_does_not_apply_a_saved_copy_of_it() {
+    let _guard = crate::luna::themes::test_cache_lock();
+    crate::luna::themes::clear_cached_themes();
+    let root = crate::paths::unique_test_dir("apply-store-theme-test");
+    let mut app = App::new(
+        &crate::backend::Waker::default(),
+        crate::paths::AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        },
+        crate::settings::Settings::default(),
+        crate::app::AppOptions {
+            media_controls: false,
+            restore_sign_in: false,
+            tray: false,
+        },
+    );
+    let url = "https://example.com/ocean.css";
+    app.native_themes
+        .save(crate::native_theme::NativeTheme {
+            id: "user:ocean-copy".into(),
+            source_url: Some(url.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut themes = serde_json::Map::new();
+    themes.insert(
+        url.into(),
+        json!({ "css": ":root { --wave-color-solid-accent-fill: #c02030; }" }),
+    );
+    crate::luna::themes::sync_cached_themes(&themes, |_| (None, None));
+    app.plugins.start_luna(root.join("luna"));
+    let runtime = app.plugins.luna.clone().expect("started");
+    apply_luna_theme_native(
+        &mut app,
+        &runtime,
+        &LunaSnapshot::default(),
+        &Index::default(),
+        url.into(),
+        true,
+    );
+    assert!(
+        matches!(app.actions.as_slice(), [Action::ImportCssTheme { .. }]),
+        "the store theme is imported"
+    );
+    crate::luna::themes::clear_cached_themes();
+    app.backend.shutdown();
+}
+
+/// A creator's page offers the theme itself, not a saved copy of it.
+#[test]
+fn a_creators_theme_is_not_its_saved_copy() {
+    let url = "https://raw.githubusercontent.com/someone/themes/HEAD/ocean.css";
+    let index = Index {
+        themes: vec![store_index::CatalogTheme {
+            url: url.into(),
+            name: "Ocean".into(),
+            author: "someone".into(),
+            ..store_index::CatalogTheme::default()
+        }],
+        ..Index::default()
+    };
+    let mut native = crate::native_theme::NativeThemeStore::default();
+    for (id, expected) in [
+        ("user:ocean-copy", None),
+        ("luna:ocean", Some("luna:ocean")),
+    ] {
+        native
+            .save(crate::native_theme::NativeTheme {
+                id: id.into(),
+                source_url: Some(url.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let ctx = NativeThemesCtx {
+            store: &native,
+            active_id: None,
+        };
+        let creators =
+            creators::CreatorIndex::build(&LunaSnapshot::default(), &index, Some(ctx), 1);
+        let someone = creators
+            .profile(&author::AuthorId::GitHub("someone".into()))
+            .expect("profile");
+        assert_eq!(someone.themes.len(), 1);
+        assert_eq!(someone.themes[0].native_id.as_deref(), expected);
+    }
+}
+
+/// A pending install or update is settled whichever tab is shown: the creator
+/// drawer starts them from the Plugins and Themes tabs too.
+#[test]
+fn a_pending_store_install_is_settled_on_every_tab() {
+    let url = "https://a/X".to_string();
+    for tab in [Tab::Plugins, Tab::Themes, Tab::Settings] {
+        let ctx = context();
+        let mut snapshot = LunaSnapshot::default();
+        let mut page = PageState {
+            tab,
+            drawer_creator: Some(author::AuthorId::Name("dev".into())),
+            store_pending: HashMap::from([(url.clone(), (0, 0.0))]),
+            ..PageState::default()
+        };
+        // Still on its way: the page asks to be drawn again.
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            draw(
+                ui,
+                &Palette::dark(),
+                Locale::default(),
+                &snapshot,
+                &Arc::new(Index::default()),
+                NOW,
+                &mut page,
+            );
+        });
+        output.textures_delta.clear();
+        assert_eq!(page.store_pending.len(), 1, "{tab:?}");
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                <= std::time::Duration::from_millis(250),
+            "{tab:?} does not wait for the outcome"
+        );
+        snapshot.install_outcomes = vec![InstallOutcome {
+            seq: 1,
+            url: url.clone(),
+            result: Ok("X".into()),
+        }];
+        let (_, out) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+        assert!(page.store_pending.is_empty(), "{tab:?} keeps the spinner");
+        assert!(
+            out.contains(&Do::Toast("Loaded plugin X!".into())),
+            "{tab:?}: {out:?}"
+        );
+    }
+}
+
+/// An update of a plugin that is off installs the new build and leaves the
+/// plugin off: "Loaded plugin X!" was not so.
+#[test]
+fn an_update_of_a_plugin_that_is_off_does_not_say_it_loaded() {
+    let url = "https://a/X".to_string();
+    for (enabled, said) in [(true, "Loaded plugin X!"), (false, "X updated to 1.2.0")] {
+        let ctx = context();
+        let snapshot = LunaSnapshot {
+            plugins: vec![PluginInfo {
+                enabled,
+                ..info("X")
+            }],
+            install_outcomes: vec![InstallOutcome {
+                seq: 1,
+                url: url.clone(),
+                result: Ok("X".into()),
+            }],
+            ..LunaSnapshot::default()
+        };
+        let mut page = PageState {
+            tab: Tab::Store,
+            store_pending: HashMap::from([(url.clone(), (0, 0.0))]),
+            ..PageState::default()
+        };
+        let (_, out) = page_frame(&ctx, &snapshot, &mut page, vec![]);
+        assert_eq!(out, vec![Do::Toast(said.into())]);
+    }
+}
+
+/// "Reload theme" on a saved copy, which is the user's own, brought back the
+/// theme it was made from; without the plugin runtime it did nothing.
+#[test]
+fn only_an_imported_theme_can_be_reloaded() {
+    let url = "https://example.com/ocean.css";
+    let mut native = crate::native_theme::NativeThemeStore::default();
+    for (id, name) in [("luna:ocean", "Ocean"), ("user:ocean-copy", "Ocean Copy")] {
+        native
+            .save(crate::native_theme::NativeTheme {
+                id: id.into(),
+                name: name.into(),
+                source_url: Some(url.into()),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let themes = NativeThemesCtx {
+        store: &native,
+        active_id: None,
+    };
+    let offered = |name: &str, plugins: bool| {
+        let ctx = context();
+        let mine = store::ThemesSubTab::MyThemes;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("standalone-themes-sub"), mine));
+        let mut page = PageState {
+            tab: Tab::Themes,
+            themes_sub: mine,
+            ..PageState::default()
+        };
+        let mut draw = |events| {
+            run(&ctx, events, |ui| {
+                let palette = Palette::dark();
+                if plugins {
+                    draw_with(
+                        ui,
+                        &palette,
+                        Locale::default(),
+                        &LunaSnapshot::default(),
+                        &Arc::new(Index::default()),
+                        NOW,
+                        &mut page,
+                        Some(themes),
+                        None,
+                        false,
+                    );
+                } else {
+                    store::native_themes_standalone(ui, &palette, themes, &mut Vec::new());
+                }
+            })
+        };
+        draw(vec![]);
+        let tree = draw(vec![]);
+        let card = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(name))
+            .find_map(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("no card of {name}: {:?}", texts(&tree)));
+        let middle = egui::pos2(
+            ((card.x0 + card.x1) * 0.5) as f32,
+            ((card.y0 + card.y1) * 0.5) as f32,
+        );
+        let hovered = draw(vec![egui::Event::PointerMoved(middle)]);
+        assert!(has_text(&hovered, "Delete theme"), "{name}");
+        has_text(&hovered, "Reload theme")
+    };
+    assert!(offered("Ocean", true));
+    assert!(!offered("Ocean Copy", true));
+    assert!(!offered("Ocean", false), "nothing fetches it");
+}
+
+/// Plugin `Xylo` by Dev, listed by two stores and installed from `from`, with
+/// a newer build waiting.
+fn xylo_installed_from(from: &str) -> LunaSnapshot {
+    let mut a = listed("https://a/Xylo", "Xylo", "Dev");
+    a.installed = true;
+    let mut b = listed("https://b/Xylo", "Xylo", "Dev");
+    b.installed = true;
+    let mut plugin = info("Xylo");
+    plugin.url = from.into();
+    plugin.author = Some("Dev".into());
+    plugin.update_available = true;
+    LunaSnapshot {
+        stores: vec![
+            store_of("https://a", vec![a]),
+            store_of("https://b", vec![b]),
+        ],
+        plugins: vec![plugin],
+        ..LunaSnapshot::default()
+    }
+}
+
+/// Press `Update Xylo` on a settled page; what it did.
+fn press_update_xylo(snapshot: &LunaSnapshot, page: &mut PageState) -> Vec<Do> {
+    let ctx = context();
+    page_frame(&ctx, snapshot, page, vec![]);
+    page_frame(&ctx, snapshot, page, vec![]);
+    press(&ctx, snapshot, page, "Update Xylo", Role::Button)
+}
+
+/// An Update button updates the installed plugin from where it was installed,
+/// whatever address the listing has.
+#[test]
+fn update_buttons_use_the_installed_plugins_address() {
+    let from = "https://b/Xylo";
+    // The creator drawer lists the first store's copy.
+    let snapshot = xylo_installed_from(from);
+    let mut page = PageState {
+        tab: Tab::Plugins,
+        drawer_creator: Some(author::AuthorId::Name("dev".into())),
+        ..PageState::default()
+    };
+    let out = press_update_xylo(&snapshot, &mut page);
+    assert_eq!(out, vec![Do::Update(from.into())], "creator drawer");
+    assert!(page.store_pending.contains_key(from));
+
+    // Installed from an address no store lists: the Store card and the Store
+    // detail drawer.
+    let direct = "https://direct/Xylo";
+    let snapshot = xylo_installed_from(direct);
+    let mut page = PageState {
+        tab: Tab::Store,
+        ..PageState::default()
+    };
+    let out = press_update_xylo(&snapshot, &mut page);
+    assert_eq!(out, vec![Do::Update(direct.into())], "store card");
+    assert!(page.store_pending.contains_key(direct));
+
+    let mut page = PageState {
+        tab: Tab::Settings,
+        drawer_store_plugin: Some("https://a/Xylo".into()),
+        ..PageState::default()
+    };
+    let out = press_update_xylo(&snapshot, &mut page);
+    assert_eq!(out, vec![Do::Update(direct.into())], "store detail drawer");
+    assert!(page.store_pending.contains_key(direct));
+}
+
+/// What a plugin once tried to use, but was refused or only allowed for that
+/// session, is not listed as allowed.
+#[test]
+fn permissions_do_not_list_what_was_never_granted_as_allowed() {
+    use crate::luna::{Access, Permission};
+    let palette = Palette::dark();
+    let draw = |plugin: &PluginInfo| {
+        let ctx = context();
+        let mut out = Vec::new();
+        run(&ctx, vec![], |ui| {
+            extras(ui, &palette, Locale::default(), plugin, &mut out)
+        })
+    };
+    for perm in [
+        Permission::RunPrograms,
+        Permission::AccountWrites,
+        Permission::TidalSignIn,
+        Permission::SaveAudio,
+    ] {
+        let mut plugin = info("Refused");
+        plugin.permissions = vec![perm];
+        let tree = draw(&plugin);
+        assert!(!has_text(&tree, "Allowed permissions"), "{perm:?}");
+        assert!(!has_text(&tree, perm.describe()), "{perm:?}");
+    }
+    // Beside a real grant, only the granted one is summed up.
+    let mut plugin = info("Partly");
+    plugin.permissions = vec![Permission::TidalSignIn, Permission::RunPrograms];
+    plugin.grants = vec![Access::Credentials];
+    let tree = draw(&plugin);
+    assert!(has_text(&tree, Permission::TidalSignIn.describe()));
+    assert!(!has_text(&tree, Permission::RunPrograms.describe()));
+}
+
+/// Reloading the local dev store must not save its address as a store of its
+/// own.
+#[test]
+fn reloading_the_dev_store_does_not_add_it_as_a_store() {
+    let snapshot = LunaSnapshot {
+        dev_store: Some(store("http://127.0.0.1:3000", "Mine [DEV]", vec![])),
+        ..LunaSnapshot::default()
+    };
+    let mut page = PageState {
+        tab: Tab::Store,
+        store_sub: store::StoreSubTab::Stores,
+        ..PageState::default()
+    };
+    let out = press(
+        &context(),
+        &snapshot,
+        &mut page,
+        "Reload store",
+        Role::Button,
+    );
+    assert!(!out.iter().any(|d| matches!(d, Do::AddStore(_))), "{out:?}");
+    assert_eq!(out, vec![Do::ReloadDevStore]);
+}
+
+/// `Popular` waits for the stars: until they load the list is sorted by
+/// update, and the choice itself is not changed.
+#[test]
+fn popular_stays_chosen_while_the_stars_have_not_loaded() {
+    use crate::plugins::store_index::PluginDates;
+    let alpha = listed("https://a/Alpha", "Alpha", "Dev");
+    let zulu = listed("https://a/Zulu", "Zulu", "Dev");
+    let snapshot = LunaSnapshot {
+        stores: vec![store_of("https://a", vec![alpha, zulu])],
+        ..LunaSnapshot::default()
+    };
+    let index = |stars: u32| {
+        let dates = |updated: i64, stars: u32| PluginDates {
+            updated: Some(updated),
+            stars,
+            ..PluginDates::default()
+        };
+        Arc::new(Index {
+            plugins: HashMap::from([
+                ("https://a/Alpha".to_string(), dates(NOW - 86_400, 0)),
+                ("https://a/Zulu".to_string(), dates(NOW - 864_000, stars)),
+            ]),
+            themes: vec![store_index::CatalogTheme {
+                url: "https://a/one.css".into(),
+                name: "One".into(),
+                author: "Dev".into(),
+                stars,
+                ..store_index::CatalogTheme::default()
+            }],
+            ..Index::default()
+        })
+    };
+    for tab in [Tab::Store, Tab::Themes] {
+        let ctx = context();
+        let mut page = PageState {
+            tab,
+            themes_sub: store::ThemesSubTab::Community,
+            ..PageState::default()
+        };
+        let dark = Palette::dark();
+        page_frame_with(&ctx, &dark, &snapshot, &index(0), &mut page, vec![]);
+        let (tree, _) = page_frame_with(&ctx, &dark, &snapshot, &index(90), &mut page, vec![]);
+        let chosen = if tab == Tab::Store {
+            page.plugin_sort
+        } else {
+            page.theme_sort
+        };
+        assert_eq!(chosen, store::Sort::Popular, "{tab:?}");
+        if tab == Tab::Store {
+            assert!(pos_of(&tree, "Install Zulu") < pos_of(&tree, "Install Alpha"));
+        }
+    }
+}
+
+/// Every run of text the page paints at rest in a column `column` points
+/// wide, with where it is.
+fn painted_text(
+    snapshot: &LunaSnapshot,
+    index: &Arc<Index>,
+    page: &mut PageState,
+    locale: Locale,
+    column: f32,
+) -> Vec<(String, egui::Rect)> {
+    fn walk(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, out)),
+            egui::Shape::Text(t) => {
+                let r = t.visual_bounding_rect();
+                if r.is_positive() && r.intersects(clip) {
+                    out.push((t.galley.text().to_string(), r));
+                }
+            }
+            _ => {}
+        }
+    }
+    let ctx = context();
+    let mut found = Vec::new();
+    for _ in 0..4 {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    // The test panel pads the page by 8 on each side.
+                    egui::vec2(column + 16.0, 1800.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw(ui, &Palette::dark(), locale, snapshot, index, NOW, page);
+                });
+            },
+        );
+        output.textures_delta.clear();
+        found.clear();
+        for c in &output.shapes {
+            walk(&c.shape, c.clip_rect, &mut found);
+        }
+    }
+    found
+}
+
+/// At the window's smallest size the page's column is 472 points, and 283 with
+/// the lyrics panel open. Nothing may run off it or be drawn over something
+/// else, in any language.
+#[test]
+fn the_narrowest_page_keeps_its_text_inside_and_apart() {
+    use clap::ValueEnum as _;
+    let (snapshot, index) = fixture::sample(NOW);
+    let index = Arc::new(index);
+    let mut wrong = Vec::new();
+    for (locale, column) in Locale::value_variants()
+        .iter()
+        .flat_map(|l| [283.0_f32, 340.0, 410.0, 472.0].map(move |w| (l, w)))
+    {
+        for (tab, stores, mine) in [
+            (Tab::Plugins, false, false),
+            (Tab::Store, false, false),
+            (Tab::Store, true, false),
+            (Tab::Themes, false, false),
+            (Tab::Themes, false, true),
+            (Tab::Settings, false, false),
+        ] {
+            let mut page = PageState {
+                tab,
+                ..PageState::default()
+            };
+            if stores {
+                page.store_sub = store::StoreSubTab::Stores;
+            }
+            if mine {
+                page.themes_sub = store::ThemesSubTab::MyThemes;
+            }
+            let texts = painted_text(&snapshot, &index, &mut page, *locale, column);
+            assert!(!texts.is_empty());
+            let at = format!("{locale:?} {column} {tab:?} stores={stores} mine={mine}");
+            for (i, (a, r)) in texts.iter().enumerate() {
+                if r.left() < 8.0 - 1.5 || r.right() > 8.0 + column + 1.5 {
+                    wrong.push(format!(
+                        "{at}: {a:?} runs off at {}..{}",
+                        r.left(),
+                        r.right()
+                    ));
+                }
+                for (b, q) in &texts[i + 1..] {
+                    let o = r.intersect(*q);
+                    if o.width() > 2.0 && o.height() > 3.0 {
+                        wrong.push(format!("{at}: {a:?} is drawn over {b:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} faults:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Where a settings row has room for one line, its switch and the text beside
+/// it are level with its button.
+#[test]
+fn a_settings_row_with_room_keeps_its_controls_level() {
+    let (snapshot, index) = fixture::sample(NOW);
+    let mut page = PageState {
+        tab: Tab::Settings,
+        ..PageState::default()
+    };
+    let texts = painted_text(
+        &snapshot,
+        &Arc::new(index),
+        &mut page,
+        Locale::default(),
+        900.0,
+    );
+    let middle = |what: &str| {
+        let found = texts.iter().find(|(text, _)| text == what);
+        found.unwrap_or_else(|| panic!("no {what:?}")).1.center().y
+    };
+    let off = middle("Include plugin code") - middle("Export Settings");
+    assert!(off.abs() < 2.0, "{off} lower than the button");
 }

@@ -350,11 +350,7 @@ fn show_open_folder(
     let icon_rect = Rect::from_min_size(header_rect.min, vec2(84.0, 84.0));
     paint_folder_cover(app, ui, &palette, folder, icon_rect);
 
-    let secondary = if palette.dark {
-        Color32::from_rgb(0xaf, 0xaf, 0xb6)
-    } else {
-        palette.secondary
-    };
+    let secondary = palette.second_line();
     let text_left = icon_rect.right() + 18.0;
     let text_room = (header_rect.width() - 360.0).max(120.0);
     let name_galley = widgets::ellipsized(
@@ -564,7 +560,7 @@ fn record_pill(ui: &mut egui::Ui, palette: &Palette) -> egui::Response {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
     if ui.is_rect_visible(rect) {
-        let fill = if palette.dark {
+        let fill = if palette.tidal_dark() {
             if response.hovered() {
                 Color32::from_rgb(0x28, 0x28, 0x2c)
             } else {
@@ -658,7 +654,7 @@ fn dark_icon_pill(
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
     if ui.is_rect_visible(rect) {
-        let fill = if palette.dark {
+        let fill = if palette.tidal_dark() {
             if response.hovered() {
                 Color32::from_rgb(0x28, 0x28, 0x2c)
             } else {
@@ -699,7 +695,7 @@ fn folder_circle_btn(
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
     });
     if ui.is_rect_visible(rect) {
-        let fill = if palette.dark {
+        let fill = if palette.tidal_dark() {
             if response.hovered() {
                 Color32::from_rgb(0x28, 0x28, 0x2c)
             } else {
@@ -874,11 +870,7 @@ fn folder_card(
             ui.painter()
                 .rect_filled(cover, 4.0, Color32::from_white_alpha((18.0 * hover) as u8));
         }
-        let secondary = if palette.dark {
-            Color32::from_rgb(0xaf, 0xaf, 0xb6)
-        } else {
-            palette.secondary
-        };
+        let secondary = palette.second_line();
         let mut top = cover.bottom() + 14.0;
         let title = widgets::ellipsized(
             ui,
@@ -945,7 +937,7 @@ fn folder_card(
     if response.clicked() {
         folder_actions.push(UploadFolderAction::OpenFolder(folder.clone()));
     }
-    egui::Popup::context_menu(&response)
+    widgets::context_popup(&response)
         .id(egui::Id::new(("upload-folder-card-menu", &folder.id)))
         .frame(widgets::menu_frame(&palette))
         .show(|ui| {
@@ -1316,12 +1308,7 @@ fn card(app: &mut App, ui: &mut egui::Ui, card: &Card) {
                 Some(play_id_key),
             );
         }
-        let secondary = Color32::from_rgb(0xaf, 0xaf, 0xb6);
-        let secondary = if palette.dark {
-            secondary
-        } else {
-            palette.secondary
-        };
+        let secondary = palette.second_line();
         let mut top = cover.bottom() + 14.0;
         let title = widgets::ellipsized(
             ui,
@@ -1408,7 +1395,7 @@ fn card_menu(app: &mut App, response: &egui::Response, card: &Card) {
     let has_link = album_id.is_some();
     let mut next = None;
     let mut action = None;
-    egui::Popup::context_menu(response)
+    widgets::context_popup(response)
         .id(egui::Id::new(("upload-card-menu", &card.key)))
         .frame(widgets::menu_frame(&palette))
         .show(|ui| {
@@ -2092,6 +2079,7 @@ fn dropdown<T: Copy + PartialEq>(
     }
     let mut picked = None;
     if enabled {
+        let palette = &widgets::menu_palette(palette);
         crate::ui::widgets::menu_popup(&response)
             .id(popup_id)
             .width(width)

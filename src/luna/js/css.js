@@ -9,6 +9,8 @@
 	const L = g.__lunaInternal;
 	const D = L.dom;
 	const { CSSStyleDeclaration, declProxy, splitDecls } = D;
+	const tokens = L.tokens;
+	const { Vars, ReadVars } = tokens;
 	// Plugin and theme CSS together stop here: every cascade and every
 	// overlay flush pays for all of it. A sheet larger than this alone is
 	// not even parsed.
@@ -900,6 +902,9 @@
 	// beside them: 30 high, 11 in, 14-point semibold in their grey, a white
 	// pill with near-black words when pressed (TIDAL's own tabs all look
 	// alike too).
+	// A context menu's rows (TIDAL 2.49.0's sheet): a plugin's row is mostly
+	// a copy of one of them. The app draws their `:hover` (`menu_column`): a
+	// rule for it here would have every page's elements watched.
 	// Tidalfast draws its own elements itself, so these never apply to them.
 	let looks = null;
 	const looksSheet = () => {
@@ -912,7 +917,18 @@
 					'[class^="_utilityButtons_"] > button:where(:not(.withBackground)) { display: flex; width: 32px; height: 32px; align-items: center; justify-content: center; cursor: pointer; }' +
 					':where([class^="_utilityButtons_"] > button:not(.withBackground)) { padding: 1px 6px; border: 0; background-color: transparent; }' +
 					'[class^="_utilityButtons_"] > button svg { width: 16px; height: 16px; }' +
-					"._soundOutputButton_a6d011c { min-width: 32px; min-height: 32px; }",
+					"._soundOutputButton_a6d011c { min-width: 32px; min-height: 32px; }" +
+					"._actionList_1cd4298 { margin: 0; padding: 0; list-style: none; }" +
+					"._actionItem_e0c1e65 { margin: 0 4px; padding: 0; border-radius: 9px; cursor: pointer; }" +
+					"._actionItemDisabled_bb3797d { opacity: 0.5; cursor: initial; }" +
+					"._actionText_d77b98b { display: flex; align-items: center; gap: 8px; width: 100%; padding: 0; font-weight: 500; text-align: left; }" +
+					"._actionTextInner_a14f37c { flex-grow: 1; padding: 12px; font-size: 12px; font-weight: 600; line-height: 18px; letter-spacing: 0.18px; color: var(--wave-color-solid-contrast-fill); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }" +
+					"._extraLeftIconContainer_894e612 { flex-shrink: 0; width: 28px; }" +
+					"._extraLeftIconContainer_894e612 + ._actionTextInner_a14f37c { padding-left: 0; }" +
+					"._extraIcon_56196ff { display: flex; align-self: center; justify-content: flex-end; }" +
+					"._subMenuIcon_fbc18e3 { flex-shrink: 0; width: 16px; height: 16px; margin: 0 8px; color: var(--wave-color-solid-contrast-darkest); }" +
+					"._iconSize_1974b07 { width: 16px; height: 16px; }" +
+					"._iconColor_9d6052f { fill: var(--wave-color-solid-contrast-fill); }",
 			);
 		}
 		return looks;
@@ -1731,7 +1747,7 @@
 		hasAnswers.delete(n);
 		pmemo.delete(n);
 		into?.add(n);
-		for (const c of n.childNodes ?? []) forgetSubtree(c, into);
+		for (const c of D.allKids(n)) forgetSubtree(c, into);
 		if (n._shadow) for (const c of n._shadow.childNodes) forgetSubtree(c, into);
 	};
 	// The elements whose `:hover` or `:active` state changed (each one a
@@ -1792,7 +1808,7 @@
 				}
 			}
 			if (matched) forgetOne(n, tidalOnly);
-			for (const c of n.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
+			for (const c of D.allKids(n)) if (c instanceof g.Element) forgetIn(c, subjects);
 			if (n._shadow) for (const c of n._shadow.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
 		};
 		for (const [x, subjects] of down) {
@@ -1803,7 +1819,7 @@
 				if (above && [...subjects].every(([s, t]) => above.has(s) && (!above.get(s) || t))) covered = true;
 			}
 			if (!covered) {
-				for (const c of x.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
+				for (const c of D.allKids(x)) if (c instanceof g.Element) forgetIn(c, subjects);
 				if (x._shadow) for (const c of x._shadow.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
 			}
 		}
@@ -2286,11 +2302,11 @@
 	const forgetMemoSubtree = (n) => {
 		memo.delete(n);
 		pmemo.delete(n);
-		for (const c of n.childNodes ?? []) if (c instanceof g.Element) forgetMemoSubtree(c);
+		for (const c of D.allKids(n)) if (c instanceof g.Element) forgetMemoSubtree(c);
 	};
 	const forgetPmemoSubtree = (n) => {
 		pmemo.delete(n);
-		for (const c of n.childNodes ?? []) if (c instanceof g.Element) forgetPmemoSubtree(c);
+		for (const c of D.allKids(n)) if (c instanceof g.Element) forgetPmemoSubtree(c);
 	};
 	const addKeyToSet = (key, ks) => {
 		if (key[0] === "byId") ks.ids.add(key[1]);
@@ -2421,7 +2437,7 @@
 		const hasPsKeys = !pseudoFullDoc && (pseudoKeys.ids.size || pseudoKeys.classes.size || pseudoKeys.tags.size || pseudoKeys.attrs.size);
 		const hasPsScopes = !pseudoFullDoc && (pseudoScopes.ids.size || pseudoScopes.classes.size || pseudoScopes.tags.size || pseudoScopes.attrs.size);
 		if (hasDocKeys || hasDocScopes || hasPsKeys || hasPsScopes) {
-			for (const el of D.descendants(g.document)) {
+			for (const el of D.everyElement()) {
 				if (hasDocScopes && matchesKeySet(el, docScopes)) forgetMemoSubtree(el);
 				else if (hasDocKeys && matchesKeySet(el, docKeys)) {
 					memo.delete(el);
@@ -2501,14 +2517,14 @@
 				memo.delete(n);
 				pmemo.delete(n);
 				seen?.add(n);
-				for (const c of n.childNodes ?? []) if (c instanceof g.Element) forgetWatch(c, seen);
+				for (const c of D.allKids(n)) if (c instanceof g.Element) forgetWatch(c, seen);
 			};
 			for (const n of inserted) forgetWatch(n, gone);
 			if (ix.structural) {
 				const parents = new Set(reshaped);
 				if (ix.empty) for (const p of reshaped) if (p.parentNode) parents.add(p.parentNode);
 				for (const p of parents)
-					for (const c of p.childNodes ?? []) {
+					for (const c of D.allKids(p)) {
 						if (!(c instanceof g.Element)) continue;
 						// Deep subjects come first: the first that matches decides.
 						const s = kindSibling(ix, c);
@@ -2617,7 +2633,7 @@
 		return fallback;
 	};
 	const rootVarsForContainer = () => {
-		const out = new Map(baseVars());
+		const out = new ReadVars();
 		const root = g.document?.documentElement;
 		if (root?._cc?.myVars) for (const [k, v] of root._cc.myVars) out.set(k, v);
 		if (root?._style?._m) for (const [k, d] of root._style._m) if (k.startsWith("--")) out.set(k, d.value);
@@ -2927,7 +2943,8 @@
 		return out + value.slice(i);
 	};
 	// Resolve var(--x, fallback) and env(name, fallback) against `vars`.
-	// Unknown variables without a fallback stay as written, for the UI's theme.
+	// TIDAL's colours, and unknown variables without a fallback, stay as
+	// written, for the UI's theme.
 	const resolveVars = (value, vars, depth = 0) => {
 		if (typeof value !== "string" || depth > 16) return value;
 		let cur = /env\s*\(/i.test(value) ? resolveEnv(value, vars, depth) : value;
@@ -2944,8 +2961,10 @@
 			const fb = comma < inner.length ? inner.slice(comma + 1).trim() : null;
 			const v = vars.get(name);
 			if (v !== undefined && v.trim() !== "" && v.trim() !== "initial") out += resolveVars(v, vars, depth + 1);
-			else if (fb !== null) out += resolveVars(fb, vars, depth + 1);
-			else out += `var(${name})`;
+			else if (fb !== null) {
+				const other = resolveVars(fb, vars, depth + 1);
+				out += v === undefined && tokens.isColor(name) ? `var(${name}, ${other.trim()})` : other;
+			} else out += `var(${name})`;
 			i = end + 1;
 		}
 		const res = out + cur.slice(i);
@@ -2968,8 +2987,8 @@
 		return h.toString(36);
 	};
 	// A `var(--x)` left in a resolved value names a variable nothing defines:
-	// TIDAL's `--wave-*` tokens (resolved later to the app's palette) and a
-	// gradient's first argument (an angle `@property` registers, which an
+	// TIDAL's colours and `--wave-*` tokens (resolved later to the app's
+	// palette) and a gradient's first argument (an angle `@property` registers, which an
 	// animation turns: `linear-gradient(var(--rotate), ...)`) excepted.
 	// Variables `@property` registers or a `@keyframes` animates: defined
 	// in a browser though no rule declares them (Cotton Candy Twilight's
@@ -2978,7 +2997,7 @@
 	const undefinedVar = (v) => {
 		if (!v.includes("var(--")) return false;
 		for (const m of v.matchAll(/var\((--[\w-]+)\)/g)) {
-			if (m[1].startsWith("--wave-") || registered.has(m[1])) continue;
+			if (m[1].startsWith("--wave-") || tokens.isColor(m[1]) || registered.has(m[1])) continue;
 			if (/gradient\(\s*(?:from\s+)?$/i.test(v.slice(0, m.index))) continue;
 			return m[1];
 		}
@@ -4006,7 +4025,7 @@
 			let vars = fallbackVars;
 			for (const [k, v] of decls)
 				if (k.startsWith("--")) {
-					if (vars === fallbackVars) vars = new Map(vars);
+					if (vars === fallbackVars) vars = new Vars(vars);
 					vars.set(k, v);
 				}
 			// The words and/or image URL it draws (`content: "Tabs"`,
@@ -4046,7 +4065,7 @@
 			let vars = fallbackVars;
 			for (const [k, v] of decls)
 				if (k.startsWith("--")) {
-					if (vars === fallbackVars) vars = new Map(vars);
+					if (vars === fallbackVars) vars = new Vars(vars);
 					vars.set(k, v);
 				}
 			const pseudoParent = el._cc?.st ? { ...(el._cc.inh ?? {}), ...el._cc.st } : (el._cc?.inh ?? null);
@@ -4107,7 +4126,7 @@
 			let vars = fallbackVars;
 			for (const [k, v] of decls)
 				if (k.startsWith("--")) {
-					if (vars === fallbackVars) vars = new Map(vars);
+					if (vars === fallbackVars) vars = new Vars(vars);
 					vars.set(k, v);
 				}
 			const pseudoParent = el._cc?.st ? { ...(el._cc.inh ?? {}), ...el._cc.st } : (el._cc?.inh ?? null);
@@ -4120,82 +4139,10 @@
 	const ROOTS = () => [g.document.documentElement, g.document.body, D.wimp];
 	// Resolved style of every element plugins styled, plus :root variables,
 	// the page style and fonts.
-	// TIDAL's own `:root` variables, as plugins read them back
-	// (`getComputedStyle(document.documentElement)`) or use them in their
-	// CSS; measured in TIDAL 2.43.2. They are not a theme's: they never
-	// reach the overlay's variables, which recolour Tidalfast.
-	// The corner radii are TIDAL 2.46.0's (`:root` in its sheet): CatJam's
-	// cat is rounded by `var(--wave-border-radius--extra-small)`, 4 px. The
-	// market radii are TIDAL 2.47.0's (`[data-market-theme]`): Lunallena's,
-	// Giorgeous' and Sunken Tidal's queue button and search field are
-	// rounded by `var(--market-core-radius-100)`, 6 px. The title bar's
-	// height is TIDAL 2.47.0's one declaration of it (`:root {
-	// --os-title-bar-height: 30px }`, on every platform; only its Windows
-	// rules read it): Lunallena's and Giorgeous' `#main { max-height:
-	// calc(100svh - var(--os-title-bar-height)) }` keeps the page box
-	// above the window's foot.
-	const TIDAL_COMMON_VARS = [
-		["--os-title-bar-height", "30px"],
-		["--wave-border-radius--none", "0"],
-		["--wave-border-radius--extra-small", "4px"],
-		["--wave-border-radius--small", "8px"],
-		["--wave-border-radius--regular", "12px"],
-		["--wave-border-radius--full", "1000px"],
-		["--market-core-radius-none", "0px"],
-		["--market-core-radius-6", "4px"],
-		["--market-core-radius-10", "6px"],
-		["--market-core-radius-20", "12px"],
-		["--market-core-radius-33", "2px"],
-		["--market-core-radius-66", "4px"],
-		["--market-core-radius-100", "6px"],
-		["--market-core-radius-200", "12px"],
-		["--market-core-radius-266", "16px"],
-		["--market-core-radius-400", "24px"],
-		["--market-core-radius-533", "32px"],
-		["--market-core-radius-circle", "1000px"],
-		["--market-core-radius-forms", "var(--market-core-radius-100)"],
-		["--market-core-radius-modals", "var(--market-core-radius-200)"],
-		["--market-core-fill-black-color", "#000000"],
-		["--market-core-fill-white-color", "#ffffff"],
-		["--market-core-type-regular-weight", "400"],
-		["--market-core-type-medium-weight", "500"],
-		["--market-core-type-semibold-weight", "600"],
-		["--market-core-type-bold-weight", "700"],
-	];
-	const TIDAL_DARK_VARS = [
-		["--market-core-fill-10-color", "#ffffff0d"],
-		["--market-core-fill-20-color", "#ffffff1a"],
-		["--market-core-fill-30-color", "#ffffff26"],
-		["--market-core-surface-10-color", "#141414"],
-		["--market-core-surface-20-color", "#1c1c1c"],
-		["--market-core-surface-30-color", "#282828"],
-		["--market-core-divider-10-dark-mode-color", "#ffffff0d"],
-		["--market-core-divider-20-dark-mode-color", "#ffffff14"],
-		["--market-core-text-10-color", "#ffffff"],
-		["--market-core-text-20-color", "#ffffff8c"],
-		["--market-core-text-30-color", "#ffffff4d"],
-		["--market-core-teal-text-color", "#16d8a7"],
-		["--market-core-yellow-text-color", "#ffbf00"],
-	];
-	const TIDAL_LIGHT_VARS = [
-		["--market-core-fill-10-color", "#0000000d"],
-		["--market-core-fill-20-color", "#0000001a"],
-		["--market-core-fill-30-color", "#00000026"],
-		["--market-core-surface-10-color", "#ffffff"],
-		["--market-core-surface-20-color", "#f4f4f6"],
-		["--market-core-surface-30-color", "#e8e8ec"],
-		["--market-core-divider-10-dark-mode-color", "#0000000d"],
-		["--market-core-divider-20-dark-mode-color", "#00000014"],
-		["--market-core-divider-10-light-mode-color", "#0000000d"],
-		["--market-core-divider-20-light-mode-color", "#00000014"],
-		["--market-core-text-10-color", "#141414"],
-		["--market-core-text-20-color", "#14141499"],
-		["--market-core-text-30-color", "#14141459"],
-		["--market-core-teal-text-color", "#0d9f7b"],
-		["--market-core-yellow-text-color", "#b8860b"],
-	];
-	const NO_VARS_DARK = new Map([...TIDAL_COMMON_VARS, ...TIDAL_DARK_VARS]);
-	const NO_VARS_LIGHT = new Map([...TIDAL_COMMON_VARS, ...TIDAL_LIGHT_VARS]);
+	// The page's own variables: none, over TIDAL's (`tokens.js`). They are
+	// not a theme's and never reach the overlay's, which recolour Tidalfast.
+	const NO_VARS_DARK = new Vars();
+	const NO_VARS_LIGHT = new Vars();
 	const baseVars = () => (D.colorScheme === "light" ? NO_VARS_LIGHT : NO_VARS_DARK);
 	let rootMemo = null;
 	// Same declarations, variables and inherited style as last time: the
@@ -4250,7 +4197,7 @@
 			let own = null;
 			for (const [k, v] of decls)
 				if (k.startsWith("--")) {
-					own ??= new Map(vars);
+					own ??= new Vars(vars);
 					own.set(k, v);
 				}
 			if (own) myVars = own;
@@ -4550,7 +4497,14 @@
 			}
 			if (isRoot) {
 				if (decls) for (const [k, v] of decls) if (k.startsWith("--")) rootVars.set(k, v);
-				if (st) Object.assign(page, st);
+				if (st) {
+					// A box that paints no background shows the one round it:
+					// `#wimp { background: unset }` (StarryNight, CoverTheme)
+					// leaves the sky or the glows on `body`.
+					const paints = (s) => (s["background-image"] ?? "none") !== "none" || (s["background-color"] ?? "transparent") !== "transparent";
+					const shows = !paints(st) && paints(page);
+					for (const k of Object.keys(st)) if (!shows || !k.startsWith("background-")) page[k] = st[k];
+				}
 				if (page["background-image"] === "none") delete page["background-image"];
 				if (el === D.wimp) wimpFill = st?.["background-color"];
 			}
@@ -4753,26 +4707,22 @@
 	// each element once instead of its whole chain of ancestors on every
 	// call. While nothing changed at all (`csToken`), not even the chain is
 	// checked again.
-	// TIDAL's colour tokens on its root (TIDAL 2.47.0, measured), for
-	// `getComputedStyle` only: the overlay keeps them unresolved, for the
-	// UI's theme.
-	const TIDAL_COLOR_VARS_DARK = [
-		["--wave-color-solid-accent-fill", "#3fe"],
-		["--wave-color-solid-contrast-fill", "#fff"],
-		["--wave-color-solid-base-fill", "#000"],
-		["--wave-color-opacity-contrast-fill-thick", "#fff9"],
-		["--wave-color-opacity-contrast-fill-ultra-thick", "#fffc"],
-	];
-	const TIDAL_COLOR_VARS_LIGHT = [
-		["--wave-color-solid-accent-fill", "#008074"],
-		["--wave-color-solid-contrast-fill", "#141414"],
-		["--wave-color-solid-base-fill", "#ffffff"],
-		["--wave-color-opacity-contrast-fill-thick", "#14141499"],
-		["--wave-color-opacity-contrast-fill-ultra-thick", "#141414cc"],
-	];
-	const ROOT_CS_DARK = { props: new Map(), vars: new Map([...TIDAL_COMMON_VARS, ...TIDAL_DARK_VARS, ...TIDAL_COLOR_VARS_DARK]) };
-	const ROOT_CS_LIGHT = { props: new Map(), vars: new Map([...TIDAL_COMMON_VARS, ...TIDAL_LIGHT_VARS, ...TIDAL_COLOR_VARS_LIGHT]) };
-	const rootCs = () => (D.colorScheme === "light" ? ROOT_CS_LIGHT : ROOT_CS_DARK);
+	// The root's computed style before any rule: made anew with the colours
+	// it answers for TIDAL's.
+	let rootMade = null;
+	const rootCs = () => {
+		const [scheme, shown] = [D.colorScheme, tokens.shown];
+		if (rootMade?.scheme !== scheme || rootMade.shown !== shown) rootMade = { props: new Map(), vars: new ReadVars(), scheme, shown };
+		return rootMade;
+	};
+	D.tokensChanged = () => {
+		csTok = D.quick.tok = null;
+	};
+	// What `el` computes for a custom property no rule sets: TIDAL's.
+	D.tokenOf = (el, name) => {
+		const { vars } = cascaded(el);
+		return resolveVars(vars.get(name) ?? "", vars).trim();
+	};
 	let csTok = null;
 	let csIx = null;
 	let csGens = -1;
@@ -5043,7 +4993,7 @@
 		if (d) {
 			for (const [k, v] of d)
 				if (k.startsWith("--")) {
-					if (vars === up.vars) vars = new Map(vars);
+					if (vars === up.vars) vars = new ReadVars(vars);
 					vars.set(k, v);
 				}
 			if (d.has("color-scheme")) {
@@ -5086,7 +5036,7 @@
 				let mine = null;
 				for (const [k, v] of d)
 					if (k.startsWith("--")) {
-						mine ??= new Map(vars);
+						mine ??= new Vars(vars);
 						mine.set(k, v);
 					}
 				if (mine) vars = mine;
@@ -5280,7 +5230,7 @@
 			for (let n = el.parentNode ?? null; n; n = n.parentNode ?? n.host ?? null) {
 				if (!(n instanceof g.Element)) continue;
 				const p = word(cascaded(n).props.get("position"));
-				if (p && p !== "static") return n.getBoundingClientRect();
+				if (p && p !== "static") return n._laidRect();
 			}
 		return { top: 0, left: 0, right: g.innerWidth, bottom: g.innerHeight };
 	};
@@ -5312,7 +5262,7 @@
 		if (shown && pos === "relative") {
 			let up = null;
 			const base = (across) => {
-				up ??= el.parentNode instanceof g.Element ? el.parentNode.getBoundingClientRect() : { width: g.innerWidth, height: g.innerHeight };
+				up ??= el.parentNode instanceof g.Element ? el.parentNode._laidRect() : { width: g.innerWidth, height: g.innerHeight };
 				return across ? up.width : up.height;
 			};
 			const at = (side) => {
@@ -5332,7 +5282,7 @@
 	const computedBase = (el, res) => {
 		const { props, vars } = res;
 		const m = new Map();
-		const box = () => el.getBoundingClientRect();
+		const box = () => el._laidRect();
 		m.set("display", v(tagDisplay(el)));
 		for (const [k, x] of [
 			["visibility", "visible"],
@@ -5485,8 +5435,38 @@
 		return `rgba(${r}, ${gr}, ${b}, ${a})`;
 	};
 	const computedStyle = (el, pseudo) => {
-		if (!(el instanceof g.Element) || (pseudo && /::?(before|after|marker|placeholder|selection|-webkit-scrollbar)/.test(String(pseudo)))) return declProxy(new CSSStyleDeclaration());
-		return D.computedDecl(el);
+		if (!(el instanceof g.Element) || (pseudo && /::?(marker|placeholder|selection|-webkit-scrollbar)/.test(String(pseudo)))) return declProxy(new CSSStyleDeclaration());
+		const box = /::?(before|after)$/.exec(String(pseudo ?? ""))?.[1];
+		if (box === undefined) return D.computedDecl(el);
+		// What rules give the element's `::before` or `::after` box, and what
+		// one without them answers.
+		const style = new CSSStyleDeclaration();
+		const index = buildIndex().pseudo[box];
+		const decls = index.size ? pseudoCascade(index, el) : null;
+		const vars = new ReadVars(el._cc?.myVars);
+		for (const [k, v] of decls ?? []) if (k.startsWith("--")) vars.set(k, v);
+		for (const [k, v] of [["content", "none"], ["display", "inline"], ["opacity", "1"], ...(decls ?? [])]) style.setProperty(k, k.startsWith("--") ? v : fastResolve(v, vars));
+		return declProxy(style);
+	};
+	// How far the bar a sheet draws behind an element's words reaches, as a
+	// share of it: a `::before` or `::after` with a fill of its own, placed in
+	// the element and as wide as a percentage (`width: var(--progress, 0%)`).
+	// Null without one. For the words a plugin has in a menu row, which the
+	// app draws.
+	const barShare = (el) => {
+		const ix = buildIndex();
+		for (const box of ["before", "after"]) {
+			const rules = ix.pseudo[box];
+			const decls = rules.size ? pseudoCascade(rules, el) : null;
+			if (!decls?.has("content") || !decls.has("width")) continue;
+			const vars = new Vars(varsForEl(ix, el));
+			for (const own of [cascade(ix, el), decls]) for (const [k, v] of own ?? []) if (k.startsWith("--")) vars.set(k, v);
+			const said = (k) => String(resolveVars(String(decls.get(k) ?? ""), vars)).trim();
+			const width = /^([\d.]+)%$/.exec(said("width"));
+			const fill = said("background-color") || said("background-image") || said("background");
+			if (width && said("position") === "absolute" && fill && !/^(transparent|none|initial)$/.test(fill)) return Math.min(1, Number(width[1]) / 100);
+		}
+		return null;
 	};
 	// A read of a computed style: while nothing a cascade depends on has
 	// moved since the last one (the generations, the window and its
@@ -5507,7 +5487,7 @@
 			if (d)
 				for (const [k, v] of d)
 					if (k.startsWith("--")) {
-						if (vars === bv) vars = new Map(vars);
+						if (vars === bv) vars = new Vars(vars);
 						vars.set(k, v);
 					}
 		}
@@ -5578,5 +5558,5 @@
 	const varsRead = () => index?.varNames ?? null;
 	// Whether a rule looks at siblings, children or position: then a changed
 	// class can change what matches outside the element's own subtree.
-	L.css = { setUserAgentSheet, panelGlass: PANEL_GLASS, panelBorder: PANEL_BORDER, parse: parseRules, sheetOf, documentSheets, treeSheets, styleElementDirty, sheetAttrChanged, checkAnimReflow, _animOn: false, _animAt: -1, compute, restyle, computedStyle, cascaded, styleNow, splitDecls, usesHover, hoverReach, activeReach, tryForgetState, syncStateGen, attrMatters, varsRead, rangeParts };
+	L.css = { barShare, setUserAgentSheet, panelGlass: PANEL_GLASS, panelBorder: PANEL_BORDER, parse: parseRules, sheetOf, documentSheets, treeSheets, styleElementDirty, sheetAttrChanged, checkAnimReflow, _animOn: false, _animAt: -1, compute, restyle, computedStyle, cascaded, styleNow, splitDecls, usesHover, hoverReach, activeReach, tryForgetState, syncStateGen, attrMatters, varsRead, rangeParts };
 })();

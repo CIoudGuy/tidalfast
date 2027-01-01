@@ -2,6 +2,7 @@
 //! stops when it is disabled, and that enabling it again starts one copy
 //! of everything. A synthetic plugin that is not any store plugin.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -737,4 +738,408 @@ fn a_paused_song_is_not_playing_in_the_store_and_in_the_action() {
         state["playbackControls"]["desiredPlaybackState"],
         "NOT_PLAYING"
     );
+}
+
+/// By then a plugin that was turned off is over (`LAST_STEPS` in core.js).
+const OVER: Duration = Duration::from_secs(11);
+
+/// A server for plugins that ask: `/ok` is answered, `/late` and `/stay` once
+/// the test says so (`go`), `/slow` at once but for its last letter, `/open`
+/// with a body that does not end, and anything else is hung up on.
+struct Answering {
+    port: u16,
+    go: AtomicBool,
+    /// The first words of each request.
+    asked: Mutex<Vec<String>>,
+    /// How many of the endless bodies somebody still takes.
+    open: AtomicUsize,
+}
+
+fn answering() -> Arc<Answering> {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let all = Arc::new(Answering {
+        port: l.local_addr().unwrap().port(),
+        go: AtomicBool::new(false),
+        asked: Mutex::default(),
+        open: AtomicUsize::new(0),
+    });
+    let server = all.clone();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let server = server.clone();
+            std::thread::spawn(move || {
+                let mut got = [0; 4096];
+                let n = s.read(&mut got).unwrap_or(0);
+                let head = String::from_utf8_lossy(&got[..n]).into_owned();
+                let asked = head.split(" HTTP/").next().unwrap_or_default();
+                server.asked.lock().unwrap().push(asked.to_string());
+                let head = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n";
+                let ok = format!("{head}ok");
+                let mut say = |words: &str| drop(s.write_all(words.as_bytes()));
+                let wait = || {
+                    while !server.go.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                };
+                match asked {
+                    "GET /ok" => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        say(&ok);
+                    }
+                    "GET /late" => {
+                        wait();
+                        say(&ok);
+                    }
+                    "GET /stay" => {
+                        wait();
+                        say("still here");
+                    }
+                    "GET /slow" => {
+                        say(&ok[..ok.len() - 1]);
+                        wait();
+                        say("k");
+                    }
+                    "GET /open" => {
+                        server.open.fetch_add(1, Ordering::SeqCst);
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                        while s.write_all(b"more").is_ok() {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        server.open.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+    all
+}
+
+/// A plugin that asks again whenever it is answered, connects again whenever
+/// its connection closes, and keeps a body it never reads. It counts its
+/// steps in `R[WHO]`.
+const CHAINS: &str = r##"
+const web = "http://127.0.0.1:PORT";
+const n = {};
+let told = 0;
+const chain = (name, start) => {
+	const go = () => {
+		n[name] = (n[name] ?? 0) + 1;
+		if (Date.now() - told > 30) {
+			told = Date.now();
+			R[WHO] = { ...n };
+		}
+		start(go);
+	};
+	go();
+};
+chain("fetch", (go) => void fetch(web + "/ok").then(go, go));
+chain("request", (go) => {
+	const x = new XMLHttpRequest();
+	x.open("GET", web + "/ok");
+	x.onloadend = go;
+	x.send();
+});
+chain("socket", (go) => (new WebSocket("ws://127.0.0.1:PORT/").onclose = go));
+(window.kept ??= {})[WHO] = await fetch(web + "/open");
+"##;
+
+/// Code that asks again whenever it is answered, connects again whenever its
+/// connection closes, or never reads a body it asked for: a while after the
+/// plugin was turned off nothing of it goes on and its server is gone. The
+/// same code of a plugin that runs is left alone.
+#[test]
+fn what_a_plugin_keeps_going_ends_when_it_is_turned_off() {
+    let server = answering();
+    let port = server.port.to_string();
+    let body = format!(
+        "const WHO = \"mine\";\n{CHAINS}{}",
+        r##"
+globalThis.shared = { chain, R };
+await (await native("Compat/on.native.ts", `
+const net = require("net"), http = require("http"), dns = require("dns");
+const { chain, R } = globalThis.shared;
+exports.go = () => {
+	chain("connect", (go) => net.connect(PORT, "127.0.0.1", function () { this.write("bye"); }).on("error", () => {}).on("close", go).resume());
+	chain("get", (go) => http.get({ port: PORT, path: "/ok" }, (r) => r.resume().on("end", go)).on("error", go));
+	chain("name", (go) => dns.lookup("localhost", go));
+	chain("serve", (go) => {
+		const s = net.createServer().on("close", go);
+		s.listen(0, "127.0.0.1", () => (R.port = s.address().port));
+	});
+};
+`))("go");
+"##
+    )
+    .replace("PORT", &port);
+    let (luna, dir) = start_on(&body, Arc::new(MockHost::default()));
+    let twin = format!(
+        "const R = await luna.core.modules[\"@luna/core\"].ReactiveStore.getPluginStorage(\"Compat.results\", {{}});\nconst WHO = \"other\";\n{CHAINS}"
+    );
+    install_other(&luna, "Other", &twin.replace("PORT", &port));
+    let steps = |who: &str| -> Vec<(String, i64)> {
+        let all = results(&dir)[who].as_object().cloned().unwrap_or_default();
+        let count = |(k, v): (String, serde_json::Value)| (k, v.as_i64().unwrap());
+        all.into_iter().map(count).collect()
+    };
+    let web = ["fetch", "request", "socket"];
+    let mine = [&web[..], &["connect", "get", "name"]].concat();
+    wait_until(&luna, 30, |_| {
+        let going = |who: &str, all: &[&str]| {
+            let n = steps(who);
+            all.iter().all(|c| n.iter().any(|(k, n)| k == c && *n > 2))
+        };
+        going("mine", &mine) && going("other", &web) && !results(&dir)["port"].is_null()
+    });
+    assert_eq!(server.open.load(Ordering::SeqCst), 2);
+
+    luna.set_enabled("Compat", false);
+    wait_until(&luna, 10, |s| {
+        plugin(s, "Compat").unwrap().status == PluginStatus::Disabled
+    });
+    std::thread::sleep(OVER);
+    luna.sync(Duration::from_secs(10));
+    let before = [steps("mine"), steps("other")];
+    std::thread::sleep(Duration::from_millis(700));
+    luna.sync(Duration::from_secs(10));
+    let went_on = |who: &str, before: &[(String, i64)]| -> Vec<String> {
+        let now = steps(who).into_iter().filter(|n| !before.contains(n));
+        now.map(|(k, _)| k).collect()
+    };
+    let port = results(&dir)["port"].as_u64().unwrap() as u16;
+    let serves = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+    assert_eq!(went_on("mine", &before[0]), [""; 0]);
+    assert!(!serves, "its server is still there");
+    assert_eq!(went_on("other", &before[1]), web);
+    assert_eq!(server.open.load(Ordering::SeqCst), 1, "bodies kept open");
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What another plugin asked for goes on when the plugin that does it is
+/// turned off, however late it is answered, and so does what it has the code
+/// left behind do: soon after (a connection stays open) or later, called
+/// straight or after an `await`, and by a `window.fetch` that was not put
+/// back.
+#[test]
+fn what_another_plugin_awaits_goes_on() {
+    let server = answering();
+    let port = server.port.to_string();
+    let (luna, dir) = start_on(
+        &r##"
+R.ready = false;
+const web = "http://127.0.0.1:PORT";
+const soon = Promise.resolve();
+const text = async (path) => {
+	// Whoever called is no longer on the stack after this.
+	await soon;
+	return (await fetch(web + path)).text();
+};
+const closed = () => new Promise((done) => (new WebSocket("ws://127.0.0.1:PORT/").onclose = () => done("closed")));
+globalThis.left = {
+	text,
+	twice: async () => (await text("/ok")) + (await text("/ok")),
+	request: () => new Promise((done) => {
+		const x = new XMLHttpRequest();
+		x.open("GET", web + "/ok");
+		x.onload = () => done(x.responseText);
+		x.send();
+	}),
+	socket: closed,
+	socketLater: () => soon.then(closed),
+};
+await (await native("Compat/left.native.ts", `
+const net = require("net"), http = require("http"), dns = require("dns"), fs = require("fs"), zlib = require("zlib");
+exports.go = () => {
+	Object.assign(globalThis.left, {
+		connect: () => new Promise((done) => net.connect(PORT, "127.0.0.1", function () { this.write("bye"); }).on("close", () => done("closed")).resume()),
+		get: () => new Promise((done) => http.get({ port: PORT, path: "/ok" }, (r) => r.on("data", (d) => done(String(d))))),
+		name: () => new Promise((done) => dns.lookup("localhost", (e, a) => done(e ? e.code : "found"))),
+		stay: (told) => net.connect(PORT, "127.0.0.1", function () { this.write("GET /stay HTTP/1.1"); }).on("close", () => told("closed")).on("data", (d) => told(String(d))),
+		file: () => new Promise((done) => fs.readFile("none.txt", (e) => done(e.code))),
+		pack: () => new Promise((done) => zlib.gzip("x", (e, b) => done(zlib.gunzipSync(b).toString()))),
+	});
+};
+`))("go");
+const own = window.fetch;
+window.fetch = async (...asked) => {
+	await soon;
+	return own(...asked);
+};
+R.ready = true;
+"##
+        .replace("PORT", &port),
+        Arc::new(MockHost::default()),
+    );
+    wait_for(&luna, &dir, "ready");
+    install_other(
+        &luna,
+        "Other",
+        &r##"
+const R = await luna.core.modules["@luna/core"].ReactiveStore.getPluginStorage("Compat.results", {});
+const { left } = globalThis;
+const heard = {};
+const hear = (name, work) => {
+	const say = (v) => {
+		heard[name] = v;
+		R.heard = { ...heard };
+	};
+	work.then(say, (e) => say(String(e)));
+};
+hear("late", left.text("/late"));
+hear("slow", left.text("/slow"));
+lib.redux.intercept("probe/STAY", unloads, () => void left.stay((v) => (R.stays ??= v)));
+lib.redux.intercept("probe/GO", unloads, () => {
+	for (const name of ["twice", "request", "socket", "connect", "get", "name", "file", "pack"]) hear(name, left[name]());
+	setTimeout(async () => {
+		await null;
+		hear("after a timer", left.twice());
+		hear("socket after a timer", left.socketLater());
+		hear("fetch", fetch("http://127.0.0.1:PORT/ok").then((r) => r.text()));
+	});
+});
+R.waits = true;
+"##
+        .replace("PORT", &port),
+    );
+    wait_for(&luna, &dir, "waits");
+    wait_until(&luna, 10, |_| server.asked.lock().unwrap().len() == 2);
+    luna.set_enabled("Compat", false);
+    wait_until(&luna, 10, |s| {
+        plugin(s, "Compat").unwrap().status == PluginStatus::Disabled
+    });
+    tidal_action(&luna, "probe/STAY", json!(null));
+    std::thread::sleep(OVER);
+    luna.sync(Duration::from_secs(10));
+    assert_eq!(results(&dir)["stays"], json!(null));
+    assert_eq!(results(&dir)["heard"], json!(null));
+    server.go.store(true, Ordering::SeqCst);
+    tidal_action(&luna, "probe/GO", json!(null));
+    let all = json!({
+        "late": "ok", "slow": "ok", "twice": "okok", "request": "ok", "socket": "closed",
+        "connect": "closed", "get": "ok", "name": "found", "file": "ENOENT", "pack": "x",
+        "after a timer": "okok", "socket after a timer": "closed", "fetch": "ok",
+    });
+    let end = Instant::now() + Duration::from_secs(15);
+    while results(&dir)["heard"] != all && Instant::now() < end {
+        luna.sync(Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(results(&dir)["heard"], all);
+    assert_eq!(results(&dir)["stays"], "still here");
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin turned off and on again at once: the end that was due for the
+/// run before does not reach the new one, its timers, requests, server and
+/// the body it has not read yet.
+#[test]
+fn a_plugin_turned_on_again_at_once_is_left_alone() {
+    let server = answering();
+    let (luna, dir) = start_on(
+        &r##"
+const web = "http://127.0.0.1:PORT";
+const run = (R.runs ?? 0) + 1;
+let ticks = 0;
+let asked = 0;
+setInterval(() => (R.ticks = [run, ++ticks]), 50);
+const ask = () => fetch(web + "/ok").then((r) => r.text()).then(() => {
+	if (window.newest === run) R.asked = [run, ++asked];
+	setTimeout(ask, 20);
+});
+window.newest = run;
+ask();
+window.kept = await fetch(web + "/open");
+globalThis.shared = R;
+await (await native("Compat/on.native.ts", `
+exports.go = () => {
+	const s = require("net").createServer((c) => c.end("hello"));
+	s.listen(0, "127.0.0.1", () => (globalThis.shared.port = s.address().port));
+};
+`))("go");
+R.runs = run;
+"##
+        .replace("PORT", &server.port.to_string()),
+        Arc::new(MockHost::default()),
+    );
+    wait_until(&luna, 20, |_| results(&dir)["runs"] == 1);
+    luna.set_enabled("Compat", false);
+    std::thread::sleep(Duration::from_millis(1000));
+    luna.set_enabled("Compat", true);
+    wait_until(&luna, 20, |_| results(&dir)["runs"] == 2);
+    std::thread::sleep(OVER);
+    luna.sync(Duration::from_secs(10));
+    let then = results(&dir);
+    std::thread::sleep(Duration::from_millis(500));
+    luna.sync(Duration::from_secs(10));
+    let now = results(&dir);
+    for what in ["ticks", "asked"] {
+        assert_eq!(now[what][0], 2, "{what}: {now}");
+        assert!(
+            now[what][1].as_i64() > then[what][1].as_i64(),
+            "{what}: {now}"
+        );
+    }
+    let mut hello = String::new();
+    let port = now["port"].as_u64().unwrap() as u16;
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.read_to_string(&mut hello).unwrap();
+    assert_eq!(hello, "hello");
+    assert!(
+        server.open.load(Ordering::SeqCst) > 0,
+        "its body was dropped"
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin turned off while it loads still gets the answer it loads with,
+/// however long that takes, and so to the unload that cleans up after it.
+#[test]
+fn a_plugin_turned_off_while_it_loads_gets_to_its_unloads() {
+    let server = answering();
+    let body = r##"
+R.begun = true;
+const text = await (await fetch("http://127.0.0.1:PORT/late")).text();
+unloads.add(() => fetch("http://127.0.0.1:PORT/bye?" + text));
+"##
+    .replace("PORT", &server.port.to_string());
+    let (luna, dir) = start_on(&body, Arc::new(MockHost::default()));
+    wait_until(&luna, 20, |_| !server.asked.lock().unwrap().is_empty());
+    luna.set_enabled("Compat", false);
+    std::thread::sleep(OVER);
+    server.go.store(true, Ordering::SeqCst);
+    wait_until(&luna, 20, |_| server.asked.lock().unwrap().len() > 1);
+    let asked = server.asked.lock().unwrap().clone();
+    assert_eq!(asked, ["GET /late", "GET /bye?ok"]);
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin's own set of unloads may fail: the plugin stops all the same.
+#[test]
+fn unloads_that_fail_do_not_keep_a_plugin_running() {
+    let (luna, dir) = start(
+        r##"
+R.ready = false;
+unloads.clear = () => {
+	throw new Error("no");
+};
+unloads.add(() => (R.unloaded = true));
+setInterval(() => (R.tick = (R.tick ?? 0) + 1), 20);
+R.ready = true;
+"##,
+    );
+    wait_for(&luna, &dir, "ready");
+    luna.set_enabled("Compat", false);
+    wait_for(&luna, &dir, "unloaded");
+    std::thread::sleep(Duration::from_millis(300));
+    luna.sync(Duration::from_secs(10));
+    let ticks = count(&dir, "tick");
+    std::thread::sleep(Duration::from_millis(500));
+    luna.sync(Duration::from_secs(10));
+    assert_eq!(count(&dir, "tick"), ticks, "the interval ran on");
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

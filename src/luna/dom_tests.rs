@@ -53,6 +53,64 @@ pub(super) fn start(body: &str) -> (Luna, Arc<MockHost>, PathBuf) {
     (luna, host, dir)
 }
 
+/// The UI looks a page's colours up again only when the overlay says that they
+/// changed: a sheet a plugin lays behind the whole window is one of them, also
+/// where only its style is set anew. Its other elements are not.
+#[test]
+fn a_sheet_behind_the_page_is_part_of_the_look() {
+    let (luna, _host, dir) = start(
+        r#"
+const add = (style) => {
+    const box = document.createElement("div");
+    box.style.cssText = `position: fixed; inset: 0; ${style}`;
+    document.body.appendChild(box);
+    unloads.add(() => box.remove());
+    return box;
+};
+let badge, sheet;
+const steps = [
+    () => { badge = add("z-index: 5; background-color: rgb(1, 2, 3)"); },
+    () => { badge.style.backgroundColor = "rgb(3, 2, 1)"; },
+    () => { sheet = add("z-index: -2; background-color: rgb(0, 0, 0)"); },
+    () => { sheet.style.backgroundColor = "rgb(9, 9, 9)"; },
+    () => { sheet.style.borderRadius = "3px"; },
+];
+window.addEventListener("keydown", () => steps.shift()?.());
+R.done = true;
+"#,
+    );
+    luna.sync_dom(tree());
+    results_until(&luna, &dir, 20, |r| r["done"] == true);
+    let mut seen = Vec::new();
+    let look = |luna: &Luna, want: &str| {
+        let o = overlay_until(luna, 20, |o| {
+            serde_json::to_string(&o.injected).unwrap().contains(want)
+        });
+        o.root_theme_version
+    };
+    let mut step = |want: &str| {
+        luna.dom_event(DomEvent {
+            target: DomTarget::Host(String::new()),
+            kind: "keydown".into(),
+            data: json!({ "key": "n" }),
+        });
+        seen.push(look(&luna, want));
+    };
+    step("rgb(1, 2, 3)");
+    step("rgb(3, 2, 1)");
+    step("rgb(0, 0, 0)");
+    step("rgb(9, 9, 9)");
+    step("3px");
+    let [badge, badge_again, sheet, sheet_again, corner] = seen[..] else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(badge, badge_again, "a box over the page");
+    assert!(sheet > badge_again, "a sheet behind it: {seen:?}");
+    assert!(sheet_again > sheet, "in another colour: {seen:?}");
+    assert_eq!(corner, sheet_again, "what no colour depends on");
+    finish(luna, dir);
+}
+
 pub(super) fn overlay_until(
     luna: &Luna,
     secs: u64,
@@ -523,7 +581,7 @@ document.addEventListener("contextmenu", (e) => {
     let button = o.at("", Position::Append).next().unwrap().children[0].id;
     luna.dom_event(DomEvent {
         target: DomTarget::Node(button),
-        kind: "mouseenter".into(),
+        kind: "hover".into(),
         data: json!({}),
     });
     let o = overlay_until(&luna, 10, |o| {
@@ -2392,7 +2450,7 @@ setTimeout(async () => {
 	R.html = holder.innerHTML;
 	document.querySelector(".cnt").click();
 	document.querySelector('[data-test="lyrics-sync-button"]').click();
-	R.menu = (await lib.ContextMenu.getCurrent())?.getAttribute("data-test") ?? null;
+	R.menu = (await lib.ContextMenu.getCurrent())?.getAttribute("data-type") ?? null;
 	setTimeout(() => (R.after = holder.querySelector(".cnt")?.textContent ?? null), 100);
 }, 400);
 "##,
@@ -2401,7 +2459,7 @@ setTimeout(async () => {
     let r = results_until(&luna, &dir, 15, |r| r["after"].is_string());
     assert!(r["html"].as_str().unwrap().contains("n=0"), "{r}");
     assert_eq!(r["after"], json!("n=1"));
-    assert_eq!(r["menu"], json!("contextmenu"));
+    assert_eq!(r["menu"], json!("list-container__context-menu"));
     let o = overlay_until(&luna, 10, |o| {
         !o.clicks.is_empty() && o.at(keys::TRACK_INFO, Position::Append).count() > 0
     });
@@ -4543,6 +4601,71 @@ R.runs = (R.runs ?? 0) + 1;
     finish(luna, dir);
 }
 
+/// So does the first plugin turned on while the app runs: the window mirrors
+/// its page only once one is on, a frame after its code would have run
+/// (waveform-seekbar looked for the seek bar in an empty document and, with
+/// the player paused, not again). A page mirrored already, for a theme, is
+/// not waited for.
+#[test]
+fn the_first_plugin_turned_on_finds_the_page_in_the_document_when_it_loads() {
+    let (luna, _host, dir) = start(
+        r##"
+R.footer = document.querySelectorAll("#footerPlayer").length;
+R.runs = (R.runs ?? 0) + 1;
+"##,
+    );
+    let stop = |luna: Luna| {
+        luna.set_enabled("DomTest", false);
+        wait_until(&luna, 30, |s| {
+            plugin(s, "DomTest").is_some_and(|p| p.status == PluginStatus::Disabled)
+        });
+        luna.shutdown();
+    };
+    stop(luna);
+    for (runs, mirrored) in [(2, false), (3, true)] {
+        let mut cfg = config(&dir);
+        cfg.wait_for_dom = Duration::from_secs(60);
+        let luna = Luna::start(cfg, Arc::new(MockHost::default())).unwrap();
+        luna.sync(Duration::from_secs(10));
+        assert!(!luna.has_active_content(), "nothing is mirrored yet");
+        if mirrored {
+            luna.sync_dom(tree());
+        }
+        luna.set_enabled("DomTest", true);
+        let end = Instant::now() + Duration::from_secs(10);
+        while !luna.has_active_content() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !mirrored {
+            // The window's next frame.
+            std::thread::sleep(Duration::from_millis(300));
+            luna.sync_dom(tree());
+        }
+        let r = results_until(&luna, &dir, 20, |r| r["runs"] == json!(runs));
+        assert_eq!(r["footer"], json!(1), "{r}");
+        stop(luna);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A page's clock runs from when it was opened, seconds before a plugin's
+/// code: waveform-seekbar draws at most every 500 ms, counted from 0, so its
+/// first drawing was refused and a paused player kept the app's own seek bar.
+#[test]
+fn a_throttle_that_starts_at_zero_lets_its_first_call_through() {
+    let (luna, _host, dir) = start(
+        r#"
+const last = 0;
+R.drawn = performance.now() - last >= 500;
+R.off = Math.abs(Date.now() - performance.timeOrigin - performance.now());
+"#,
+    );
+    let r = results_until(&luna, &dir, 10, |r| r["off"].is_number());
+    assert_eq!(r["drawn"], json!(true));
+    assert!(r["off"].as_f64().unwrap() < 100.0, "{r}");
+    finish(luna, dir);
+}
+
 /// betterFullscreen's "Loading..." view is a `div` whose only child is a
 /// `div` (a single child, not an array): both took the same tree path, so
 /// the child was the parent's own cached element and inserting it threw
@@ -4558,10 +4681,13 @@ const r = document.createElement("div");
 document.body.appendChild(r);
 const view = (text) => react.createElement("div", { className: "outer" }, react.createElement("div", { className: "inner" }, text));
 const root = createRoot(r);
+const drawn = () => new Promise((done) => setTimeout(done, 20));
 root.render(view("Loading..."));
+await drawn();
 const first = r.querySelector(".inner");
 R.html = r.innerHTML;
 root.render(view("Loaded"));
+await drawn();
 R.same = r.querySelector(".inner") === first;
 R.html2 = r.innerHTML;
 R.done = true;
@@ -4577,6 +4703,51 @@ R.done = true;
         json!(r#"<div class="outer"><div class="inner">Loaded</div></div>"#)
     );
     assert_eq!(r["same"], json!(true), "the node is kept between renders");
+    finish(luna, dir);
+}
+
+/// A menu or dialog drawn into an element made for it (`createPortal` into a
+/// new `div` each time it opens): once it is closed React keeps nothing of
+/// that element, however long the root it came from stays.
+#[test]
+fn a_portals_element_goes_with_the_portal() {
+    let (luna, _host, dir) = start(
+        r##"
+const React = luna.core.modules.react;
+const { createPortal } = luna.core.modules["react-dom"];
+const { createRoot } = luna.core.modules["react-dom/client"];
+const made = [];
+const Popup = () => {
+	const [box] = React.useState(() => document.createElement("div"));
+	React.useEffect(() => {
+		made.push(new WeakRef(box));
+		document.body.append(box);
+		return () => box.remove();
+	}, []);
+	return createPortal(React.createElement("button", { onClick() {} }, "x"), box);
+};
+const root = createRoot(document.createElement("div"));
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+for (let i = 0; i < 20; i++) {
+	root.render(React.createElement(Popup, { key: i }));
+	while (made.length <= i) await pause(5);
+}
+root.render(null);
+// Rubbish until the memory is tidied up.
+const kept = () => made.filter((r) => r.deref()).length;
+for (let i = 0; i < 200 && kept() > 5; i++) {
+	for (let j = 0; j < 40000; j++) {
+		const a = {};
+		a.a = a;
+	}
+	await pause(0);
+}
+R.kept = kept();
+R.done = true;
+"##,
+    );
+    let r = results_until(&luna, &dir, 60, |r| r["done"] == json!(true));
+    assert!(r["kept"].as_u64().unwrap() <= 5, "{r}");
     finish(luna, dir);
 }
 
@@ -5227,6 +5398,80 @@ setTimeout(go, 300);
     let r = results_until(&luna, &dir, 10, |r| !r["after"].is_null());
     assert_eq!(r["before"].as_f64(), Some(800.0));
     assert_eq!(r["after"].as_f64(), Some(900.0));
+    finish(luna, dir);
+}
+
+/// An element a script moves by a `transform` is read where it is seen, with
+/// what it holds, as in a browser, and its layout (`offsetTop`, its computed
+/// width) stays.
+/// waveform-seekbar lifts the player bar's rows until they clear its wave:
+/// told their old boxes each time, it lifted them off the bar.
+#[test]
+fn a_box_read_after_a_transform_is_where_it_is_seen() {
+    let (luna, _host, dir) = start(
+        r#"
+const go = () => {
+	const row = document.querySelector('[class*="playbackControls"]');
+	if (!row) return setTimeout(go, 20);
+	const tops = () => [row, row.querySelector("button")].map((el) => el.getBoundingClientRect().top);
+	R.before = tops();
+	const offset = row.offsetTop;
+	row.style.transform = "translateY(-10px)";
+	R.lifted = tops();
+	R.offset = row.offsetTop - offset;
+	row.style.transform = "scale(0.5)";
+	R.small = [row.getBoundingClientRect().width, getComputedStyle(row).width];
+	row.style.transform = "";
+	R.back = tops();
+};
+setTimeout(go, 300);
+"#,
+    );
+    let t0 = Instant::now();
+    luna.set_layout_clock(t0);
+    let mut t = tree();
+    node(&mut t, keys::CONTROLS).rect = Some([400.0, 720.0, 300.0, 40.0]);
+    let button = t
+        .nodes
+        .iter_mut()
+        .find(|n| n.parent.as_deref() == Some(keys::CONTROLS) && n.tag == "button");
+    button.expect("a button in the row").rect = Some([500.0, 725.0, 30.0, 30.0]);
+    luna.sync_dom(t.clone());
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut drawn = 0;
+    let r = loop {
+        // The UI draws each overlay and says what its transforms moved.
+        let o = luna.dom_overlay();
+        if o.version > drawn {
+            drawn = o.version;
+            luna.drawing_boxes(drawn);
+            let transform = o
+                .host(keys::CONTROLS)
+                .and_then(|h| h.style.transform.as_deref());
+            t.moved = transform
+                .and_then(|t| match t {
+                    "scale(0.5)" => Some([0.0, 0.0, 0.5]),
+                    "translateY(-10px)" => Some([0.0, -10.0, 1.0]),
+                    _ => None,
+                })
+                .map(|moved| (keys::CONTROLS.into(), moved))
+                .into_iter()
+                .collect();
+            t.laid_out = drawn;
+            luna.sync_dom(t.clone());
+        }
+        let r = dom_results(&dir);
+        if !r["back"].is_null() {
+            break r;
+        }
+        assert!(Instant::now() < end, "read {r}");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(r["before"], json!([720, 725]));
+    assert_eq!(r["lifted"], json!([710, 715]));
+    assert_eq!(r["offset"], json!(0));
+    assert_eq!(r["small"], json!([150, "300px"]));
+    assert_eq!(r["back"], json!([720, 725]));
     finish(luna, dir);
 }
 
@@ -6185,9 +6430,9 @@ fn reading_a_style_does_not_lay_out_the_page() {
     let (luna, _host, dir) = start(
         r##"
 const proto = Element.prototype;
-const real = proto.getBoundingClientRect;
+const real = proto._laidRect;
 let boxes = 0;
-proto.getBoundingClientRect = function () { boxes++; return real.call(this); };
+proto._laidRect = function () { boxes++; return real.call(this); };
 const box = document.createElement("div");
 box.className = "scan-box";
 box.style.backgroundImage = 'url("https://example.com/a.png")';
@@ -6205,8 +6450,8 @@ const s = getComputedStyle(box);
 R.idleBoxes = boxes;
 R.width = s.width;
 R.widthBoxes = boxes > 0;
-R.rectWidth = `${real.call(box).width}px`;
-proto.getBoundingClientRect = real;
+R.rectWidth = `${box.getBoundingClientRect().width}px`;
+proto._laidRect = real;
 R.done = true;
 "##,
     );
@@ -6347,6 +6592,7 @@ const wait = setInterval(() => {
         rect: None,
         value: None,
         scroll: None,
+        stand_in: false,
     };
     t.nodes
         .push(el("x-panel", keys::PAGE, "section", "x-panel"));
@@ -8600,6 +8846,7 @@ R.ready = true;
         rect: Some([0.0, 0.0, 200.0, 40.0]),
         scroll: None,
         value: None,
+        stand_in: false,
     });
     luna.sync_dom(tree);
     let _ = results_until(&luna, &dir, 10, |r| r["ready"] == json!(true));
@@ -9552,5 +9799,342 @@ R.done = true;
     );
     assert_eq!(r["afterReorder"], json!("rgb(255, 0, 0)"), "{r}");
     assert_eq!(r["afterRemove"], json!("rgb(0, 0, 255)"), "{r}");
+    finish(luna, dir);
+}
+
+/// The UI numbers the user's edits of a field; what the overlay has of the
+/// field says which it heard last, so that the UI takes the text its script
+/// made of that one (and not one from before the edit).
+#[test]
+fn a_fields_text_comes_back_with_the_edit_it_is_of() {
+    let (luna, _host, dir) = start(
+        r##"
+const field = document.createElement("input");
+field.addEventListener("input", () => (field.value = field.value.toUpperCase()));
+document.body.append(field);
+"##,
+    );
+    luna.sync_dom(tree());
+    let of = |o: &DomOverlay| {
+        let n = o.at("", Position::Append).next()?;
+        Some((n.id, n.value.clone().unwrap_or_default(), n.heard))
+    };
+    let o = overlay_until(&luna, 10, |o| of(o).is_some());
+    let (id, _, heard) = of(&o).unwrap();
+    assert_eq!(heard, 0);
+    for (typed, edit) in [("ab", 3), ("ABc", 5), ("ABC", 8)] {
+        luna.dom_event(DomEvent {
+            target: DomTarget::Node(id),
+            kind: "input".into(),
+            data: json!({ "value": typed, "inputType": "insertText", "data": null, "edit": edit }),
+        });
+        let o = overlay_until(&luna, 10, |o| of(o).is_some_and(|f| f.2 == edit));
+        assert_eq!(of(&o).unwrap().1, typed.to_uppercase());
+    }
+    finish(luna, dir);
+}
+
+/// A loop over an element's `children` that sets something on each reads
+/// them once: they were listed anew after each attribute, so the time grew
+/// with the square of their number (0.6 s for 2,000).
+#[test]
+fn a_loop_over_children_lists_them_once() {
+    let (luna, _host, dir) = start(
+        r##"
+const box = document.createElement("div");
+for (let i = 0; i < 50; i++) box.append(document.createElement("i"));
+let listed = 0;
+const filter = Array.prototype.filter;
+Array.prototype.filter = function (...args) {
+	if (this === box.childNodes) listed++;
+	return filter.apply(this, args);
+};
+for (const el of box.children) el.setAttribute("a", "1");
+const set = box.querySelectorAll("[a]").length;
+box.append(document.createElement("b"));
+R.out = { listed, set, then: box.children.length };
+Array.prototype.filter = filter;
+"##,
+    );
+    let r = results_until(&luna, &dir, 10, |r| r["out"].is_object());
+    assert_eq!(r["out"], json!({ "listed": 1, "set": 50, "then": 51 }));
+    finish(luna, dir);
+}
+
+/// An element that holds the pointer (`setPointerCapture`: the drag of a
+/// slider's knob, of a window's edge) hears its moves wherever it goes, and
+/// the pointer leaves it once it lets go. The moves ended at its edge, and
+/// it was left there with the button still held.
+#[test]
+fn a_captured_pointer_stays_with_its_element_until_it_is_let_go() {
+    let (luna, _host, dir) = start(
+        r##"
+const log = [];
+const note = (what) => {
+	log.push(what);
+	R.log = log.slice();
+};
+const box = document.createElement("div");
+box.style.cssText = "position: fixed; left: 10px; top: 10px;";
+box.innerHTML = "<p>knob</p><p>beside</p>";
+const knob = box.firstChild;
+for (const t of ["pointerup", "lostpointercapture", "pointerleave", "mouseleave"]) knob.addEventListener(t, () => note(t));
+knob.addEventListener("pointermove", (e) => note(`${e.target === knob ? "at" : "beside"} ${e.clientX}`));
+knob.addEventListener("pointerdown", (e) => knob.setPointerCapture(e.pointerId));
+document.body.append(box);
+"##,
+    );
+    luna.sync_dom(tree());
+    let o = overlay_until(&luna, 10, |o| o.at("", Position::Append).next().is_some());
+    let ids: Vec<u64> = {
+        let held = &o.at("", Position::Append).next().unwrap().children;
+        held.iter().map(|n| n.id).collect()
+    };
+    let send = |to: DomTarget, kind: &str, x: f32| {
+        luna.dom_event(DomEvent {
+            target: to,
+            kind: kind.into(),
+            data: json!({ "clientX": x, "clientY": 20, "pointerId": 1, "button": 0 }),
+        });
+    };
+    let (knob, beside) = (DomTarget::Node(ids[0]), DomTarget::Node(ids[1]));
+    // The page asks for the moves over everything while it is held.
+    let everywhere = |o: &DomOverlay| {
+        let page = o.host("");
+        page.is_some_and(|h| h.listens.iter().any(|t| t == "pointermove"))
+    };
+    assert!(!everywhere(&o));
+    send(knob.clone(), "hover", 20.0);
+    send(knob.clone(), "pointerdown", 20.0);
+    overlay_until(&luna, 10, everywhere);
+    send(beside.clone(), "hover", 200.0);
+    send(beside.clone(), "pointermove", 200.0);
+    send(knob, "pointerup", 210.0);
+    overlay_until(&luna, 10, |o| !everywhere(o));
+    send(beside, "pointermove", 220.0);
+    let r = results_until(&luna, &dir, 10, |r| {
+        r["log"].as_array().is_some_and(|l| l.len() >= 5)
+    });
+    assert_eq!(
+        r["log"],
+        json!([
+            "at 200",
+            "pointerup",
+            "lostpointercapture",
+            "pointerleave",
+            "mouseleave"
+        ])
+    );
+    finish(luna, dir);
+}
+
+/// What the user types on the way to a number (`-`, `1.`, `2e`) is no number
+/// yet: a script reads the number so far or nothing, as in a browser, and the
+/// field goes on showing what was typed. It was emptied at the minus sign or
+/// the point, so no such number could be typed.
+#[test]
+fn a_number_field_shows_what_is_typed_on_the_way_to_a_number() {
+    let (luna, _host, dir) = start(
+        r##"
+const field = document.createElement("input");
+field.type = "number";
+R.said = [];
+field.addEventListener("input", () => {
+	R.said = [...R.said, field.value];
+	if (field.value === "9") field.value = 8;
+});
+document.body.append(field);
+"##,
+    );
+    luna.sync_dom(tree());
+    let of = |o: &DomOverlay| {
+        let n = o.at("", Position::Append).next()?;
+        Some((n.id, n.value.clone().unwrap_or_default(), n.heard))
+    };
+    let o = overlay_until(&luna, 10, |o| of(o).is_some());
+    let (id, ..) = of(&o).unwrap();
+    let mut shown = Vec::new();
+    let typed = ["-", "-3", "-3.", "-3.5", "-3.5e", "-3.5e2", "", "9"];
+    for (i, typed) in typed.iter().enumerate() {
+        let edit = i as u64 + 1;
+        luna.dom_event(DomEvent {
+            target: DomTarget::Node(id),
+            kind: "input".into(),
+            data: json!({ "value": typed, "inputType": "insertText", "data": null, "edit": edit }),
+        });
+        let o = overlay_until(&luna, 10, |o| of(o).is_some_and(|f| f.2 == edit));
+        shown.push(of(&o).unwrap().1);
+    }
+    assert_eq!(
+        shown,
+        ["-", "-3", "-3.", "-3.5", "-3.5e", "-3.5e2", "", "8"]
+    );
+    let r = results_until(&luna, &dir, 10, |r| {
+        r["said"].as_array().is_some_and(|s| s.len() == 8)
+    });
+    // What Edge's field says as the same is typed there.
+    assert_eq!(
+        r["said"],
+        json!(["", "-3", "-3", "-3.5", "", "-3.5e2", "", "9"]),
+        "{r}"
+    );
+    finish(luna, dir);
+}
+
+/// Words a plugin put among the app's own, beside a title or inside it, go
+/// with it as its elements do. They stayed on the page, and in the window.
+#[test]
+fn the_text_a_plugin_added_goes_with_it() {
+    let files: Files = Arc::default();
+    let adds = r##"
+const title = document.querySelector('[data-test="footer-track-title"]');
+title.append(" (inside)");
+title.after(document.createTextNode("(beside)"));
+"##;
+    for (name, body) in [("Stays", ""), ("Adds", adds)] {
+        let json = json!({ "name": name, "version": "1.0.0", "hash": "d1" });
+        let mut files = files.lock().unwrap();
+        files.insert(format!("/{name}.json"), json.to_string().into_bytes());
+        files.insert(
+            format!("/{name}.mjs"),
+            format!("{HEADER}{body}").into_bytes(),
+        );
+    }
+    let base = serve(files);
+    let dir = temp_dir("dom");
+    let luna = Luna::start(config(&dir), Arc::new(MockHost::default())).unwrap();
+    luna.sync_dom(tree());
+    for name in ["Stays", "Adds"] {
+        luna.install(&format!("{base}/{name}.mjs"));
+        wait_until(&luna, 30, |s| {
+            plugin(s, name).is_some_and(|p| p.status == PluginStatus::Running)
+        });
+    }
+    let shows = |o: &DomOverlay| {
+        let said = serde_json::to_string(o).unwrap();
+        ["(inside)", "(beside)"].map(|words| said.contains(words))
+    };
+    overlay_until(&luna, 10, |o| shows(o) == [true, true]);
+    luna.set_enabled("Adds", false);
+    overlay_until(&luna, 10, |o| shows(o) == [false, false]);
+    finish(luna, dir);
+}
+
+/// A title cut in the middle of an emoji ends in half a surrogate pair,
+/// which is no character. One of them kept the page of every plugin as it
+/// was, its own store was not saved any more and its log line was lost: it
+/// is U+FFFD, as Chromium shows it.
+#[test]
+fn half_an_emoji_is_shown_and_saved_like_any_text() {
+    let (luna, _host, dir) = start(
+        r##"
+const cut = "Song 🎵".slice(0, 6);
+for (const text of [cut, "and what comes after"]) {
+	const p = document.createElement("p");
+	p.textContent = text;
+	document.body.append(p);
+}
+console.log("heard " + cut);
+const x = document.createElement("canvas").getContext("2d");
+const said = (f) => {
+	try {
+		return f();
+	} catch (e) {
+		return e.name;
+	}
+};
+R.got = [
+	said(() => x.measureText(cut).width === x.measureText("Song \ufffd").width),
+	said(() => x.fillText(cut, 0, 10) ?? "drawn"),
+	said(() => new URLSearchParams({ q: cut }).toString()),
+	said(() => new URL("https://x.test/" + cut).pathname),
+].join();
+R.title = cut;
+"##,
+    );
+    let r = results_until(&luna, &dir, 10, |r| !r["title"].is_null());
+    assert_eq!(r["title"], "Song \u{fffd}");
+    assert_eq!(r["got"], "true,drawn,q=Song+%EF%BF%BD,/Song%20%EF%BF%BD");
+    overlay_until(&luna, 10, |o| {
+        let shown: Vec<_> = o.at("", Position::Append).map(text_of).collect();
+        shown == ["Song \u{fffd}", "and what comes after"]
+    });
+    let logs = luna.snapshot().plugins[0].logs.clone();
+    assert!(logs.iter().any(|l| l.message == "heard Song \u{fffd}"));
+    finish(luna, dir);
+}
+
+/// What `n` says, its children's text included.
+fn text_of(n: &super::dom::VNode) -> String {
+    let own = n.text.clone().unwrap_or_default();
+    own + &n.children.iter().map(text_of).collect::<String>()
+}
+
+/// The colours a plugin reads for TIDAL's tokens (waveform-seekbar draws its
+/// wave in `--wave-color-text-main`) are those of the native theme that is
+/// on, change with it on a page that stays as it is, and are TIDAL's again
+/// without one.
+#[test]
+fn computed_tokens_are_the_native_themes() {
+    use crate::ui::plugin_dom as pd;
+    let (luna, _host, dir) = start(
+        r##"
+const box = document.createElement("div");
+box.style.color = "var(--wave-color-text-main, #010203)";
+document.body.append(box);
+setInterval(() => {
+	const token = (name) => getComputedStyle(document.body).getPropertyValue(name).trim();
+	R.read = [token("--wave-color-text-main"), token("--wave-color-solid-base-fill"), getComputedStyle(box).color];
+}, 10);
+"##,
+    );
+    let ctx = egui::Context::default();
+    ctx.set_theme(egui::Theme::Dark);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    // The UI draws the same page until the plugin reads `want`.
+    let read = |what: &str, want: Value| {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                pd::begin_frame(ui.ctx(), Some(&luna), rect, &crate::model::Page::Home);
+                pd::end_frame(ui.ctx());
+            });
+            output.textures_delta.clear();
+            luna.sync(Duration::from_secs(10));
+            let read = dom_results(&dir)["read"].clone();
+            if read == want {
+                return;
+            }
+            assert!(Instant::now() < end, "{what}: read {read}, not {want}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let tidal = json!(["#fff", "#000", "rgb(255, 255, 255)"]);
+    read("no theme", tidal.clone());
+    for (id, dark) in [
+        ("builtin:nord", true),
+        ("builtin:cotton-candy", true),
+        ("builtin:cotton-candy", false),
+        ("builtin:nord", false),
+        ("builtin:nord", true),
+    ] {
+        let theme = crate::native_theme::presets::by_id(id).unwrap();
+        let theme = crate::native_theme::resolve(theme, dark, 1).unwrap();
+        let hex = |c: egui::Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+        let (text, window) = (theme.palette.text, theme.palette.window);
+        crate::native_theme::set(Some(Arc::new(theme)));
+        let ink = format!("rgb({}, {}, {})", text.r(), text.g(), text.b());
+        read(id, json!([hex(text), hex(window), ink]));
+    }
+    crate::native_theme::clear();
+    read("no theme again", tidal);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        pd::begin_frame(ui.ctx(), None, ui.max_rect(), &crate::model::Page::Home);
+    });
+    output.textures_delta.clear();
     finish(luna, dir);
 }

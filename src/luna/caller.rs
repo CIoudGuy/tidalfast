@@ -77,6 +77,13 @@ pub(super) fn caller(ctx: &Ctx<'_>) -> Caller {
     Caller::Host
 }
 
+/// Whether all code on the live call stack but the runtime's is `plugin`'s.
+pub(super) fn alone(ctx: &Ctx<'_>, plugin: &str) -> bool {
+    (0..MAX_LEVELS)
+        .filter_map(|level| ctx.script_or_module_name(level)?.to_string().ok())
+        .all(|name| is_shim(&name) || module_plugin(&name).as_deref() == Some(plugin))
+}
+
 /// Whom a runaway is blamed on: the innermost plugin on the stack, also
 /// through code of its own `eval` (it ran that code).
 pub(super) fn blamed(ctx: &Ctx<'_>) -> Caller {
@@ -92,6 +99,19 @@ pub(super) fn blamed(ctx: &Ctx<'_>) -> Caller {
         }
     }
     Caller::Host
+}
+
+/// `stack` without the error's name and `message` it begins with.
+pub(super) fn frames<'a>(message: &str, stack: &'a str) -> &'a str {
+    const AT: &str = "    at ";
+    if stack.starts_with(AT) {
+        return stack;
+    }
+    match stack.find("\n    at ") {
+        Some(i) => &stack[i + 1..],
+        None if stack.contains(message) => "",
+        None => stack,
+    }
 }
 
 /// Interrupt-handler calls in a row, past the deadline, that found no

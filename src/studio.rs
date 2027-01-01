@@ -294,6 +294,7 @@ impl ProfileEditDraft {
         if self.is_socials_dirty() {
             let mut socials = self.socials.clone();
             socials.official_homepage = self.link.trim().to_string();
+            patch.removed_links = socials.emptied_since(&self.orig_socials);
             patch.external_links = Some(socials);
         }
         if self.is_color_dirty() {

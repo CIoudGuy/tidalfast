@@ -19,6 +19,8 @@ use super::*;
 
 #[path = "action_tests.rs"]
 mod action_tests;
+#[path = "answers_tests.rs"]
+mod answers_tests;
 #[path = "api2_tests.rs"]
 mod api2_tests;
 #[path = "api3_tests.rs"]
@@ -41,6 +43,10 @@ mod dom_tests;
 mod import_tests;
 #[path = "luna_125_tests.rs"]
 mod luna_125_tests;
+#[path = "menu_tests.rs"]
+mod menu_tests;
+#[path = "nesting_tests.rs"]
+mod nesting_tests;
 #[path = "parity_tests.rs"]
 mod parity_tests;
 #[path = "perf_tests.rs"]
@@ -86,6 +92,8 @@ mod plugin_round68_tests;
 #[cfg(feature = "demo")]
 #[path = "plugrec_tests.rs"]
 mod plugrec_tests;
+#[path = "refetch_tests.rs"]
+mod refetch_tests;
 #[path = "settings_tests.rs"]
 mod settings_tests;
 #[path = "store_default_tests.rs"]
@@ -188,6 +196,8 @@ mod tidal_cascade8_tests;
 mod tidal_cascade9_tests;
 #[path = "tidal_cascade_tests.rs"]
 mod tidal_cascade_tests;
+#[path = "token_tests.rs"]
+mod token_tests;
 #[path = "tree9_tests.rs"]
 mod tree9_tests;
 #[path = "use_tests.rs"]
@@ -1365,7 +1375,7 @@ fn duplicate_installed_records_are_merged_on_start_and_never_added() {
 /// so a plugin's fetch speaks HTTP/1.1 only, as Node's `https` does.
 #[test]
 fn plugin_fetch_speaks_http1_only() {
-    let shown = format!("{:?}", super::runtime::plugin_client_builder());
+    let shown = format!("{:?}", super::fetch::client_builder());
     assert!(
         shown.contains("http1_only: true"),
         "plugin client is not HTTP/1.1-only: {shown}"

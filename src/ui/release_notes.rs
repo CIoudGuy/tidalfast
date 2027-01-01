@@ -47,7 +47,18 @@ fn is_themed(palette: &Palette) -> bool {
 /// read cleanly over Default Dark, Default Light, and any custom theme without
 /// needing 1px outlines.
 pub(crate) fn tonal_fill(palette: &Palette, strength: f32) -> Color32 {
-    palette.overlay.lerp_to_gamma(palette.text, strength)
+    tinted(palette, palette.text, strength)
+}
+
+/// The modal surface with `strength` of `tint` in it. A theme's glass has the
+/// shade of what lies behind it, so there the tint goes over what shows.
+fn tinted(palette: &Palette, tint: Color32, strength: f32) -> Color32 {
+    let dialog = crate::native_theme::RegionKind::Dialog;
+    if crate::native_theme::active().is_some_and(|nt| nt.region(dialog).has_glass()) {
+        tint.gamma_multiply(strength)
+    } else {
+        palette.overlay.lerp_to_gamma(tint, strength)
+    }
 }
 
 /// Calm blue accent for links and subtle channel cues on unthemed defaults;
@@ -83,21 +94,13 @@ pub fn channel_colors(palette: &Palette, channel: UpdateChannel) -> (Color32, Co
         UpdateChannel::Beta => {
             let accent = link_accent(palette);
             let tint = accent.lerp_to_gamma(palette.text, 0.25);
-            (
-                palette
-                    .overlay
-                    .lerp_to_gamma(tint, if palette.dark { 0.11 } else { 0.09 }),
-                tint,
-            )
+            let fill = tinted(palette, tint, if palette.dark { 0.11 } else { 0.09 });
+            (fill, tint)
         }
         UpdateChannel::Dev => {
             let accent = link_accent(palette);
-            (
-                palette
-                    .overlay
-                    .lerp_to_gamma(accent, if palette.dark { 0.15 } else { 0.11 }),
-                accent,
-            )
+            let fill = tinted(palette, accent, if palette.dark { 0.15 } else { 0.11 });
+            (fill, accent)
         }
     }
 }
@@ -635,6 +638,30 @@ pub fn show_entries(ui: &mut egui::Ui, palette: &Palette, entries: &[Entry], all
 mod tests {
     use super::*;
     use crate::whats_new::parse;
+
+    /// The pills of a dialog were mixed for the fill of a theme's glass, and
+    /// were gone where the page behind gave the glass that very shade.
+    #[test]
+    fn a_dialogs_pills_show_over_glass_of_any_shade() {
+        let candy = crate::native_theme::presets::by_id("builtin:cotton-candy").unwrap();
+        let theme = crate::native_theme::resolve(candy, false, 1).unwrap();
+        let palette = theme.palette;
+        crate::native_theme::set(Some(std::sync::Arc::new(theme)));
+        let stable = channel_colors(&palette, UpdateChannel::Stable).0;
+        let dev = channel_colors(&palette, UpdateChannel::Dev).0;
+        for shade in 190..=255u8 {
+            let glass = Color32::from_gray(shade);
+            for fill in [tonal_fill(&palette, 0.06), stable, dev] {
+                let seen = glass.blend(fill);
+                let step = glass.g().abs_diff(seen.g());
+                assert!(step >= 6, "{fill:?} on {shade}: {seen:?}");
+            }
+        }
+        crate::native_theme::clear();
+        let plain = Palette::light();
+        let flat = plain.overlay.lerp_to_gamma(plain.text, 0.06);
+        assert_eq!(tonal_fill(&plain, 0.06), flat);
+    }
 
     fn entry(version: &str, notes: &str) -> Entry {
         Entry {

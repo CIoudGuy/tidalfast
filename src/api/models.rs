@@ -1146,6 +1146,8 @@ pub enum FeedItem {
     },
     /// A new monthly mix ("September 2026").
     Mix(Mix),
+    /// A new playlist.
+    Playlist(Playlist),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

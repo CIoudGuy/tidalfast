@@ -867,7 +867,10 @@ fn stacked_hero_with_spatial(
     let mut title_rect: Option<Rect> = None;
     for (index, galley) in titles.into_iter().enumerate() {
         let top = y + (40.0 - title_row) / 2.0 + title_row * index as f32;
-        let rect = Rect::from_min_size(pos2(center - galley.size().x / 2.0, top), galley.size());
+        // A word wider than the page starts at its left edge and is cut at
+        // the right one, as TIDAL's centred text is.
+        let left = (center - galley.size().x / 2.0).max(block.left());
+        let rect = Rect::from_min_size(pos2(left, top), galley.size());
         title_rect = Some(title_rect.map_or(rect, |first| first.union(rect)));
         ui.painter().galley(rect.min, galley, title_color);
     }
@@ -975,15 +978,9 @@ fn stacked_hero_with_spatial(
     }
 }
 
-/// The colour of a header's description on dark surfaces (TIDAL #afafb6).
-const DESCRIPTION: egui::Color32 = egui::Color32::from_rgb(0xaf, 0xaf, 0xb6);
-
+/// The colour of a header's description.
 fn description_color(palette: &theme::Palette) -> egui::Color32 {
-    if palette.dark {
-        DESCRIPTION
-    } else {
-        palette.secondary
-    }
+    palette.second_line()
 }
 
 /// TIDAL's meta line: 10-point semibold capitals with 1.2 points of
@@ -1345,6 +1342,12 @@ pub fn actions_row(
         set,
         stacked_header(actions.play_uri.as_deref(), ui.available_width()),
     );
+    let mut fit = fit;
+    if let Some(uri) = &actions.play_uri {
+        let play = play_face(app, uri).1;
+        let shuffle = gettext(app.locale, "Shuffle");
+        fit.widen_pills(ui, set, [&play, &shuffle]);
+    }
     let pill_rect = allocate_header(ui, &fit);
     let btn_rect = pill_rect;
     let name = actions.name.to_string();
@@ -2147,6 +2150,20 @@ const HERO_CONTROLS_GAP: f32 = 48.0;
 /// The gap between the controls and the track table (TIDAL: 48).
 pub(super) const HERO_TABLE_GAP: f32 = 48.0;
 
+/// The colour a plugin gives a header pill's words or icon. One that colours
+/// words alone (cover-colored-ui's pale `span { color }`) loses to the pill's
+/// own where they could not be read on its fill.
+fn pill_ink(
+    ink: Option<egui::Color32>,
+    pill: Option<super::plugin_dom::HeaderPill>,
+    palette: &Palette,
+    primary: bool,
+) -> Option<egui::Color32> {
+    let fill = native_pill(palette, primary, 0.0).0;
+    let bare = pill.is_none_or(|p| p.fill.is_none()) && fill.a() == 255;
+    ink.filter(|ink| !bare || super::plugin_dom::contrast(*ink, fill) >= 2.0)
+}
+
 /// Play (white, `primary`) or Shuffle (white at 8 %): 160 x 48 pills (as
 /// wide as [`header_fit`] leaves them) with a 16-point icon and a 16-point
 /// semibold label 8 apart.
@@ -2184,8 +2201,9 @@ pub(super) fn header_pill_width(
     // `:hover` rule joins it (css.js `themedTidalSheet`), which a theme's
     // lighter fill loses to and an `!important` one beats, as in TIDAL.
     let themed = super::plugin_dom::header_pill(primary);
+    let pill_ink = |ink| pill_ink(ink, themed, palette, primary);
     let (fill, ink) = match themed {
-        Some(t) => (t.fill.unwrap_or(fill), t.ink.unwrap_or(ink)),
+        Some(t) => (t.fill.unwrap_or(fill), pill_ink(t.ink).unwrap_or(ink)),
         None => (fill, ink),
     };
     let fill = if ui.is_enabled() {
@@ -2247,11 +2265,7 @@ pub(super) fn header_pill_width(
         ui.painter()
             .rect_stroke(rect, corner, stroke, egui::StrokeKind::Inside);
     }
-    let galley = ui.painter().layout_no_wrap(
-        super::plugin_dom::pill_label(primary, label).into_owned(),
-        super::plugin_dom::pill_font(primary, theme::semibold(16.0), 600),
-        ink,
-    );
+    let galley = pill_words(ui, primary, label, ink, width - PILL_ICON_ROOM);
     let content = 16.0 + 8.0 + galley.size().x;
     let start = rect.center().x - content / 2.0;
     // Lucide's glyphs sit inside a padded box; 20 draws TIDAL's 16. A
@@ -2262,7 +2276,7 @@ pub(super) fn header_pill_width(
         icon,
         Rect::from_center_size(pos2(start + 8.0, rect.center().y), Vec2::splat(20.0)),
         20.0,
-        super::plugin_dom::pill_icon(primary).unwrap_or(ink),
+        pill_ink(super::plugin_dom::pill_icon(primary)).unwrap_or(ink),
     );
     ui.painter().galley(
         pos2(start + 24.0, rect.center().y - galley.size().y / 2.0),
@@ -2307,11 +2321,12 @@ pub(super) fn header_round_pill(
     };
     let (fill, ink) = native_pill(palette, primary, hovered);
     let themed = super::plugin_dom::header_pill(primary);
+    let pill_ink = |ink| pill_ink(ink, themed, palette, primary);
     let (fill, ink) = match themed {
         Some(t) => (
             t.fill
                 .unwrap_or_else(|| super::plugin_dom::surface(pill_key, fill)),
-            t.ink.unwrap_or(ink),
+            pill_ink(t.ink).unwrap_or(ink),
         ),
         None => (super::plugin_dom::surface(pill_key, fill), ink),
     };
@@ -2366,7 +2381,7 @@ pub(super) fn header_round_pill(
             egui::StrokeKind::Inside,
         );
     }
-    let icon_ink = super::plugin_dom::pill_icon(primary).unwrap_or(ink);
+    let icon_ink = pill_ink(super::plugin_dom::pill_icon(primary)).unwrap_or(ink);
     theme::paint_icon(
         ui,
         icon,
@@ -2385,15 +2400,29 @@ pub(crate) fn native_pill(
     primary: bool,
     hovered: f32,
 ) -> (egui::Color32, egui::Color32) {
-    if crate::native_theme::is_active() {
-        if primary {
-            let fill = crate::motion::blend(
-                palette.primary_fill(false),
-                palette.primary_fill(true),
-                hovered,
+    if let Some(native) = crate::native_theme::active() {
+        if primary && let Some((fill, ink)) = native.button {
+            return (
+                crate::motion::blend(
+                    fill,
+                    crate::native_theme::resolve::composite_over(
+                        egui::Color32::from_white_alpha(28),
+                        fill,
+                    ),
+                    hovered,
+                ),
+                ink,
             );
+        }
+        if primary {
+            // The theme's own fill: the colour a plugin gives TIDAL's words
+            // (cover-colored-ui) fills no button in TIDAL, and the label in
+            // that colour could not be read on it.
+            let own = native.palette;
+            let fill =
+                crate::motion::blend(own.primary_fill(false), own.primary_fill(true), hovered);
             let bg = crate::native_theme::resolve::composite_over(fill, palette.window);
-            let ink = crate::native_theme::ensure_contrast(palette.on_primary(), bg, 4.5);
+            let ink = crate::native_theme::ensure_contrast(own.on_primary(), bg, 4.5);
             return (fill, ink);
         }
         let fill = if palette.dark {
@@ -2413,7 +2442,7 @@ pub(crate) fn native_pill(
         let ink = crate::native_theme::ensure_contrast(palette.text, bg, 4.5);
         return (fill, ink);
     }
-    if !palette.dark && !palette.themed && !primary {
+    if super::plugin_dom::light_look(palette) && !primary {
         return (
             crate::motion::blend(
                 egui::Color32::from_black_alpha(18),
@@ -2488,6 +2517,7 @@ fn header_action_drawn(
         let card = super::plugin_dom::part_card(&key);
         let slot = card.as_ref().map(|_| ui.painter().add(egui::Shape::Noop));
         let icon_base = if super::plugin_dom::is_themed()
+            && !super::plugin_dom::light_root()
             && !ui.visuals().dark_mode
             && tint == ui.visuals().text_color()
         {
@@ -2592,6 +2622,30 @@ pub(super) fn captioned_button(
     }
 }
 
+/// A header pill's words on one line, ending in an ellipsis where the pill
+/// cannot be as wide as they are.
+fn pill_words(
+    ui: &egui::Ui,
+    primary: bool,
+    label: &str,
+    ink: egui::Color32,
+    room: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        super::plugin_dom::pill_label(primary, label).into_owned(),
+        egui::TextFormat::simple(
+            super::plugin_dom::pill_font(primary, theme::semibold(16.0), 600),
+            ink,
+        ),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+/// The pill's 16-point icon and the 8 between it and the words.
+const PILL_ICON_ROOM: f32 = 24.0;
+/// The room kept at each end of a pill widened for its words.
+const PILL_PADDING: f32 = 12.0;
 const PILL_WIDTH: f32 = 160.0;
 /// TIDAL's pills beside a captioned button in a header narrower than
 /// [`HEADER_NARROW`] (its album at 314: Play and Shuffle 114, then Added).
@@ -2663,6 +2717,44 @@ pub(super) struct HeaderFit {
 }
 
 impl HeaderFit {
+    /// Widens Play and Shuffle for words that are longer than TIDAL's
+    /// English ones (German "Zufallswiedergabe"), as far as the header has
+    /// room for them beside the buttons `set` still shows.
+    pub fn widen_pills(&mut self, ui: &egui::Ui, set: HeaderButtons, labels: [&str; 2]) {
+        if self.round {
+            return;
+        }
+        let words = [(true, labels[0]), (false, labels[1])].map(|(primary, label)| {
+            pill_words(
+                ui,
+                primary,
+                label,
+                egui::Color32::PLACEHOLDER,
+                f32::INFINITY,
+            )
+            .size()
+            .x
+        });
+        let need = words[0].max(words[1]) + PILL_ICON_ROOM + 2.0 * PILL_PADDING;
+        let count = match self.tier {
+            HeaderTier::Wide => set.all,
+            HeaderTier::Medium => set.all - usize::from(set.share) - usize::from(set.credits),
+            HeaderTier::Narrow { first, more } => usize::from(first) + usize::from(more),
+        };
+        let buttons = if count == 0 {
+            0.0
+        } else {
+            GROUP_GAP + group_width(count, self.btn_w, self.btn_gap)
+        };
+        let beside = ui.available_width() - buttons;
+        // The gap between the pills closes before a word is cut.
+        if need > (beside - self.pill_gap) / 2.0 {
+            self.pill_gap = self.pill_gap.min(8.0);
+        }
+        let room = (beside - self.pill_gap) / 2.0;
+        self.pill_w = need.min(room).max(self.pill_w);
+    }
+
     /// Every button but Credits and Share shows.
     pub fn keeps_all(&self) -> bool {
         !matches!(self.tier, HeaderTier::Narrow { .. })
@@ -2929,12 +3021,32 @@ pub(super) fn captioned_parts(
         } else {
             rect.center().y
         };
-        let galley =
+        // A caption wider than the button and the gap beside it (Russian
+        // "Artist radio") wraps under the icon instead of running over its
+        // neighbours. One only a little wider ("Save as playlist") stays on
+        // its line.
+        let line =
             ui.painter()
                 .layout_no_wrap(caption.to_string(), theme::semibold(12.0), label_color);
-        let r = egui::Align2::CENTER_CENTER.anchor_size(pos2(rect.center().x, y), galley.size());
+        let wrap = if line.size().x <= width + GROUP_GAP {
+            f32::INFINITY
+        } else {
+            width
+        };
+        let mut job = egui::text::LayoutJob::simple(
+            caption.to_string(),
+            theme::semibold(12.0),
+            label_color,
+            wrap,
+        );
+        job.wrap.max_rows = 2;
+        job.halign = egui::Align::Center;
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let first_row = galley.rows.first().map_or(0.0, |row| row.height());
+        let pos = pos2(rect.center().x, y - first_row / 2.0);
+        let r = galley.rect.translate(pos.to_vec2());
         if caption_shown == Shown::Drawn {
-            ui.painter().galley(r.min, galley, label_color);
+            ui.painter().galley(pos, galley, label_color);
         }
         r
     });
@@ -4077,12 +4189,6 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
         partial_playlist,
         picked_playlist_indices,
     );
-    // Escape clears the current selection.
-    if app.picked_rows(&table.page).is_some()
-        && ui.input(|input| input.key_pressed(egui::Key::Escape))
-    {
-        app.clear_picked_rows();
-    }
     if let Some(slot) = move_slot {
         // Draw the destination line between shifted rows.
         let y = list_top + slot as f32 * row_height;
@@ -8781,6 +8887,189 @@ mod tests {
         assert_eq!(order, [line.as_str(), keys::PAGE_META]);
     }
 
+    /// Escape closes what is on top: the table cleared its selection by
+    /// itself, under a dialog or a menu that the same press closed. The
+    /// app's own shortcuts clear it once nothing is in front.
+    #[test]
+    fn escape_on_a_dialog_keeps_the_picked_rows() {
+        let mut table = KeyboardTable::new();
+        table.frame(vec![]);
+        let page = Page::Playlist("test".into());
+        table.modified_key(egui::Key::A, egui::Modifiers::COMMAND);
+        let picked = table.app.picked_rows(&page).map(|rows| rows.len());
+        assert!(picked > Some(1), "{picked:?}");
+        table.app.dialog = Some(crate::model::Dialog::Shortcuts);
+        table.key(egui::Key::Escape);
+        assert_eq!(table.app.picked_rows(&page).map(|rows| rows.len()), picked);
+    }
+
+    /// Every text a frame painted, with the rect of its words.
+    fn painted_words(output: &egui::FullOutput) -> Vec<(String, Rect)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_string(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// German Play and Shuffle are longer than the English ones TIDAL's
+    /// pills are sized for: "Zufallswiedergabe" ran out of its pill and over
+    /// "Wiedergabe" on an album in the smallest window.
+    #[test]
+    fn long_header_pill_words_stay_in_their_pills() {
+        for width in [200.0, 424.0, 900.0] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            theme::install(&ctx);
+            let mut app = test_app();
+            app.locale = crate::i18n::Locale::from_language_tag("de-DE").expect("German");
+            let mut checked = 0;
+            for frame in 0..2 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(width, 600.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| actions_row(&mut app, ui, album_header(), None),
+                );
+                output.textures_delta.clear();
+                if frame == 0 {
+                    continue;
+                }
+                let nodes = output
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .clone();
+                for (words, rect) in painted_words(&output) {
+                    if !(words.starts_with("Wieder") || words.starts_with("Zufall")) {
+                        continue;
+                    }
+                    let button = nodes
+                        .iter()
+                        .find(|(_, node)| node.label() == Some(words.as_str()))
+                        .and_then(|(_, node)| node.bounds())
+                        .expect("the pill");
+                    assert!(
+                        rect.left() >= button.x0 as f32 - 0.5
+                            && rect.right() <= button.x1 as f32 + 0.5,
+                        "{width}: {words} at {rect:?} leaves {button:?}"
+                    );
+                    checked += 1;
+                }
+            }
+            app.backend.shutdown();
+            assert_eq!(checked, 2, "{width}");
+        }
+    }
+
+    /// A caption longer than its 80-point button ("Artist radio" in
+    /// Russian) ran over the buttons beside it.
+    #[test]
+    fn a_long_button_caption_stays_over_its_button() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.horizontal(|ui| {
+                captioned_button(ui, &Palette::dark(), Icon::Radio, "Радио исполнителя");
+                captioned_button(ui, &Palette::dark(), Icon::Share, "Поделиться");
+            });
+        });
+        output.textures_delta.clear();
+        let words = painted_words(&output);
+        assert_eq!(words.len(), 2);
+        for (text, rect) in &words {
+            assert!(rect.width() <= BUTTON_WIDTH + 0.5, "{text}: {rect:?}");
+        }
+        assert!(
+            words[0].1.right() <= words[1].1.left(),
+            "the captions overlap: {words:?}"
+        );
+    }
+
+    /// TIDAL's buttons have 8 between them, which a caption a few points
+    /// wider than its button can use: "Save as playlist" was broken in two,
+    /// its second line under the button, on every radio page.
+    #[test]
+    fn a_caption_a_little_wider_than_its_button_stays_on_one_line() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.horizontal(|ui| {
+                captioned_button(ui, &Palette::dark(), Icon::CirclePlus, "Save as playlist");
+                captioned_button(ui, &Palette::dark(), Icon::Radio, "K\u{fc}nstler-Radio");
+            });
+        });
+        output.textures_delta.clear();
+        let words = painted_words(&output);
+        assert_eq!(words.len(), 2);
+        for (text, rect) in &words {
+            assert!(rect.height() < 20.0, "{text} is on two lines: {rect:?}");
+        }
+    }
+
+    /// A stacked header's title word wider than the page was centred, so
+    /// both its ends were cut and its first letters never showed.
+    #[test]
+    fn a_stacked_titles_long_word_starts_at_the_pages_edge() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = test_app();
+        let title = "Pneumonoultramicroscopicsilicovolcanoconiosis";
+        let mut left = None;
+        for _ in 0..2 {
+            let mut page_left = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(314.0, 900.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    page_left = ui.max_rect().left();
+                    hero(
+                        &mut app,
+                        ui,
+                        Hero {
+                            images: HeroImages::default(),
+                            liked: false,
+                            kind: "Playlist".into(),
+                            title,
+                            description: None,
+                            byline: Vec::new(),
+                            avatar: None,
+                            round: false,
+                            meta: Vec::new(),
+                            badge: None,
+                            title_color: None,
+                            radio: false,
+                            add_collaborator: None,
+                            stack_narrow: true,
+                        },
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            left = painted_words(&output)
+                .into_iter()
+                .find(|(text, _)| text == title)
+                .map(|(_, rect)| (rect.left(), page_left));
+        }
+        app.backend.shutdown();
+        let (left, page_left) = left.expect("the title is drawn");
+        assert!(left >= page_left - 0.5, "{left} is left of {page_left}");
+    }
+
     /// The cover a header draws in a page `width` wide.
     fn hero_cover_bounds(stack_narrow: bool, width: f32) -> egui::accesskit::Rect {
         let ctx = egui::Context::default();
@@ -9451,7 +9740,8 @@ mod tests {
 
         // Header descriptions use readable secondary ink in Light mode, not pale #afafb6.
         assert_eq!(description_color(&light), light.secondary);
-        assert_eq!(description_color(&Palette::dark()), DESCRIPTION);
+        let tidal = egui::Color32::from_rgb(0xaf, 0xaf, 0xb6);
+        assert_eq!(description_color(&Palette::dark()), tidal);
 
         // Light community themes without a contrast token still get dark-alpha filter outlines.
         let mut light_themed = Palette::light();

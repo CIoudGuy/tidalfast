@@ -145,7 +145,7 @@ impl Pending {
             if listens_any(&node.listens, &TRANSITION_KINDS) {
                 // A new element moves from the style it had at its first
                 // style pass, if it carries one.
-                if let Some(from) = was.map(|n| &n.style).or(node.from.as_ref()) {
+                if let Some(from) = was.map(|n| &n.style).or(node.from.as_deref()) {
                     self.transitions(
                         DomTarget::Node(node.id),
                         from,

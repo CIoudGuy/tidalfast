@@ -5,7 +5,10 @@ use egui::{
     Ui, pos2, vec2,
 };
 
-use crate::native_theme::{BackgroundSpec, NativeTheme, ThemeMode, ThemeVariant};
+use crate::native_theme::importer::NO_RULES;
+use crate::native_theme::{
+    DRAFT_ID, NativeTheme, NativeThemeStore, PaletteSpec, ThemeMode, ThemeVariant,
+};
 use crate::theme::{self, Palette};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -129,34 +132,18 @@ const STARTERS: &[StarterPalette] = &[
 ];
 
 fn apply_starter(v: &mut ThemeVariant, sp: &StarterPalette) {
-    v.palette.window = Some(sp.window);
-    v.palette.main = Some(sp.window);
-    v.palette.panel = Some(sp.panel);
-    v.palette.sidebar = Some(sp.panel);
-    v.palette.player_bar = Some(sp.panel);
-    v.palette.surface = Some(sp.surface);
-    v.palette.card = Some(sp.surface);
-    v.palette.overlay = Some(sp.overlay);
-    v.palette.accent = Some(sp.accent);
-    v.palette.text = Some(sp.text);
-    v.palette.secondary = Some(sp.secondary);
-    v.palette.dim = Some(sp.dim);
-    v.palette.hairline = Some(sp.hairline);
-    match &mut v.background {
-        BackgroundSpec::Solid(c) => *c = sp.window,
-        BackgroundSpec::Layered { base, .. } => *base = sp.window,
-        _ => {}
-    }
-    for reg in [
-        &mut v.regions.sidebar,
-        &mut v.regions.player_bar,
-        &mut v.regions.topbar,
-        &mut v.regions.queue,
-    ] {
-        if reg.blur_px > 0.0 || reg.opacity < 0.99 || reg.fill.is_some() {
-            reg.fill = Some(sp.panel);
-        }
-    }
+    v.repaint(PaletteSpec {
+        window: Some(sp.window),
+        panel: Some(sp.panel),
+        surface: Some(sp.surface),
+        overlay: Some(sp.overlay),
+        accent: Some(sp.accent),
+        text: Some(sp.text),
+        secondary: Some(sp.secondary),
+        dim: Some(sp.dim),
+        hairline: Some(sp.hairline),
+        ..PaletteSpec::default()
+    });
 }
 
 /// Compact 1-click starter palettes strip shown in the Colors tab.
@@ -241,6 +228,10 @@ pub(super) fn apply_css_into_draft(draft: &mut NativeTheme, css: &str) -> Result
         imported.name = name;
     }
     imported.builtin = false;
+    // Text that styles nothing (an address, a note) would blank the theme.
+    if report.warnings.iter().any(|w| w == NO_RULES) {
+        return Err(NO_RULES.into());
+    }
     let sanitized = imported.sanitized();
     *draft = sanitized;
     if report.warnings.is_empty() {
@@ -254,23 +245,72 @@ pub(super) fn apply_css_into_draft(draft: &mut NativeTheme, css: &str) -> Result
     }
 }
 
+/// `raw` with the draft's id and name where it leaves them out, or `None` when
+/// it has both or is not a JSON object.
+fn with_identity(raw: &str, draft: &NativeTheme) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let map = value.as_object_mut()?;
+    let mut filled = false;
+    for (key, own) in [("id", &draft.id), ("name", &draft.name)] {
+        let left_out = map
+            .get(key)
+            .is_none_or(|v| v.as_str().is_some_and(|s| s.trim().is_empty()));
+        if left_out {
+            map.insert(key.into(), own.as_str().into());
+            filled = true;
+        }
+    }
+    filled.then(|| value.to_string())
+}
+
 /// Parses `.tidalfast-theme.json` straight into `draft`, preserving its id when
-/// omitted and validating safely before mutating `draft`.
-pub(super) fn apply_json_into_draft(draft: &mut NativeTheme, raw: &str) -> Result<String, String> {
+/// omitted and validating safely before mutating `draft`. The draft also keeps
+/// its id when the pasted one belongs to another theme, which saving would
+/// otherwise write over.
+pub(super) fn apply_json_into_draft(
+    draft: &mut NativeTheme,
+    raw: &str,
+    store: &NativeThemeStore,
+) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("JSON is empty.".into());
     }
-    let mut parsed = NativeTheme::from_local_json_str(trimmed)?;
-    if parsed.id.trim().is_empty() {
+    let filled = with_identity(trimmed, draft);
+    let mut parsed = NativeTheme::from_local_json_str(filled.as_deref().unwrap_or(trimmed))?;
+    let canon = crate::native_theme::store::canonicalize_id(&parsed.id);
+    if canon.as_deref() == Some(DRAFT_ID)
+        || canon.is_none()
+        || store
+            .stored_under(&parsed.id)
+            .is_some_and(|other| other.id != draft.id)
+    {
         parsed.id = draft.id.clone();
-    }
-    if parsed.name.trim().is_empty() {
-        parsed.name = draft.name.clone();
     }
     parsed.builtin = false;
     *draft = parsed.sanitized();
     Ok("JSON applied".into())
+}
+
+/// What an Apply button does: puts the text into the draft and keeps the
+/// Editing side on a side the draft has.
+pub(super) fn apply_code(
+    mode: CodeMode,
+    draft: &mut NativeTheme,
+    edit_dark: &mut bool,
+    raw: &str,
+    store: &NativeThemeStore,
+) -> Result<String, String> {
+    let msg = match mode {
+        CodeMode::Css => apply_css_into_draft(draft, raw)?,
+        CodeMode::Json => apply_json_into_draft(draft, raw, store)?,
+    };
+    *edit_dark = match (draft.mode, &draft.dark, &draft.light) {
+        (ThemeMode::Dark, ..) | (ThemeMode::Adaptive, Some(_), None) => true,
+        (ThemeMode::Light, ..) | (ThemeMode::Adaptive, None, Some(_)) => false,
+        _ => *edit_dark,
+    };
+    Ok(msg)
 }
 
 fn mode_pills(ui: &mut Ui, p: &Palette, mode: &mut CodeMode) -> bool {
@@ -333,6 +373,7 @@ pub(super) fn draw_code_tab(
     edit_dark: &mut bool,
     revision: u64,
     state: &mut CodeEditorState,
+    store: &NativeThemeStore,
 ) -> (bool, CodeAction) {
     let mut changed = false;
     let mut action = CodeAction::None;
@@ -398,13 +439,8 @@ pub(super) fn draw_code_tab(
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    match apply_css_into_draft(draft, &state.css_buf) {
+                    match apply_code(CodeMode::Css, draft, edit_dark, &state.css_buf, store) {
                         Ok(msg) => {
-                            if draft.mode == ThemeMode::Light && draft.dark.is_none() {
-                                *edit_dark = false;
-                            } else if draft.mode == ThemeMode::Dark && draft.light.is_none() {
-                                *edit_dark = true;
-                            }
                             if let Ok(pretty) = draft.to_json_pretty() {
                                 state.json_buf = pretty;
                             }
@@ -506,7 +542,7 @@ pub(super) fn draw_code_tab(
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    match apply_json_into_draft(draft, &state.json_buf) {
+                    match apply_code(CodeMode::Json, draft, edit_dark, &state.json_buf, store) {
                         Ok(msg) => {
                             state.status = Some((false, msg));
                             changed = true;
@@ -582,6 +618,7 @@ pub(super) fn draw_code_tab(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_theme::BackgroundSpec;
 
     #[test]
     fn css_and_json_code_apply_validate_and_preserve_identity() {
@@ -607,14 +644,15 @@ mod tests {
         );
 
         let snap = draft.clone();
-        assert!(apply_json_into_draft(&mut draft, "{ bad json").is_err());
+        let store = NativeThemeStore::default();
+        assert!(apply_json_into_draft(&mut draft, "{ bad json", &store).is_err());
         assert_eq!(draft, snap, "invalid JSON must not mutate draft");
 
         let json = draft
             .to_json_pretty()
             .unwrap()
             .replace("#8AB0F5", "#FF66AA");
-        apply_json_into_draft(&mut draft, &json).expect("valid json");
+        apply_json_into_draft(&mut draft, &json, &store).expect("valid json");
         assert_eq!(
             draft.dark.as_ref().and_then(|v| v.palette.accent),
             Some(Color32::from_rgb(0xff, 0x66, 0xaa))
@@ -631,5 +669,100 @@ mod tests {
             v.background,
             BackgroundSpec::Solid(Color32::from_rgb(0x1E, 0x1E, 0x2E))
         );
+
+        // Parts with a fill of their own take the palette's as well.
+        let own = Some(Color32::from_rgb(0xF8, 0x8D, 0xF6));
+        v.regions.menu.fill = own;
+        v.regions.cards.fill = own;
+        v.regions.titlebar.fill = own;
+        v.regions.dialog = Some(v.regions.menu);
+        v.palette.surface_hover = own;
+        apply_starter(&mut v, &STARTERS[3]);
+        assert_eq!(v.regions.menu.fill, v.palette.overlay);
+        assert_eq!(v.regions.cards.fill, v.palette.surface);
+        assert_eq!(v.regions.titlebar.fill, v.palette.window);
+        assert_eq!((v.regions.dialog, v.palette.surface_hover), (None, None));
+    }
+
+    fn dark_draft(id: &str) -> NativeTheme {
+        NativeTheme {
+            id: id.into(),
+            name: "Draft".into(),
+            dark: Some(ThemeVariant::default()),
+            ..NativeTheme::default()
+        }
+    }
+
+    #[test]
+    fn pasted_json_never_takes_over_another_themes_id() {
+        let mut store = NativeThemeStore::default();
+        store.save(dark_draft("user:other")).unwrap();
+        store.save(dark_draft("user:mine")).unwrap();
+        for pasted in [
+            "user:other",
+            "user:Other",
+            "user:theme-studio-draft",
+            "user:Theme Studio Draft",
+            "theme-studio-draft",
+            "user:theme_studio_draft",
+            "builtin:nord",
+        ] {
+            let mut draft = dark_draft("user:mine");
+            let json = dark_draft(pasted).to_json_pretty().unwrap();
+            apply_json_into_draft(&mut draft, &json, &store).unwrap();
+            assert_eq!(draft.id, "user:mine", "{pasted}");
+        }
+        let mut draft = dark_draft("user:mine");
+        let json = dark_draft("user:new-one").to_json_pretty().unwrap();
+        apply_json_into_draft(&mut draft, &json, &store).unwrap();
+        assert_eq!(draft.id, "user:new-one");
+    }
+
+    #[test]
+    fn pasted_json_without_an_id_or_name_keeps_the_drafts() {
+        let store = NativeThemeStore::default();
+        let mut draft = dark_draft("user:mine");
+        apply_json_into_draft(&mut draft, r#"{ "mode": "light" }"#, &store).unwrap();
+        assert_eq!(draft.id, "user:mine");
+        assert_eq!(draft.name, "Draft");
+        assert_eq!(draft.mode, ThemeMode::Light);
+    }
+
+    #[test]
+    fn applied_code_moves_the_editing_side_to_one_the_theme_has() {
+        let store = NativeThemeStore::default();
+        let mut light = dark_draft("user:mine");
+        light.mode = ThemeMode::Light;
+        light.light = light.dark.take();
+        let json = light.to_json_pretty().unwrap();
+        let mut draft = dark_draft("user:mine");
+        let mut edit_dark = true;
+        apply_code(CodeMode::Json, &mut draft, &mut edit_dark, &json, &store).unwrap();
+        assert!(!edit_dark, "light theme pasted as JSON");
+
+        let css = "@media (prefers-color-scheme: light) { \
+                   :root { --wave-color-solid-accent-fill: #c02030; } }";
+        let mut draft = dark_draft("user:mine");
+        let mut edit_dark = true;
+        apply_code(CodeMode::Css, &mut draft, &mut edit_dark, css, &store).unwrap();
+        assert_eq!(draft.mode, ThemeMode::Adaptive);
+        assert!(draft.dark.is_none());
+        assert!(!edit_dark, "stylesheet for the light scheme only");
+    }
+
+    #[test]
+    fn css_that_styles_nothing_is_an_error_and_changes_nothing() {
+        for text in [
+            "https://example.com/theme.css",
+            "just some words",
+            "/* a note */",
+        ] {
+            let mut draft = dark_draft("user:mine");
+            draft.dark.as_mut().unwrap().palette.accent = Some(Color32::RED);
+            let before = draft.clone();
+            let err = apply_css_into_draft(&mut draft, text).expect_err(text);
+            assert_eq!(err, "Stylesheet contained no active CSS rules");
+            assert_eq!(draft, before);
+        }
     }
 }

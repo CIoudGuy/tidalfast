@@ -78,6 +78,44 @@ impl SocialLinks {
         out
     }
 
+    /// The types of the links `before` had that have been emptied since.
+    pub fn emptied_since(&self, before: &Self) -> Vec<&'static str> {
+        let filled = |links: &Self| {
+            [
+                (
+                    "OFFICIAL_HOMEPAGE",
+                    !links.official_homepage.trim().is_empty(),
+                ),
+                (
+                    "INSTAGRAM",
+                    !extract_handle(&links.instagram, &["instagram.com/"]).is_empty(),
+                ),
+                (
+                    "TIKTOK",
+                    !extract_handle(&links.tiktok, &["tiktok.com/"]).is_empty(),
+                ),
+                (
+                    "FACEBOOK",
+                    !extract_handle(&links.facebook, &["facebook.com/"]).is_empty(),
+                ),
+                (
+                    "TWITTER",
+                    !extract_handle(&links.twitter, &["twitter.com/", "x.com/"]).is_empty(),
+                ),
+                (
+                    "SNAPCHAT",
+                    !extract_handle(&links.snapchat, &["snapchat.com/add/"]).is_empty(),
+                ),
+            ]
+        };
+        filled(before)
+            .into_iter()
+            .zip(filled(self))
+            .filter(|((_, had), (_, has))| *had && !*has)
+            .map(|((kind, _), _)| kind)
+            .collect()
+    }
+
     pub fn to_external_links_json(&self) -> Vec<Value> {
         let mut out = Vec::new();
         if let Some(home) = normalize_homepage_url(&self.official_homepage) {
@@ -185,6 +223,8 @@ pub struct ProfilePatch {
     pub name: Option<String>,
     pub handle: Option<String>,
     pub external_links: Option<SocialLinks>,
+    /// Types of links emptied here, for TIDAL to remove.
+    pub removed_links: Vec<&'static str>,
     pub background_color: Option<String>,
     pub foreground_color: Option<String>,
     pub bio: Option<String>,
@@ -726,10 +766,16 @@ impl TidalClient {
             attrs.insert("handle".into(), json!(handle));
         }
         if let Some(links) = &patch.external_links {
-            attrs.insert(
-                "externalLinks".into(),
-                json!(links.to_external_links_json()),
+            // TIDAL changes the links it is sent by their type and keeps
+            // the others: one without an address is removed.
+            let mut sent = links.to_external_links_json();
+            sent.extend(
+                patch
+                    .removed_links
+                    .iter()
+                    .map(|kind| json!({"meta": {"type": kind}})),
             );
+            attrs.insert("externalLinks".into(), json!(sent));
         }
         if let Some(bg) = &patch.background_color {
             attrs.insert("backgroundColor".into(), json!(bg));
@@ -1272,5 +1318,38 @@ mod tests {
             "{}",
             folder_reqs[1]
         );
+    }
+
+    /// TIDAL changes the links it is given by their type and keeps the rest:
+    /// an emptied one goes without an address, as its web player sends it.
+    #[tokio::test]
+    async fn an_emptied_link_is_sent_without_an_address() {
+        let (base, seen) = mock_studio_server(vec![r#"{}"#.into()]).await;
+        let mut draft = crate::studio::ProfileEditDraft::from_home(&StudioHome {
+            artist_id: 7,
+            external_links: SocialLinks {
+                official_homepage: "https://example.com".into(),
+                instagram: "me".into(),
+                tiktok: "me".into(),
+                ..SocialLinks::default()
+            },
+            ..StudioHome::default()
+        });
+        draft.link.clear();
+        draft.socials.instagram.clear();
+        mock_studio_client(&base)
+            .patch_artist_profile(7, &draft.build_patch())
+            .await
+            .unwrap();
+        let request = seen.lock().unwrap()[0].clone();
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let sent = body["data"]["attributes"]["externalLinks"]
+            .as_array()
+            .unwrap();
+        for kind in ["OFFICIAL_HOMEPAGE", "INSTAGRAM"] {
+            assert!(sent.contains(&json!({"meta": {"type": kind}})), "{sent:?}");
+        }
+        // One the profile never had is not sent at all.
+        assert_eq!(sent.len(), 3, "{sent:?}");
     }
 }

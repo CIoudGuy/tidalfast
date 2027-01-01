@@ -95,6 +95,7 @@ impl App {
     fn request_upload_tracks(&mut self, album_id: &str) {
         let list = self.uploads.tracks.entry(album_id.to_string()).or_default();
         if list.loading {
+            list.stale = true;
             return;
         }
         list.loading = true;
@@ -628,7 +629,13 @@ impl App {
             UploadResponse::List { first, result } => match result {
                 Ok(page) => {
                     let next = page.next.filter(|_| !page.items.is_empty());
+                    // Only the whole list says TIDAL has dropped a deleted
+                    // release: one page of it does not.
+                    let deleted = next.is_some().then(|| self.uploads.deleted.clone());
                     self.uploads.absorb(first, page.items);
+                    if let Some(deleted) = deleted {
+                        self.uploads.deleted = deleted;
+                    }
                     match next {
                         Some(cursor) => self.backend.api(ApiRequest::Upload(UploadRequest::List {
                             cursor: Some(cursor),
@@ -712,6 +719,7 @@ impl App {
             UploadResponse::Tracks { album_id, result } => {
                 let list = self.uploads.tracks.entry(album_id.clone()).or_default();
                 list.loading = false;
+                let again = std::mem::take(&mut list.stale);
                 match result {
                     Ok(tracks) => {
                         list.tracks = tracks;
@@ -729,6 +737,9 @@ impl App {
                         });
                     }
                     Err(error) => list.error = Some(error.to_string()),
+                }
+                if again {
+                    self.request_upload_tracks(&album_id);
                 }
                 let key = AlbumKey::Id(album_id.clone());
                 if self.uploads.scanning(&key) {
@@ -878,15 +889,31 @@ impl App {
     }
 
     fn upload_file_done(&mut self, job: u64, index: usize, result: ApiResult<String>) {
-        let Some(file) = self
+        let same = |file: &crate::uploads::PendingFile| file.job == job && file.index == index;
+        let Some(album) = self
             .uploads
             .files
-            .iter_mut()
-            .find(|file| file.job == job && file.index == index)
+            .iter()
+            .find(|file| same(file))
+            .map(|file| file.album.clone())
         else {
             return;
         };
-        let album = file.album.clone();
+        // A release deleted here: its file fails because it is gone, which
+        // is not news, and it is not deleted a second time.
+        let deleted = self
+            .uploads
+            .album_id(&album)
+            .is_some_and(|id| self.uploads.deleted.contains(&id))
+            || matches!(album, AlbumKey::Job(job)
+                if self.uploads.pending.iter().any(|p| p.job == job && p.failed));
+        if deleted {
+            self.uploads.files.retain(|file| !same(file));
+            return;
+        }
+        let Some(file) = self.uploads.files.iter_mut().find(|file| same(file)) else {
+            return;
+        };
         match result {
             Ok(track_id) => file.progress = FileProgress::Sent { track_id },
             Err(error) => {
@@ -1346,6 +1373,107 @@ mod tests {
             &app.dialog,
             Some(Dialog::Upload(dialog)) if matches!(**dialog, UploadDialog::Organize { .. })
         ));
+        app.backend.shutdown();
+    }
+
+    /// A release deleted while its file is still going: the file fails
+    /// because the release is gone, which is not news, and it is not
+    /// deleted a second time.
+    #[test]
+    fn a_release_deleted_while_uploading_is_left_alone() {
+        let mut app = app("delete-uploading");
+        let ctx = egui::Context::default();
+        app.handle_upload_action(UploadAction::AsSingle(file()), &ctx);
+        let UploadRequest::CreateAlbum { job, .. } = app.backend.take_upload_requests()[0].clone()
+        else {
+            panic!("the release is made first");
+        };
+        app.handle_api(ApiResponse::Upload(UploadResponse::AlbumCreated {
+            job,
+            result: Ok("900".into()),
+        }));
+        app.handle_upload_action(UploadAction::DeleteAlbum(AlbumKey::Job(job)), &ctx);
+        app.backend.take_upload_requests();
+        app.toasts.clear();
+        app.handle_api(ApiResponse::Upload(UploadResponse::FileDone {
+            job,
+            index: 0,
+            result: Err(crate::api::ApiError::Network("gone".into())),
+        }));
+        let requests = app.backend.take_upload_requests();
+        assert!(
+            !requests
+                .iter()
+                .any(|r| matches!(r, UploadRequest::DeleteAlbum { .. })),
+            "{requests:?}"
+        );
+        assert!(!app.toasts.iter().any(|t| t.kind == ToastKind::Error));
+        app.backend.shutdown();
+    }
+
+    /// Two changes in a row: the read asked for after the second one must
+    /// not be lost because the first one's read is still on its way.
+    #[test]
+    fn a_change_made_while_the_tracks_are_read_reads_them_again() {
+        let mut app = app("reread");
+        let ctx = egui::Context::default();
+        app.handle_upload_action(UploadAction::OpenAlbum(AlbumKey::Id("500".into())), &ctx);
+        app.backend.take_upload_requests();
+        let reorder = UploadRequest::Reorder {
+            album_id: "500".into(),
+            track_id: "t2".into(),
+            position: 1,
+        };
+        app.handle_api(ApiResponse::Upload(UploadResponse::Written {
+            what: Written::Album {
+                album_id: "500".into(),
+            },
+            request: Box::new(reorder),
+            result: Ok(()),
+        }));
+        app.backend.take_upload_requests();
+        // The read sent before the change answers with the old order.
+        app.handle_api(ApiResponse::Upload(UploadResponse::Tracks {
+            album_id: "500".into(),
+            result: Ok(Vec::new()),
+        }));
+        let requests = app.backend.take_upload_requests();
+        assert!(
+            requests.contains(&UploadRequest::Tracks {
+                album_id: "500".into()
+            }),
+            "{requests:?}"
+        );
+        app.backend.shutdown();
+    }
+
+    /// A deleted release on the list's second page stays hidden while TIDAL
+    /// still lists it: the first page alone does not say it is gone.
+    #[test]
+    fn a_deleted_release_of_a_later_page_stays_hidden() {
+        let mut app = app("page-two");
+        let ctx = egui::Context::default();
+        let release = |id: &str| UploadAlbum {
+            id: id.into(),
+            title: id.into(),
+            ..Default::default()
+        };
+        let page = |first: bool, id: &str, next: Option<&str>| {
+            ApiResponse::Upload(UploadResponse::List {
+                first,
+                result: Ok(crate::api::tidal::uploads::Paged {
+                    items: vec![release(id)],
+                    next: next.map(str::to_string),
+                }),
+            })
+        };
+        app.handle_api(page(true, "500", Some("c")));
+        app.handle_api(page(false, "600", None));
+        app.handle_upload_action(UploadAction::DeleteAlbum(AlbumKey::Id("600".into())), &ctx);
+        app.handle_api(page(true, "500", Some("c")));
+        app.handle_api(page(false, "600", None));
+        let ids: Vec<_> = app.uploads.cards().into_iter().map(|c| c.key).collect();
+        assert_eq!(ids, [AlbumKey::Id("500".into())]);
         app.backend.shutdown();
     }
 }

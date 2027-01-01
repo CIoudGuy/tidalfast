@@ -1116,6 +1116,10 @@ impl App {
     /// theme import, respecting `user_initiated` so background fetches never
     /// overwrite an explicitly selected `settings.native_theme`.
     fn process_native_theme_migrations(&mut self, ctx: &egui::Context, luna_snapshot_ready: bool) {
+        if !std::mem::replace(&mut self.older_themes_checked, true) {
+            self.native_themes
+                .start_recompile_stale(ctx.clone(), self.dirs.luna_dir());
+        }
         if !luna_snapshot_ready {
             return;
         }
@@ -1142,10 +1146,19 @@ impl App {
                 }
             }
         }
-        if let Some(pending) = crate::luna::themes::take_pending_native_import() {
+        for (url, error) in crate::luna::themes::take_failed_themes() {
+            let (name, _) = self.resolve_theme_display_name(&url, None, None);
+            self.toast_error(format!("Failed to load theme {name}: {error}"));
+        }
+        let mut drained_any = false;
+        while let Some(pending) = crate::luna::themes::take_pending_native_import() {
+            drained_any = true;
             if pending.user_initiated || self.settings.native_theme.is_none() {
                 let (name, author) =
                     self.resolve_theme_display_name(&pending.url, pending.name, pending.author);
+                let in_use = self.native_themes.imported_by_source_url(&pending.url);
+                let in_use =
+                    in_use.is_some_and(|t| self.settings.native_theme.as_ref() == Some(&t.id));
                 self.apply(
                     Action::ImportCssTheme {
                         id: None,
@@ -1153,14 +1166,14 @@ impl App {
                         author,
                         source_url: Some(pending.url),
                         css: pending.css,
-                        activate: true,
+                        activate: pending.enabled || in_use,
                     },
                     ctx,
                 );
             }
-            if let Some(luna) = self.plugins.luna.clone() {
-                luna.disable_themes();
-            }
+        }
+        if drained_any && let Some(luna) = self.plugins.luna.clone() {
+            luna.disable_themes();
         }
     }
 
@@ -1180,6 +1193,12 @@ impl App {
             let prev_reveal = self.reveal_theme_changes;
             self.reveal_theme_changes = false;
             self.apply(Action::SetNativeTheme(None), ctx);
+            if self.theme_studio.is_open() {
+                // Unsaved edits stay in Theme Studio, off the screen.
+                self.theme_studio.suspend_preview();
+                self.applied_theme_key = None;
+                self.apply_theme(ctx);
+            }
             self.reveal_theme_changes = prev_reveal;
             if let Some(luna) = self.plugins.luna.clone() {
                 luna.disable_themes();
@@ -1244,7 +1263,8 @@ impl App {
             }
         } else if !wanted && self.plugins.luna.is_some() {
             self.plugins.stop_luna();
-            self.luna_sync_cache.snapshot_sig = None;
+            // The next runtime has been told nothing yet.
+            self.luna_sync_cache = LunaSyncCache::default();
             self.legacy_theme_migrated = false;
             crate::luna::themes::clear_cached_themes();
         }
@@ -2090,8 +2110,7 @@ impl App {
             return;
         };
         let is_store = is_store_url(&url);
-        let fill = self.palette.overlay;
-        let palette = crate::ui::dialogs::overlay_palette(&self.palette, fill);
+        let palette = crate::ui::dialogs::dialog_palette(&self.palette);
         let locale = self.locale;
         let title: std::borrow::Cow<'_, str> = if is_store {
             "Add plugin store?".into()
@@ -2111,7 +2130,7 @@ impl App {
         let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let mut confirm = false;
         let frame = egui::Frame::new()
-            .fill(fill)
+            .fill(palette.overlay)
             .stroke(egui::Stroke::new(1.0, palette.outline))
             .corner_radius(egui::CornerRadius::same(theme::RADIUS + 4))
             .inner_margin(egui::Margin::same(24))
@@ -2130,7 +2149,7 @@ impl App {
             .default_width(480.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                theme::apply_local(ui, &palette);
+                theme::apply_colors(ui, &palette);
                 ui.set_width(480.0_f32.min((ctx.content_rect().width() - 64.0).max(240.0)));
                 theme::text(ui, title.as_ref(), theme::bold(20.0), palette.text);
                 ui.add_space(8.0);
@@ -5338,6 +5357,271 @@ for (const t of ["playbackControls/SET_PLAYBACK_STATE", "playbackControls/SEEK",
     }
 
     #[test]
+    fn the_theme_reset_shortcut_shows_stock_over_unsaved_studio_edits() {
+        let _guard = crate::luna::themes::test_cache_lock();
+        crate::native_theme::clear();
+        let mut app = app("reset-over-studio");
+        app.settings.plugins.luna_enabled = false;
+        app.reveal_theme_changes = false;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.apply(Action::OpenThemeStudio(Some("builtin:nord".into())), &ctx);
+        app.theme_studio.edit_for_test(|d| d.name = "Edited".into());
+        app.apply_theme(&ctx);
+        assert!(crate::native_theme::is_active());
+
+        let raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::T,
+                physical_key: Some(egui::Key::T),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| app.plugins_tick(ui.ctx()))
+            .textures_delta
+            .clear();
+        app.apply_theme(&ctx);
+        assert!(!crate::native_theme::is_active(), "stock look at once");
+        assert!(app.theme_studio.is_dirty(), "the draft stays");
+        assert!(!app.theme_studio.asks_to_leave());
+        // Drawing the drawer does not bring it back.
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::ui::theme_studio::draw(ui.ctx(), &mut app);
+            app.apply_theme(ui.ctx());
+        })
+        .textures_delta
+        .clear();
+        assert!(!crate::native_theme::is_active());
+
+        // The next edit shows the draft again.
+        app.theme_studio.edit_for_test(|d| d.name = "Again".into());
+        app.apply_theme(&ctx);
+        assert!(crate::native_theme::is_active());
+        crate::native_theme::clear();
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_theme_that_cannot_be_loaded_is_named_with_the_reason() {
+        use crate::luna::themes;
+        let _guard = themes::test_cache_lock();
+        themes::clear_cached_themes();
+        let mut app = app("theme-gone");
+        let ctx = egui::Context::default();
+        themes::queue_failed_theme("https://example.com/ocean.css", "HTTP 404");
+        app.process_native_theme_migrations(&ctx, true);
+        let told = |app: &App| {
+            let said = "Failed to load theme Ocean: HTTP 404";
+            app.toasts.iter().any(|t| t.message == said)
+        };
+        assert!(told(&app));
+        app.toasts.clear();
+        app.process_native_theme_migrations(&ctx, true);
+        assert!(!told(&app), "it is told once");
+        app.backend.shutdown();
+    }
+
+    /// The author's changes come in with "Reload theme"; which theme is in
+    /// use stays the user's choice.
+    #[test]
+    fn a_reloaded_theme_is_converted_and_not_chosen() {
+        use crate::luna::themes::{self, CachedThemeCss};
+        let _guard = themes::test_cache_lock();
+        themes::clear_cached_themes();
+        let mut app = app("theme-reload");
+        app.reveal_theme_changes = false;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let url = "https://example.com/ocean.css";
+        let reload = |app: &mut App, colour: &str, enabled: bool| {
+            themes::queue_pending_native_import(CachedThemeCss {
+                url: url.into(),
+                identity: themes::identity(url),
+                css: format!(":root {{ --wave-color-solid-accent-fill: {colour}; }}"),
+                name: Some("Ocean".into()),
+                author: None,
+                enabled,
+                user_initiated: true,
+            });
+            app.process_native_theme_migrations(&ctx, true);
+        };
+        let accent = |app: &App| {
+            let theme = app.native_themes.find("luna:ocean").expect("the import");
+            crate::native_theme::resolve(theme, true, 1)
+                .expect("a dark side")
+                .palette
+                .accent
+        };
+        reload(&mut app, "#ff6070", true);
+        assert_eq!(app.settings.native_theme.as_deref(), Some("luna:ocean"));
+
+        app.apply(Action::SetNativeTheme(Some("builtin:nord".into())), &ctx);
+        reload(&mut app, "#60a0ff", false);
+        assert_eq!(accent(&app), egui::Color32::from_rgb(0x60, 0xa0, 0xff));
+        assert_eq!(app.settings.native_theme.as_deref(), Some("builtin:nord"));
+        // Also where the user is back to the app's own look.
+        app.apply(Action::SetNativeTheme(None), &ctx);
+        reload(&mut app, "#60a0fe", false);
+        assert_eq!(app.settings.native_theme, None);
+
+        app.apply(Action::SetNativeTheme(Some("luna:ocean".into())), &ctx);
+        reload(&mut app, "#60ff70", false);
+        assert_eq!(app.settings.native_theme.as_deref(), Some("luna:ocean"));
+        assert_eq!(
+            app.palette.accent,
+            egui::Color32::from_rgb(0x60, 0xff, 0x70)
+        );
+        crate::native_theme::clear();
+        themes::clear_cached_themes();
+        app.backend.shutdown();
+    }
+
+    /// Multiple reloads completing before one UI tick are all drained rather
+    /// than dropping earlier pending imports.
+    #[test]
+    fn multiple_pending_native_imports_are_all_drained_in_one_tick() {
+        use crate::luna::themes::{self, CachedThemeCss};
+        let _guard = themes::test_cache_lock();
+        themes::clear_cached_themes();
+        let mut app = app("theme-reload-multi");
+        app.reveal_theme_changes = false;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+
+        for (url, name, colour) in [
+            ("https://example.com/ocean.css", "Ocean", "#ff6070"),
+            ("https://example.com/forest.css", "Forest", "#40c060"),
+        ] {
+            themes::queue_pending_native_import(CachedThemeCss {
+                url: url.into(),
+                identity: themes::identity(url),
+                css: format!(":root {{ --wave-color-solid-accent-fill: {colour}; }}"),
+                name: Some(name.into()),
+                author: None,
+                enabled: false,
+                user_initiated: true,
+            });
+        }
+
+        app.process_native_theme_migrations(&ctx, true);
+
+        let ocean = app
+            .native_themes
+            .find("luna:ocean")
+            .expect("first queued import must be processed");
+        let forest = app
+            .native_themes
+            .find("luna:forest")
+            .expect("second queued import must be processed");
+        assert_eq!(
+            crate::native_theme::resolve(ocean, true, 1)
+                .unwrap()
+                .palette
+                .accent,
+            egui::Color32::from_rgb(0xff, 0x60, 0x70)
+        );
+        assert_eq!(
+            crate::native_theme::resolve(forest, true, 1)
+                .unwrap()
+                .palette
+                .accent,
+            egui::Color32::from_rgb(0x40, 0xc0, 0x60)
+        );
+        assert_eq!(themes::take_pending_native_import(), None);
+
+        crate::native_theme::clear();
+        themes::clear_cached_themes();
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn imports_from_an_older_importer_are_compiled_again_with_plugins_off_too() {
+        use crate::native_theme::schema::IMPORTER_REV;
+        let _guard = crate::luna::themes::test_cache_lock();
+        crate::luna::themes::clear_cached_themes();
+        let mut app = app("stale-import");
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let url = "https://example.com/stale.css";
+        let edited_url = "https://example.com/edited.css";
+        for (id, url) in [("luna:stale", url), ("luna:edited", edited_url)] {
+            app.native_themes
+                .save(crate::native_theme::NativeTheme {
+                    id: id.into(),
+                    name: id.into(),
+                    importer_rev: IMPORTER_REV - 1,
+                    source_url: Some(url.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        // Edited by hand in Theme Studio: that must stay as it is.
+        app.apply(Action::OpenThemeStudio(Some("luna:edited".into())), &ctx);
+        app.theme_studio
+            .edit_for_test(|d| d.name = "My Edit".into());
+        let draft = preview_of(&app);
+        app.apply(Action::SaveNativeTheme(Box::new(draft)), &ctx);
+        app.theme_studio.close();
+
+        let mut themes = serde_json::Map::new();
+        for url in [url, edited_url] {
+            themes.insert(
+                url.into(),
+                serde_json::json!({
+                    "enabled": false,
+                    "css": ":root { --wave-color-solid-accent-fill: #c02030; }",
+                }),
+            );
+        }
+        // What the plugin runtime saved when it last ran.
+        let saved = app.dirs.luna_dir().join("storage");
+        std::fs::create_dir_all(&saved).unwrap();
+        std::fs::write(
+            saved.join("luna_storage-945bc779.json"),
+            serde_json::json!({ "themes": themes }).to_string(),
+        )
+        .unwrap();
+        assert!(!app.settings.plugins.luna_enabled);
+        app.plugins_tick(&ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.native_themes.find("luna:stale").unwrap().importer_rev != IMPORTER_REV
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.poll_native_themes(&ctx);
+        }
+        let stale = app.native_themes.find("luna:stale").unwrap();
+        assert_eq!(stale.importer_rev, IMPORTER_REV);
+        // It is kept as it was, in case it held edits from before they were
+        // marked, and is not listed as another theme.
+        let kept = app.dirs.native_themes_dir().join("before-update");
+        let was = |name: &str| {
+            let raw = std::fs::read_to_string(kept.join(name)).unwrap();
+            crate::native_theme::NativeTheme::from_local_json_str(&raw)
+                .unwrap()
+                .importer_rev
+        };
+        assert_eq!(was("luna-stale.tidalfast-theme.json"), IMPORTER_REV - 1);
+        assert!(!kept.join("luna-edited.tidalfast-theme.json").exists());
+        let again = crate::native_theme::NativeThemeStore::load(app.dirs.native_themes_dir());
+        assert_eq!(again.all_custom().len(), 2);
+        assert_eq!(again.find("luna:stale").unwrap(), stale);
+        let edited = app.native_themes.find("luna:edited").unwrap();
+        assert_eq!(edited.name, "My Edit");
+        assert!(edited.importer_rev < IMPORTER_REV);
+        crate::native_theme::clear();
+        crate::luna::themes::clear_cached_themes();
+        app.backend.shutdown();
+    }
+
+    fn preview_of(app: &App) -> crate::native_theme::NativeTheme {
+        app.theme_studio.preview_theme().expect("open").clone()
+    }
+
+    #[test]
     fn wave5d_startup_migration_and_background_fetch_guard_and_catalog_names() {
         let _guard = crate::luna::themes::test_cache_lock();
         crate::luna::themes::clear_cached_themes();
@@ -5901,6 +6185,92 @@ document.head.appendChild(st);
         );
         crate::ui::plugin_dom::test_overlay(None);
         crate::native_theme::clear();
+        app.backend.shutdown();
+    }
+
+    /// The track lists plugins read (an open playlist's songs) are the
+    /// account's: they go when it signs out.
+    #[test]
+    fn signing_out_takes_the_track_lists_from_plugins() {
+        use crate::luna::LunaHost as _;
+        let mut app = app("sign-out-lists");
+        app.plugins.host.set_track_list(
+            "playlist/mine",
+            vec!["42".into()],
+            vec![("42".into(), json!({ "id": 42 }))],
+        );
+        app.handle_auth(crate::backend::AuthStatus::SignedOut);
+        let snap = app.plugins.host.playback();
+        assert!(snap.track_lists.is_empty(), "{:?}", snap.track_lists);
+        assert!(!snap.known_items.contains_key("42"));
+        app.backend.shutdown();
+    }
+
+    /// A runtime started again (plugins off and on, offline and back) hears
+    /// the app's settings, not the defaults its store begins with.
+    #[test]
+    fn plugins_switched_off_and_on_again_hear_the_settings() {
+        let code = r#"export const unloads = new Set();
+const lib = luna.core.modules["@luna/lib"];
+const t = setInterval(() => console.log("autoPlay=" + lib.redux.store.getState().settings.autoPlay), 50);
+unloads.add(() => clearInterval(t));
+"#;
+        let pkg = json!({ "name": "Reads", "version": "1.0.0", "hash": "r1" }).to_string();
+        let (base, stop, addr, srv) = start_wave5d_server(vec![
+            ("/Reads.json".into(), pkg.into_bytes()),
+            ("/Reads.mjs".into(), code.as_bytes().to_vec()),
+        ]);
+        let mut app = app("luna-restart-settings");
+        app.auth = crate::backend::AuthStatus::SignedOut;
+        app.settings.autoplay = false;
+        app.settings.plugins.luna_enabled = true;
+        let ctx = egui::Context::default();
+        let last = |app: &mut App, ctx: &egui::Context| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut since = None;
+            loop {
+                app.plugins_tick(ctx);
+                app.luna_sync(None, WindowState::default());
+                let luna = app.plugins.luna.clone().expect("Luna runs");
+                luna.sync(Duration::from_secs(5));
+                let line = luna.snapshot().plugins.iter().find_map(|p| {
+                    p.logs
+                        .iter()
+                        .rev()
+                        .find(|l| l.message.contains("autoPlay="))
+                        .map(|l| l.message.clone())
+                });
+                if let Some(line) = line {
+                    // A second more, for what the sync sent to arrive.
+                    let at = *since.get_or_insert_with(Instant::now);
+                    if at.elapsed() > Duration::from_secs(1) {
+                        return line;
+                    }
+                }
+                assert!(Instant::now() < deadline, "the plugin said nothing");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // Started here, not by a tick: a tick's start also sets the themes'
+        // mode for the whole test run.
+        app.plugins.start_luna(app.dirs.luna_dir());
+        app.plugins
+            .luna
+            .as_ref()
+            .expect("Luna runs")
+            .install(&format!("{base}/Reads"));
+        assert!(last(&mut app, &ctx).ends_with("autoPlay=false"));
+        app.settings.plugins.luna_enabled = false;
+        app.plugins_tick(&ctx);
+        std::thread::sleep(Duration::from_secs(1));
+        app.settings.plugins.luna_enabled = true;
+        app.plugins.start_luna(app.dirs.luna_dir());
+        let after = last(&mut app, &ctx);
+        assert!(after.ends_with("autoPlay=false"), "{after}");
+        app.plugins.stop_luna();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
         app.backend.shutdown();
     }
 }

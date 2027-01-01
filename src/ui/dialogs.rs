@@ -34,6 +34,12 @@ pub(crate) fn overlay_palette(palette: &theme::Palette, fill: egui::Color32) -> 
     }
 }
 
+/// The palette of a dialog, which its `overlay` fills.
+pub(crate) fn dialog_palette(page: &theme::Palette) -> theme::Palette {
+    let own = super::on_region::palette(page, crate::native_theme::RegionKind::Dialog);
+    overlay_palette(&own, own.overlay)
+}
+
 #[derive(Clone, Copy)]
 struct DialogOpenGuard {
     tag: std::mem::Discriminant<Dialog>,
@@ -244,17 +250,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     // TIDAL desktop's keyboard shortcuts card: #18181b, 16 round, no outline.
     let shortcuts = matches!(dialog, Dialog::Shortcuts);
     let native = crate::native_theme::active();
-    let fill = if let Some(nt) = native.as_deref() {
-        let reg = nt.region(crate::native_theme::RegionKind::Menu);
-        if reg.has_fill {
-            crate::native_theme::resolve::composite_over(reg.fill, nt.palette.window)
-        } else {
-            nt.palette.overlay
-        }
-    } else if shortcuts && palette.tidal_dark() {
+    let own = super::on_region::palette(&palette, crate::native_theme::RegionKind::Dialog);
+    let fill = if native.is_none() && shortcuts && palette.tidal_dark() {
         palette.surface
     } else {
-        palette.overlay
+        own.overlay
     };
     let modal_key = crate::luna::dom_anchors::keys::MODAL;
     let effective_fill = if native.is_some() {
@@ -262,7 +262,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     } else {
         super::plugin_dom::card_surface_fill(modal_key, fill, palette.window)
     };
-    let dlg_palette = overlay_palette(&palette, effective_fill);
+    let dlg_palette = overlay_palette(&own, effective_fill);
     let native_stroke = if (tidal_card || shortcuts) && dlg_palette.tidal_dark() {
         Stroke::NONE
     } else {
@@ -295,13 +295,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .frame(Frame::NONE)
         .backdrop_color(egui::Color32::TRANSPARENT)
         .show(ctx, |ui| {
-            let bg_slot = ui.painter().add(egui::Shape::Noop);
-            let card = Frame::new().inner_margin(Margin::same(pad)).show(ui, |ui| {
-            theme::apply_local(ui, &palette);
-            super::cursor::keep_arrow_around(ui);
             if shown < 1.0 {
                 ui.multiply_opacity(shown);
             }
+            let bg_slot = ui.painter().add(egui::Shape::Noop);
+            let card = Frame::new().inner_margin(Margin::same(pad)).show(ui, |ui| {
+            theme::apply_colors(ui, &palette);
+            super::cursor::keep_arrow_around(ui);
             // The Biography dialog is TIDAL's 620 wide card, 570 inside,
             // clamped so narrow viewports never clip any modal.
             ui.set_width(modal_width(&dialog, ctx.content_rect().width()));
@@ -589,7 +589,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     bg_slot,
                     card.response.rect,
                     native_corners,
-                    crate::native_theme::RegionKind::Menu,
+                    crate::native_theme::RegionKind::Dialog,
                     nt,
                     fill,
                     native_stroke,
@@ -753,7 +753,7 @@ pub fn program_prompt(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let guard = prompt_open_guard(ctx, "luna-program-prompt-guard", request.id);
-    let palette = overlay_palette(&app.palette, app.palette.overlay);
+    let palette = dialog_palette(&app.palette);
     let locale = app.locale;
     let t = |s: &'static str| gettext(locale, s).into_owned();
     let frame = Frame::new()
@@ -773,7 +773,7 @@ pub fn program_prompt(app: &mut App, ctx: &egui::Context) {
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(alpha))
         .show(ctx, |ui| {
-            theme::apply_local(ui, &palette);
+            theme::apply_colors(ui, &palette);
             super::cursor::keep_arrow_around(ui);
             ui.set_width(440.0_f32.min((ctx.content_rect().width() - 80.0).max(280.0)));
             let title = t("{plugin} wants to run {program} on your computer")
@@ -937,7 +937,7 @@ pub fn permission_prompt(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let guard = prompt_open_guard(ctx, "luna-permission-prompt-guard", request.id);
-    let palette = overlay_palette(&app.palette, app.palette.overlay);
+    let palette = dialog_palette(&app.palette);
     let locale = app.locale;
     let t = |s: &'static str| gettext(locale, s).into_owned();
     let frame = Frame::new()
@@ -958,7 +958,7 @@ pub fn permission_prompt(app: &mut App, ctx: &egui::Context) {
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(alpha))
         .show(ctx, |ui| {
-            theme::apply_local(ui, &palette);
+            theme::apply_colors(ui, &palette);
             super::cursor::keep_arrow_around(ui);
             ui.set_width(440.0_f32.min((ctx.content_rect().width() - 80.0).max(280.0)));
             ui.add(
@@ -1062,7 +1062,7 @@ pub fn plugin_message_box(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let guard = prompt_open_guard(ctx, "luna-message-box-guard", request.id);
-    let palette = overlay_palette(&app.palette, app.palette.overlay);
+    let palette = dialog_palette(&app.palette);
     let frame = Frame::new()
         .fill(palette.overlay)
         .stroke(Stroke::new(1.0, palette.outline))
@@ -1080,7 +1080,7 @@ pub fn plugin_message_box(app: &mut App, ctx: &egui::Context) {
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(alpha))
         .show(ctx, |ui| {
-            theme::apply_local(ui, &palette);
+            theme::apply_colors(ui, &palette);
             super::cursor::keep_arrow_around(ui);
             ui.set_width(440.0_f32.min((ctx.content_rect().width() - 80.0).max(280.0)));
             let title = if request.title.is_empty() {
@@ -1856,11 +1856,7 @@ fn public_box(
             "Your playlist will be visible on your Profile and accessible by anyone.",
         ),
         theme::medium(12.0),
-        if palette.dark {
-            egui::Color32::from_rgb(0xaf, 0xaf, 0xb6)
-        } else {
-            palette.secondary
-        },
+        palette.second_line(),
         line_width,
         2,
     );
@@ -2675,15 +2671,6 @@ fn shortcuts_card(app: &mut App, ui: &mut egui::Ui) {
                             ui.set_width(column);
                             ui.set_height(55.0);
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(what.as_ref())
-                                        .font(theme::semibold(15.0))
-                                        .color(description),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 // Right to left: the last key first.
                                 for part in key_parts(keys).iter().rev() {
@@ -2699,6 +2686,19 @@ fn shortcuts_card(app: &mut App, ui: &mut egui::Ui) {
                                         }
                                     }
                                 }
+                                // The words take what the keys leave, and
+                                // wrap there instead of running under them.
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(what.as_ref())
+                                                .font(theme::semibold(15.0))
+                                                .color(description),
+                                        )
+                                        .wrap()
+                                        .selectable(false),
+                                    );
+                                });
                             });
                         });
                     }
@@ -3047,6 +3047,63 @@ mod tests {
         );
         app.backend.set_offline(true);
         app
+    }
+
+    /// The shortcuts' words ran under their keycaps in a small window
+    /// ("Previous or next page" under Ctrl+[): they end before the keys now.
+    #[test]
+    fn a_shortcuts_words_end_before_its_keys() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut app = test_app("shortcut-words");
+        app.locale = crate::i18n::Locale::from_language_tag("fr").expect("French");
+        app.dialog = Some(crate::model::Dialog::Shortcuts);
+        let mut texts = Vec::new();
+        for frame in 0..6 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(760.0, 520.0),
+                    )),
+                    time: Some(f64::from(frame)),
+                    ..Default::default()
+                },
+                |ui| {
+                    let ctx = ui.ctx().clone();
+                    super::show(&mut app, &ctx);
+                },
+            );
+            output.textures_delta.clear();
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((
+                        text.galley.text().to_string(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        }
+        app.backend.shutdown();
+        let rows = crate::ui::keys::shortcuts(app.locale);
+        let mut checked = 0;
+        for (words, rect) in &texts {
+            if !rows.iter().any(|(_, what)| what.as_ref() == words) {
+                continue;
+            }
+            checked += 1;
+            for (other, taken) in &texts {
+                let both = rect.intersect(*taken);
+                assert!(
+                    other == words || both.width() <= 0.5 || both.height() <= 0.5,
+                    "{words} runs under {other}: {rect:?} and {taken:?}"
+                );
+            }
+        }
+        assert!(checked >= 8, "{checked} rows drawn");
     }
 
     #[test]
@@ -3403,5 +3460,108 @@ mod tests {
             },
         );
         out3.textures_delta.clear();
+    }
+
+    #[test]
+    fn dialog_open_fade_scales_native_card_background() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                crate::native_theme::clear();
+            }
+        }
+        let _guard = ResetGuard;
+        let root = crate::paths::unique_test_dir("dialog-open-fade");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = crate::app::App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        let card_fill = egui::Color32::from_rgb(36, 48, 86);
+        let variant = crate::native_theme::ThemeVariant {
+            regions: crate::native_theme::RegionsSpec {
+                dialog: Some(crate::native_theme::RegionGlassSpec {
+                    fill: Some(card_fill),
+                    opacity: 1.0,
+                    ..crate::native_theme::RegionGlassSpec::default()
+                }),
+                ..crate::native_theme::RegionsSpec::default()
+            },
+            ..crate::native_theme::ThemeVariant::default()
+        };
+        let resolved =
+            crate::native_theme::resolve_variant("test:dialog-fade".into(), &variant, true, 1);
+        let expected_rgb = resolved
+            .region(crate::native_theme::RegionKind::Dialog)
+            .fill
+            .to_srgba_unmultiplied();
+        app.palette = resolved.palette;
+        crate::native_theme::set(Some(std::sync::Arc::new(resolved)));
+        app.dialog = Some(crate::model::Dialog::ConfirmSignOut);
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        crate::motion::apply(&ctx, false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut run = |time: f64| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| super::show(&mut app, ui.ctx()),
+            );
+            out.textures_delta.clear();
+            let mut fills = Vec::new();
+            fn walk(s: &egui::Shape, fills: &mut Vec<(egui::Rect, egui::Color32)>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, fills)),
+                    egui::Shape::Rect(r) if r.blur_width == 0.0 && r.rect.width() >= 250.0 => {
+                        fills.push((r.rect, r.fill));
+                    }
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|c| walk(&c.shape, &mut fills));
+            fills.into_iter().find_map(|(_, c)| {
+                let [r, g, b, a] = c.to_srgba_unmultiplied();
+                (a > 0
+                    && r.abs_diff(expected_rgb[0]) <= 6
+                    && g.abs_diff(expected_rgb[1]) <= 6
+                    && b.abs_diff(expected_rgb[2]) <= 6)
+                    .then_some(a)
+            })
+        };
+
+        let mut mid_alpha = None;
+        for step in 0..5 {
+            mid_alpha = run(1.0 + step as f64 * 0.02);
+        }
+        let mid_alpha = mid_alpha.expect("mid-fade dialog card fill");
+        assert!(
+            mid_alpha < 220,
+            "mid-fade dialog card background alpha must fade in with content, got {mid_alpha}"
+        );
+        let mut final_alpha = None;
+        for step in 5..35 {
+            final_alpha = run(1.0 + step as f64 * 0.02);
+        }
+        assert_eq!(final_alpha.expect("settled dialog card fill"), 255);
+
+        crate::native_theme::clear();
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

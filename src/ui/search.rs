@@ -541,12 +541,9 @@ fn genre_card(app: &mut App, ui: &mut egui::Ui, genre: &crate::api::models::Sear
         CornerRadius::same(nt.corners.card.clamp(0.0, 255.0).round() as u8)
     });
     ui.painter().rect_filled(rect, radius, fill);
-    if let Some(stroke) = native
-        .as_deref()
-        .and_then(crate::native_theme::paint::region_stroke)
-    {
-        ui.painter()
-            .rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+    if let Some(nt) = native.as_deref() {
+        let cards = crate::native_theme::RegionKind::Cards;
+        nt.edge_of(cards).paint(ui.painter(), rect, radius);
     }
     let left = rect.left() + 14.0;
     ui.painter().text(
@@ -561,11 +558,7 @@ fn genre_card(app: &mut App, ui: &mut egui::Ui, genre: &crate::api::models::Sear
         egui::Align2::LEFT_CENTER,
         go.as_ref(),
         font,
-        if palette.tidal_dark() {
-            egui::Color32::from_rgb(0xaf, 0xaf, 0xb6)
-        } else {
-            palette.secondary
-        },
+        palette.second_line(),
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -989,11 +982,7 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
         return;
     }
     let palette = app.palette;
-    let secondary = if palette.tidal_dark() {
-        egui::Color32::from_rgb(0xaf, 0xaf, 0xb6)
-    } else {
-        palette.secondary
-    };
+    let secondary = palette.second_line();
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::click_and_drag());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, row.title));
@@ -1303,7 +1292,7 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
             }
         }
     }
-    egui::Popup::context_menu(&response)
+    widgets::context_popup(&response)
         .id(ui.make_persistent_id(("search-result-menu", index)))
         .frame(widgets::menu_frame(&palette))
         .show(|ui| match row.menu {
@@ -1455,7 +1444,7 @@ fn artist_card(app: &mut App, ui: &mut egui::Ui, artist: &Artist) {
         &artist.name,
         pick_image(&artist.images, 64),
     );
-    egui::Popup::context_menu(&card.response)
+    widgets::context_popup(&card.response)
         .id(widgets::menu_id(ui, "search-artist-menu", &artist.uri))
         .frame(widgets::menu_frame(&app.palette))
         .show(|ui| {
@@ -1527,7 +1516,7 @@ fn album_card(app: &mut App, ui: &mut egui::Ui, album: &crate::api::models::Albu
             .frame(widgets::menu_frame(&palette))
             .show(|ui| widgets::album_menu(ui, app, album));
     }
-    egui::Popup::context_menu(&card.response)
+    widgets::context_popup(&card.response)
         .id(widgets::menu_id(ui, "search-album-menu", &album.uri))
         .frame(widgets::menu_frame(&palette))
         .show(|ui| {
@@ -1602,7 +1591,7 @@ fn playlist_card(app: &mut App, ui: &mut egui::Ui, playlist: &crate::api::models
             .frame(widgets::menu_frame(&palette))
             .show(|ui| widgets::playlist_menu(ui, app, playlist));
     }
-    egui::Popup::context_menu(&card.response)
+    widgets::context_popup(&card.response)
         .id(widgets::menu_id(ui, "search-playlist-menu", &playlist.uri))
         .frame(widgets::menu_frame(&palette))
         .show(|ui| {
@@ -1823,23 +1812,18 @@ pub fn dropdown(app: &mut App, ui: &egui::Ui, field: &egui::Response) {
     let saved_palette = app.palette;
     let native = crate::native_theme::active();
     let popover_key = crate::luna::dom_anchors::keys::SEARCH_POPOVER;
-    let native_fill = native.as_deref().map_or_else(
-        || saved_palette.search_popup_bg(),
-        |nt| {
-            let reg = nt.region(crate::native_theme::RegionKind::Menu);
-            if reg.has_fill {
-                crate::native_theme::resolve::composite_over(reg.fill, nt.palette.window)
-            } else {
-                nt.palette.overlay
-            }
-        },
-    );
+    let own = super::on_region::popup(&saved_palette);
+    let native_fill = if native.is_some() {
+        own.overlay
+    } else {
+        saved_palette.search_popup_bg()
+    };
     let effective_fill = if native.is_some() {
         native_fill
     } else {
         super::plugin_dom::card_surface_fill(popover_key, native_fill, saved_palette.window)
     };
-    let palette = super::dialogs::overlay_palette(&saved_palette, effective_fill);
+    let palette = super::dialogs::overlay_palette(&own, effective_fill);
     app.palette = palette;
     let native_stroke = egui::Stroke::new(
         1.0,
@@ -2171,11 +2155,7 @@ fn recent_item_row(
     );
     let left = cover.right() + 16.0;
     let width = (remove_rect.left() - 8.0 - left).max(0.0);
-    let secondary = if palette.dark {
-        egui::Color32::from_rgb(0xaf, 0xaf, 0xb6)
-    } else {
-        palette.secondary
-    };
+    let secondary = palette.second_line();
     let subtitle = recent_subtitle(app.locale, entry);
     let title_top = if subtitle.is_some() {
         rect.top() + 17.0
@@ -2378,11 +2358,7 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
     let palette = app.palette;
     let locale = app.locale;
     let art = app.art_px(48.0);
-    let secondary = if palette.dark {
-        egui::Color32::from_rgb(0xaf, 0xaf, 0xb6)
-    } else {
-        palette.secondary
-    };
+    let secondary = palette.second_line();
     let (image, round, title, explicit, upload, kind, names, open) = match hit {
         TopHit::Artist(artist) => (
             pick_image(&artist.images, art).map(str::to_string),
@@ -2615,7 +2591,7 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
         .id(ui.make_persistent_id(("search-hit-menu", index)))
         .frame(widgets::menu_frame(&palette))
         .show(|ui| menu(ui, app));
-    egui::Popup::context_menu(&response)
+    widgets::context_popup(&response)
         .id(ui.make_persistent_id(("search-hit-context", index)))
         .frame(widgets::menu_frame(&palette))
         .show(|ui| menu(ui, app));

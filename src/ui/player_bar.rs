@@ -22,14 +22,62 @@ use super::{plugin_dom, plugin_slots};
 /// view they sit on the darkened cover, where TIDAL draws them white in
 /// both themes (the view itself is drawn in the dark palette), so the Light
 /// palette gives way to the dark one as the view slides up and back as it
-/// closes. A dark palette, themed or not, already reads there.
+/// closes. A dark palette, themed or not, already reads there. A native
+/// theme's bar may be of another polarity than its page.
 pub(super) fn bar_palette(app: &App, ctx: &egui::Context) -> crate::theme::Palette {
     let over_view = super::now_playing::slide(ctx, super::now_playing::open(app));
-    if app.palette.dark || over_view <= 0.0 || plugin_dom::now_playing_is_light_themed(ctx) {
-        app.palette
+    let bar = super::on_region::palette(&app.palette, crate::native_theme::RegionKind::PlayerBar);
+    if over_view <= 0.0 {
+        return bar;
+    }
+    let view = super::now_playing::palette(app, ctx);
+    if bar.dark == view.dark {
+        bar
     } else {
-        app.palette
-            .toward(&crate::theme::Palette::dark(), over_view)
+        bar.toward(&view, over_view)
+    }
+}
+
+/// Over the now-playing view: the colour of the bar's faintest words, what
+/// they lie on where it is closest to them, and how much of the view is there.
+fn on_view(app: &App, ctx: &egui::Context) -> Option<(Color32, Color32, f32)> {
+    // A white cover under the view's scrim.
+    const COVER: Color32 = Color32::from_gray(70);
+    let over = super::now_playing::slide(ctx, super::now_playing::open(app));
+    if over <= 0.0 {
+        return None;
+    }
+    let view = super::now_playing::palette(app, ctx);
+    let bar = super::on_region::palette(&app.palette, crate::native_theme::RegionKind::PlayerBar);
+    let words = if bar.dark == view.dark { bar } else { view };
+    let ground = if view.dark { COVER } else { view.window };
+    Some((rest_ink(&words), ground, over))
+}
+
+/// The box a theme or a plugin has round `key`, one of the bar's ends.
+fn end_box(
+    app: &App,
+    ctx: &egui::Context,
+    key: &str,
+) -> Option<std::sync::Arc<plugin_dom::AnchorLook>> {
+    let card = plugin_dom::part_card(key)?;
+    Some(match on_view(app, ctx) {
+        Some((ink, ground, over)) => super::theme_boxes::over_view(card, key, (ink, ground), over),
+        None => card,
+    })
+}
+
+/// [`effective_progress_fill`] on what the bar lies on: a native theme's
+/// colour, chosen for its own bar, has to show over the now-playing view.
+fn played_fill(app: &App, ctx: &egui::Context, palette: &crate::theme::Palette) -> Option<Color32> {
+    use crate::native_theme::boxes::LEAST;
+    let own = effective_progress_fill(palette)?;
+    match on_view(app, ctx).filter(|_| progress_fill().is_none()) {
+        Some((_, ground, over)) => {
+            let seen = crate::native_theme::ensure_contrast(own, ground, LEAST);
+            Some(crate::motion::blend(own, seen, over))
+        }
+        None => Some(own),
     }
 }
 
@@ -46,7 +94,7 @@ pub(super) fn rest_ink(palette: &crate::theme::Palette) -> Color32 {
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
-    let native = crate::native_theme::active();
+    let native = plugin_dom::native_shell(crate::native_theme::RegionKind::PlayerBar);
     // TIDAL: #282828 at 75 % over the page, a white 8 % line on top. The
     // bar stays plain; the cover's colours show only behind now playing.
     let fill = if palette.tidal_dark() {
@@ -96,13 +144,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .then(|| plugin_dom::backdrop_fill(keys::FOOTER).or_else(plugin_dom::bar_glass_backdrop))
         .flatten()
         .and_then(|(backdrop, own)| {
-            let own = plugin_dom::footer_under_glass(own?, palette.window);
+            let own = plugin_dom::footer_under_glass(own?, &palette);
             (own.a() < 255).then_some((backdrop, own))
         });
-    let native_handles_bg = native.as_deref().is_some_and(|nt| {
-        let reg = nt.region(crate::native_theme::RegionKind::PlayerBar);
-        reg.has_glass() || reg.has_fill
-    });
+    let native_handles_bg = native
+        .as_ref()
+        .is_some_and(|nt| nt.region.has_glass() || nt.region.has_fill);
     let fill = if (native_handles_bg && over_view < 1.0) || backdrop.is_some() {
         Color32::TRANSPARENT
     } else if native.is_none() && floating.is_some() && over_view < 1.0 {
@@ -152,7 +199,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let now = app.now_playing();
             // The whole bar, margins included, behind everything else, and
             // the room for its parts: a theme moves them with the bar.
-            let (behind, rect) = (native.is_none() && floating.is_none())
+            let (behind, rect) = floating
+                .is_none()
                 .then(|| plugin_dom::footer_box(ui.ctx().content_rect().size()))
                 .flatten()
                 .map_or((rect.expand2(vec2(18.0, 0.0)), rect), |theirs| {
@@ -168,26 +216,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 },
                 |f| f.radius,
             );
-            let mut native_painted = false;
-            if let Some(nt) = native.as_deref()
+            if let Some(nt) = &native
                 && over_view < 1.0
             {
                 if over_view <= 0.0 {
-                    native_painted = crate::native_theme::paint::paint_region_bg(
+                    crate::native_theme::paint::paint_region(
                         ui,
                         behind,
                         backdrop_corners,
                         crate::native_theme::RegionKind::PlayerBar,
-                        nt,
+                        &nt.region,
+                        crate::native_theme::paint::RegionEdge::Bare,
                     );
                 } else if native_handles_bg {
-                    let reg = nt.region(crate::native_theme::RegionKind::PlayerBar);
                     ui.painter().rect_filled(
                         behind,
                         backdrop_corners,
-                        reg.fill.gamma_multiply(1.0 - over_view),
+                        nt.region.fill.gamma_multiply(1.0 - over_view),
                     );
-                    native_painted = true;
                 }
             } else if let Some((backdrop, own)) = &backdrop {
                 super::backdrop::paint(ui.painter(), behind, backdrop_corners, backdrop);
@@ -195,6 +241,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 if floating.is_none() {
                     paint_shade_on_bar(ui, behind, backdrop_corners);
                 }
+            }
+            if let Some(tint) = crate::native_theme::active().and_then(|nt| nt.progress_tint)
+                && let Some(now) = &now
+            {
+                let played = app
+                    .seek_preview
+                    .unwrap_or_else(|| now.position_ms as f32 / now.duration_ms.max(1) as f32);
+                let mut part = behind;
+                part.set_width(behind.width() * played.clamp(0.0, 1.0));
+                ui.painter().with_clip_rect(part).rect_filled(
+                    behind,
+                    backdrop_corners,
+                    tint.gamma_multiply(1.0 - over_view),
+                );
+            }
+            if let Some(nt) = &native
+                && over_view < 1.0
+                && matches!(nt.edge, crate::native_theme::paint::RegionEdge::Line(_))
+            {
+                nt.edge
+                    .faded(1.0 - over_view)
+                    .paint(ui.painter(), behind, backdrop_corners);
             }
             if floating.is_none() {
                 let pass = ui.ctx().cumulative_pass_nr();
@@ -219,7 +287,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.actions.push(Action::ToggleNowPlaying);
             }
             if plugin_dom::on() {
-                if backdrop.is_some() {
+                if backdrop.is_some() || native.as_ref().is_some_and(|nt| nt.filtered) {
                     plugin_dom::paint_layers_over_backdrop(
                         ui,
                         keys::FOOTER,
@@ -231,7 +299,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         ui,
                         keys::FOOTER,
                         behind,
-                        plugin_dom::TIDAL_BAR_GLASS,
+                        plugin_dom::bar_glass(&palette),
                     );
                 } else if over_view < 1.0 {
                     plugin_dom::paint_host_layers(ui, keys::FOOTER, behind);
@@ -247,43 +315,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     ui.multiply_opacity(opacity);
                 }
             }
-            let themed_top_border =
-                native.is_none() && plugin_dom::on() && plugin_dom::has_top_border(keys::FOOTER);
-            if let Some(nt) = native.as_deref() {
-                if over_view < 1.0 {
-                    let native_stroke = crate::native_theme::paint::region_stroke(nt);
-                    if floating.is_some() {
-                        if !native_painted && let Some(stroke) = native_stroke {
-                            ui.painter().rect_stroke(
-                                behind,
-                                backdrop_corners,
-                                egui::Stroke::new(
-                                    stroke.width,
-                                    stroke.color.gamma_multiply(1.0 - over_view),
-                                ),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                    } else if !(native_painted && native_stroke.is_some()) {
-                        let stroke = native_stroke.unwrap_or_else(|| {
-                            egui::Stroke::new(
-                                1.0,
-                                if palette.tidal_dark() {
-                                    Color32::from_rgb(20, 20, 20)
-                                } else {
-                                    palette.outline
-                                },
-                            )
-                        });
-                        ui.painter().hline(
-                            behind.x_range(),
-                            rect.top() + stroke.width * 0.5,
-                            egui::Stroke::new(
-                                stroke.width,
-                                stroke.color.gamma_multiply(1.0 - over_view),
-                            ),
-                        );
-                    }
+            let themed_top_border = plugin_dom::on() && plugin_dom::has_top_border(keys::FOOTER);
+            if let Some(nt) = &native {
+                if over_view < 1.0
+                    && floating.is_none()
+                    && !themed_top_border
+                    && nt.edge == crate::native_theme::paint::RegionEdge::Unsaid
+                {
+                    let color = if palette.tidal_dark() {
+                        Color32::from_rgb(20, 20, 20)
+                    } else {
+                        palette.outline
+                    };
+                    ui.painter().hline(
+                        behind.x_range(),
+                        rect.top() + 0.5,
+                        egui::Stroke::new(1.0, color.gamma_multiply(1.0 - over_view)),
+                    );
                 }
             } else if over_view < 1.0 && floating.is_none() && !themed_top_border {
                 ui.painter().hline(
@@ -392,7 +440,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 /// The floating bar a theme the user applied asks for.
 fn floating(ctx: &egui::Context) -> Option<crate::ui::theme_layout::Floating> {
     if let Some(nt) = crate::native_theme::active() {
-        return nt.player_bar_floating();
+        return plugin_dom::native_bar_card(ctx, nt.player_bar_floating());
     }
     plugin_dom::theme_layout(ctx).and_then(|l| l.player_bar)
 }
@@ -410,15 +458,13 @@ pub fn page_runs_under(ctx: &egui::Context) -> bool {
 /// blurred through its bar, the end of TidalCustomTheme's page gradient
 /// through its own).
 pub fn glass_filters_page(palette: &crate::theme::Palette) -> bool {
-    if let Some(nt) = crate::native_theme::active() {
-        return nt
-            .region(crate::native_theme::RegionKind::PlayerBar)
-            .has_glass();
+    if let Some(nt) = plugin_dom::native_shell(crate::native_theme::RegionKind::PlayerBar) {
+        return nt.region.has_glass();
     }
     plugin_dom::backdrop_fill(keys::FOOTER)
         .or_else(plugin_dom::bar_glass_backdrop)
         .and_then(|(_, own)| own)
-        .is_some_and(|own| plugin_dom::footer_under_glass(own, palette.window).a() < 255)
+        .is_some_and(|own| plugin_dom::footer_under_glass(own, palette).a() < 255)
 }
 
 /// Keeps the bar's room at the bottom of `ui` for the panels beside the
@@ -490,11 +536,7 @@ fn docked_bar_id() -> egui::Id {
 /// page. A floating bar lays its own (see [`show`]). Faded out with the
 /// now-playing view up.
 pub fn paint_docked_shadow(ui: &egui::Ui, view: f32) {
-    if crate::native_theme::is_active()
-        || view >= 1.0
-        || !plugin_dom::on()
-        || floating(ui.ctx()).is_some()
-    {
+    if view >= 1.0 || !plugin_dom::on() || floating(ui.ctx()).is_some() {
         return;
     }
     let pass = ui.ctx().cumulative_pass_nr();
@@ -1009,7 +1051,7 @@ fn now_playing_block(
     // (`._trackContent_`): TIDAL's flex row puts the card where the words
     // were, and its padding and border move them in (Sugarcoat's words sit
     // 14 points further right than with no theme).
-    let card = plugin_dom::part_card(keys::TRACK_CONTENT);
+    let card = end_box(app, ui.ctx(), keys::TRACK_CONTENT);
     let card_inset = card
         .as_deref()
         .map_or([0.0; 4], |c| plugin_dom::card_inset(keys::TRACK_CONTENT, c));
@@ -1439,7 +1481,7 @@ fn now_playing_block(
         {
             let popup_id = egui::Popup::default_response_id(response);
             if response.secondary_clicked() || egui::Popup::is_id_open(ui.ctx(), popup_id) {
-                egui::Popup::context_menu(response)
+                super::widgets::context_popup(response)
                     .frame(super::widgets::menu_frame(&app.palette))
                     .show(|ui| {
                         let context = app.editable_context_playlist();
@@ -1493,7 +1535,14 @@ fn now_playing_block(
             pos2(words.left(), cy - stack / 2.0),
             pos2(actions.right().max(words.right()), cy + stack / 2.0),
         );
-        plugin_dom::paint_card(ui, slot, keys::TRACK_CONTENT, &card, content);
+        let over = super::now_playing::slide(ui.ctx(), super::now_playing::open(app));
+        if card.ramp.is_some() && over > 0.0 && over < 1.0 {
+            super::theme_gradient::without_mesh_cache(|| {
+                plugin_dom::paint_card(ui, slot, keys::TRACK_CONTENT, &card, content);
+            });
+        } else {
+            plugin_dom::paint_card(ui, slot, keys::TRACK_CONTENT, &card, content);
+        }
     }
     let mut heart_ui = ui.new_child(
         UiBuilder::new()
@@ -2290,7 +2339,7 @@ fn transport(
         SliderEvent::None
     } else {
         let tinted;
-        let palette = match effective_progress_fill(&palette) {
+        let palette = match played_fill(app, ui.ctx(), &palette) {
             Some(color) => {
                 tinted = crate::theme::Palette {
                     text: color,
@@ -2319,6 +2368,7 @@ fn transport(
             rail,
             bar_thickness,
             bar_radius,
+            Some([keys::PROGRESS_RANGE, keys::PROGRESS_INDICATOR]),
         )
     };
     match slider_event {
@@ -2351,7 +2401,7 @@ fn transport(
         pos2(slider_left + slider_width + 32.0, row_cy),
         vec2(32.0, 14.0),
     );
-    let bar_fill_color = effective_progress_fill(&palette).unwrap_or(palette.text);
+    let bar_fill_color = played_fill(app, ui.ctx(), &palette).unwrap_or(palette.text);
     let bar_rail_color = plugin_dom::fill(keys::PROGRESS_RANGE)
         .filter(|c| c.a() > 0)
         .or_else(|| plugin_dom::fill(keys::PROGRESS_WRAPPER).filter(|c| c.a() > 0))
@@ -2504,7 +2554,7 @@ fn extras(
     }
     // A theme's card behind the buttons (`._utilityButtons_`), filled once
     // they are laid out; the quality pill to their right stays outside it.
-    let card = plugin_dom::part_card(keys::UTILITY_BUTTONS);
+    let card = end_box(app, ui.ctx(), keys::UTILITY_BUTTONS);
     ui.spacing_mut().item_spacing.x = 10.0;
     // Right to left: Luna slots are added in reverse visual order.
     run.slot(ui, 0, keys::UTILITY, Position::Append);
@@ -2833,7 +2883,14 @@ fn extras(
     let buttons_box = Rect::from_min_max(buttons.min - vec2(l, t), buttons.max + vec2(r, b));
     plugin_dom::player_part(PlayerPart::UtilityButtons, buttons_box);
     if let Some((card, slot)) = card {
-        plugin_dom::paint_card(ui, slot, keys::UTILITY_BUTTONS, &card, buttons);
+        let over = super::now_playing::slide(ui.ctx(), super::now_playing::open(app));
+        if card.ramp.is_some() && over > 0.0 && over < 1.0 {
+            super::theme_gradient::without_mesh_cache(|| {
+                plugin_dom::paint_card(ui, slot, keys::UTILITY_BUTTONS, &card, buttons);
+            });
+        } else {
+            plugin_dom::paint_card(ui, slot, keys::UTILITY_BUTTONS, &card, buttons);
+        }
     }
     plugin_dom::scale_shapes(
         ui,
@@ -2919,7 +2976,7 @@ fn in_box<R>(ui: &mut egui::Ui, size: Vec2, add: impl FnOnce(&mut egui::Ui) -> R
 /// `--wave-color-solid-contrast-fill` token when the theme overrides it
 /// (Synthwave '77's neon purple). `None` keeps the app's.
 pub(crate) fn progress_fill() -> Option<Color32> {
-    plugin_dom::fill(keys::PROGRESS_INDICATOR)
+    plugin_dom::ink_fill(keys::PROGRESS_INDICATOR)
         .or_else(|| plugin_dom::color(keys::PROGRESS_BAR))
         .or_else(|| plugin_dom::root_token("--wave-color-solid-contrast-fill"))
 }
@@ -2931,8 +2988,11 @@ pub(crate) fn progress_fill() -> Option<Color32> {
 /// Tidalfast's cyan, while Luna-on with no theme still draws identically to
 /// Luna-off.
 pub(crate) fn effective_progress_fill(palette: &crate::theme::Palette) -> Option<Color32> {
-    progress_fill()
-        .or_else(|| (plugin_dom::has_visual_theme() && palette.dark).then_some(Color32::WHITE))
+    progress_fill().or_else(|| match crate::native_theme::active() {
+        // Its own colours fill the bar whatever plugins run.
+        Some(nt) => nt.progress,
+        None => (plugin_dom::has_visual_theme() && palette.dark).then_some(Color32::WHITE),
+    })
 }
 
 /// A theme's colour for a button on the bar's right (Cotton Candy
@@ -3493,6 +3553,7 @@ mod narrow_tests {
                 |ui| crate::ui::show(app, ui),
             );
             output.textures_delta.clear();
+            crate::ui::plugin_dom::end_frame(ctx);
             found.clear();
             for clipped in &output.shapes {
                 texts(&clipped.shape, &mut found);
@@ -3580,6 +3641,70 @@ mod narrow_tests {
         let after = menu(&settled(&ctx, &mut app, 1600.0));
         crate::ui::plugin_dom::test_overlay(None);
         assert_eq!((before, after), (false, true));
+    }
+
+    /// The bar's menus stay open under a click on what a plugin put in
+    /// them, as a song row's menu does: the plugin closes it, or tells there
+    /// how it goes. They closed.
+    #[test]
+    fn a_click_on_a_plugins_row_leaves_the_bars_menus_open() {
+        let (ctx, mut app) = setup();
+        let mut o = overlay();
+        o.injected.push(Injected {
+            anchor: "contextmenu:0:li".into(),
+            position: Position::After,
+            nodes: vec![chip(9, "PLUGIN-ROW")],
+        });
+        crate::ui::plugin_dom::test_overlay(Some(o));
+        let click = |app: &mut App, at: egui::Pos2, button| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for events in [
+                vec![egui::Event::PointerMoved(at)],
+                vec![press(true)],
+                vec![press(false)],
+            ] {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 820.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| crate::ui::show(app, ui),
+                );
+                output.textures_delta.clear();
+                crate::ui::plugin_dom::end_frame(&ctx);
+            }
+        };
+        let title = app.now_playing().expect("the demo plays a song").title;
+        let mut open = Vec::new();
+        for by_button in [true, false] {
+            let bar = settled(&ctx, &mut app, 1600.0);
+            if by_button {
+                crate::ui::plugin_dom::test_click(keys::TRACK_MORE);
+            } else {
+                let (_, at) = bar
+                    .iter()
+                    .find(|(t, r)| *t == title && r.min.y > 700.0)
+                    .expect("the title in the bar");
+                click(&mut app, at.center(), egui::PointerButton::Secondary);
+            }
+            let menu = settled(&ctx, &mut app, 1600.0);
+            let (_, row) = menu
+                .iter()
+                .find(|(t, _)| t.contains("PLUGIN-ROW"))
+                .expect("the plugin's row in the menu");
+            click(&mut app, row.center(), egui::PointerButton::Primary);
+            let after = settled(&ctx, &mut app, 1600.0);
+            open.push(after.iter().any(|(t, _)| t == "Go to album"));
+            egui::Popup::close_all(&ctx);
+        }
+        crate::ui::plugin_dom::test_overlay(None);
+        assert_eq!(open, [true, true], "opened by the button, by a right-click");
     }
 
     /// tidal-genres puts its badge after the heart and "..." row
@@ -3878,6 +4003,35 @@ mod narrow_tests {
                 .fold(0.0, f32::max);
         }
         bottom
+    }
+
+    /// The bar's usual top line went over the one a theme gives the bar.
+    #[test]
+    fn a_themes_own_top_line_is_the_one_that_shows() {
+        let (ctx, mut app) = setup();
+        crate::ui::plugin_dom::test_overlay(None);
+        let css = "body, #main { background: #101010; }
+             #footerPlayer { background: #181818; border-top: 1px solid #cc4400; }";
+        let (theme, _) =
+            crate::native_theme::importer::import_css("t".into(), "T".into(), None, None, css);
+        let resolved = crate::native_theme::resolve(&theme, true, 1).unwrap();
+        crate::native_theme::set(Some(std::sync::Arc::new(resolved)));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 820.0))),
+                ..Default::default()
+            },
+            |ui| show(&mut app, ui),
+        );
+        crate::native_theme::clear();
+        out.textures_delta.clear();
+        let mut lines = Vec::new();
+        for c in &out.shapes {
+            crate::ui::theme_edges_tests::lines(&c.shape, &mut lines);
+        }
+        lines.retain(|(r, _)| r.width() > 1000.0 && r.height() < 2.0);
+        let colors: Vec<Color32> = lines.into_iter().map(|(_, color)| color).collect();
+        assert_eq!(colors, [Color32::from_rgb(0xcc, 0x44, 0)]);
     }
 
     /// A see-through bar on the window's edge that filters what lies under

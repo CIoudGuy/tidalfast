@@ -45,6 +45,7 @@ fn builtin(
         light,
         compat: CompatBadge::Native,
         builtin: true,
+        hand_edited: false,
     }
 }
 
@@ -174,6 +175,7 @@ fn frosted_glass() -> NativeTheme {
             cards: glass(rgb(0x18, 0x22, 0x36), 0.58, 12.0, 1.1),
             titlebar: glass(rgb(0x0F, 0x16, 0x26), 0.54, 16.0, 1.2),
             menu: glass(rgb(0x16, 0x20, 0x33), 0.64, 16.0, 1.2),
+            ..RegionsSpec::default()
         },
         corners: CornerStyle::Rounded,
         border: BorderStyle::Subtle,
@@ -234,6 +236,7 @@ fn frosted_glass() -> NativeTheme {
             cards: glass(rgb(0xFF, 0xFF, 0xFF), 0.60, 12.0, 1.1),
             titlebar: glass(rgb(0xFF, 0xFF, 0xFF), 0.54, 16.0, 1.15),
             menu: glass(rgb(0xFF, 0xFF, 0xFF), 0.64, 16.0, 1.2),
+            ..RegionsSpec::default()
         },
         corners: CornerStyle::Rounded,
         border: BorderStyle::Subtle,
@@ -304,6 +307,7 @@ fn cotton_candy() -> NativeTheme {
             cards: glass(rgb(0x2C, 0x1E, 0x42), 0.58, 10.0, 1.1),
             titlebar: glass(rgb(0x20, 0x15, 0x32), 0.52, 14.0, 1.15),
             menu: glass(rgb(0x28, 0x1A, 0x3E), 0.62, 16.0, 1.2),
+            ..RegionsSpec::default()
         },
         player_bar: PlayerBarStyle::Floating {
             margin_x: 16.0,
@@ -352,6 +356,7 @@ fn cotton_candy() -> NativeTheme {
             cards: glass(rgb(0xFF, 0xFF, 0xFF), 0.64, 10.0, 1.1),
             titlebar: glass(rgb(0xFF, 0xFF, 0xFF), 0.48, 12.0, 1.1),
             menu: glass(rgb(0xFF, 0xFF, 0xFF), 0.68, 16.0, 1.15),
+            ..RegionsSpec::default()
         },
         player_bar: PlayerBarStyle::Floating {
             margin_x: 16.0,
@@ -460,6 +465,7 @@ fn starlight() -> NativeTheme {
             cards: glass(rgb(0x14, 0x1A, 0x30), 0.58, 12.0, 1.15),
             titlebar: glass(rgb(0x0D, 0x11, 0x22), 0.54, 14.0, 1.15),
             menu: glass(rgb(0x14, 0x1B, 0x33), 0.64, 16.0, 1.2),
+            ..RegionsSpec::default()
         },
         player_bar: PlayerBarStyle::Floating {
             margin_x: 16.0,

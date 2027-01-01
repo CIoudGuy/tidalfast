@@ -30,6 +30,7 @@
 
 mod audio;
 pub mod author;
+pub mod behind;
 mod caller;
 pub mod canvas;
 mod child;
@@ -40,7 +41,9 @@ mod dnsq;
 pub mod dom;
 pub mod dom_anchors;
 pub mod downloads;
+mod fetch;
 mod fork;
+mod fsfiles;
 mod fsops;
 pub mod host;
 pub mod hotkeys;
@@ -61,14 +64,17 @@ pub mod redux;
 mod runtime;
 pub mod screen;
 pub mod settings;
+mod socket;
 mod sourcemap;
 mod storage;
 #[cfg(test)]
 mod sweep;
 #[cfg(test)]
 mod tests;
+mod text;
 pub mod themes;
 pub mod tidal_pseudo;
+pub mod tidal_tokens;
 pub mod ui_stats;
 pub mod versions;
 pub mod video;
@@ -78,6 +84,7 @@ mod webm;
 mod worker;
 mod writes;
 mod ws;
+mod zlib;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -133,7 +140,8 @@ pub use host::{
 };
 pub use permits::{Access, GrantScope, PermissionRequest};
 pub use settings::{
-    SETTINGS_RETRY, SelectOption, SettingValue, SettingsLink, SettingsMeta, SettingsNode,
+    FieldInput, SETTINGS_RETRY, SelectOption, SettingValue, SettingsLink, SettingsMeta,
+    SettingsNode,
 };
 
 pub(crate) use runtime::{is_secure_source, read_capped};
@@ -452,6 +460,9 @@ pub struct LunaConfig {
     /// does for Luna (uwu-ifier walks the document's text once at load).
     /// Zero starts them at once.
     pub wait_for_dom: Duration,
+    /// Whether the app draws a theme's CSS as a native theme instead of the
+    /// runtime cascading it; `None` follows [`themes::native_theme_mode`].
+    pub native_themes: Option<bool>,
     /// Development only: write the plugin record to this file (see
     /// [`plugrec`]).
     #[cfg(feature = "demo")]
@@ -475,6 +486,7 @@ impl LunaConfig {
             memory_limit: 512 * 1024 * 1024,
             wasm_memory_limit: 128 * 1024 * 1024,
             wait_for_dom: Duration::ZERO,
+            native_themes: None,
             #[cfg(feature = "demo")]
             plugin_record: None,
         }
@@ -1172,9 +1184,9 @@ pub enum ContextTarget {
     UserProfile,
 }
 
-/// Active UI theme colors synced into Luna's JS `lunaMuiTheme` and live
-/// `waveTokens` so plugin `Page.register()` UIs and `useTheme()` hooks match
-/// the active native theme instead of hardcoded defaults.
+/// Active UI theme colors synced into Luna's JS `lunaMuiTheme` and page so
+/// plugin `Page.register()` UIs, `useTheme()` hooks and scripts that read
+/// TIDAL's tokens match the active native theme instead of hardcoded defaults.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ThemePaletteSync {
     pub dark: bool,
@@ -1185,6 +1197,10 @@ pub struct ThemePaletteSync {
     pub secondary: String,
     pub accent: String,
     pub themed: bool,
+    /// The window's own colours for TIDAL's tokens, which `getComputedStyle`
+    /// answers with. None in TIDAL's own dark look.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl ThemePaletteSync {
@@ -1209,6 +1225,8 @@ impl ThemePaletteSync {
             secondary: hex(p.secondary),
             accent: hex(accent),
             themed: p.themed,
+            tokens: (*p != crate::theme::Palette::dark())
+                .then(|| crate::ui::plugin_dom::palette_tokens(p)),
         }
     }
 }
@@ -1372,6 +1390,7 @@ pub(crate) enum Msg {
     AddStore(String),
     RemoveStore(String),
     RefreshStores,
+    RefreshDevStore,
     SetLiveReload(String, bool),
     SetHideSettings(String, bool),
     SettingsOpen(bool),
@@ -1480,7 +1499,7 @@ pub(crate) enum Msg {
     /// A plugin window's page, or the user on that window (see [`page`]).
     Page(page::FromPage),
     /// Sync the active app/native theme palette into Luna's `lunaMuiTheme`
-    /// and live `waveTokens`.
+    /// and page.
     ThemePalette(ThemePaletteSync),
     /// Resolve a playable loopback stream for a plugin-registered track,
     /// gated behind [`Access::LocalPlayback`].
@@ -1585,7 +1604,20 @@ impl Luna {
     /// measuring after its change can wait for it (`dom.wait_layout`).
     pub fn sync_dom(&self, tree: impl Into<Arc<dom::HostTree>>) {
         let tree = tree.into();
-        let light = tree.light;
+        self.sync_theme(tree.light);
+        let (slot, arrived) = &*self.trees;
+        if let Ok(mut slot) = slot.lock() {
+            slot.tree = Some(tree);
+            slot.sent += 1;
+            slot.events_before_tree = slot.events;
+            arrived.notify_all();
+        }
+        let _ = self.tx.send(Msg::DomSync);
+    }
+
+    /// Tell the runtime of another theme's colours, once: with a tree, and
+    /// on a page that stays as it is while the theme changes.
+    pub fn sync_theme(&self, light: bool) {
         let native_ver = crate::native_theme::version();
         let sig = (native_ver << 1) | u64::from(light) | (1u64 << 63);
         if self.theme_sync_sig.swap(sig, Ordering::AcqRel) != sig {
@@ -1597,22 +1629,14 @@ impl Luna {
                         crate::theme::Palette::dark()
                     }
                 },
-                |nt| nt.palette,
+                |nt| nt.chosen,
             );
             self.sync_theme_palette(&pal);
         }
-        let (slot, arrived) = &*self.trees;
-        if let Ok(mut slot) = slot.lock() {
-            slot.tree = Some(tree);
-            slot.sent += 1;
-            slot.events_before_tree = slot.events;
-            arrived.notify_all();
-        }
-        let _ = self.tx.send(Msg::DomSync);
     }
 
     /// Push the active app or native theme palette into Luna's `lunaMuiTheme`
-    /// and live `waveTokens`.
+    /// and what its page answers for TIDAL's tokens.
     pub fn sync_theme_palette(&self, palette: &crate::theme::Palette) {
         let _ = self
             .tx
@@ -1900,6 +1924,11 @@ impl Luna {
 
     pub fn refresh_stores(&self) {
         let _ = self.tx.send(Msg::RefreshStores);
+    }
+
+    /// Ask the local dev store again; it is never saved as a store.
+    pub fn refresh_dev_store(&self) {
+        let _ = self.tx.send(Msg::RefreshDevStore);
     }
 
     /// Luna's live reload toggle (see [`PluginInfo::live_reload`]).

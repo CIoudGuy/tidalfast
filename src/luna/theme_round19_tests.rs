@@ -84,7 +84,12 @@ div._searchField_b2eb7f7 input { color: #222222; }
     assert_eq!(cell.fill, Some(egui::Color32::from_rgb(0x65, 0x43, 0x21)));
     assert_eq!(cell.radius, 1.1 * 14.0);
     assert_eq!(cell.padding, [0.6 * 14.0; 4]);
-    let menu = next_menu_row_style().expect("a themed menu row");
+    let mut menu = None;
+    let mut drawn = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        menu = next_menu_row_style(ui);
+    });
+    drawn.textures_delta.clear();
+    let menu = menu.expect("a themed menu row");
     assert_eq!(menu.radius, Some(4.0));
     assert_eq!(menu.color, Some(egui::Color32::from_rgb(0xab, 0xcd, 0xef)));
     let search = search_style(&crate::theme::Palette::dark()).expect("a themed search pill");

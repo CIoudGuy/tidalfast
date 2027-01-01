@@ -69,8 +69,25 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 </assembly>
 "#;
 
+/// Windows gives a program's first thread 1 MB of stack where Linux and macOS
+/// give it 8 MB. The app draws on that thread, the elements of plugins inside
+/// one another: 18 boxes in one another ran out of it.
+fn size_main_stack() {
+    const STACK: usize = 8 * 1024 * 1024;
+    let target = |name: &str| std::env::var(name).unwrap_or_default();
+    if target("CARGO_CFG_TARGET_OS") != "windows" {
+        return;
+    }
+    if target("CARGO_CFG_TARGET_ENV") == "msvc" {
+        println!("cargo:rustc-link-arg-bins=/STACK:{STACK}");
+    } else {
+        println!("cargo:rustc-link-arg-bins=-Wl,--stack,{STACK}");
+    }
+}
+
 fn main() {
     embed_release_notes();
+    size_main_stack();
     fastframe_i18n::build::compile_catalogs("assets/i18n");
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

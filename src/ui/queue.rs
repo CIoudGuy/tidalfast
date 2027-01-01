@@ -17,7 +17,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     ui.add_space(8.0);
     // The queue refreshes on track changes, additions, and while visible.
-    let offer_save = !app.queue_playlist_uris().is_empty();
+    let offer_save = offers_save(app);
     ui.horizontal(|ui| {
         let color = super::plugin_dom::headline_color(palette.text);
         let galley = super::plugin_dom::headline_galley(
@@ -62,6 +62,13 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             recents_contents(app, ui);
         }
     }
+}
+
+/// Whether there is anything to save. Asked on every frame, so it does not
+/// build the list that saving does.
+fn offers_save(app: &App) -> bool {
+    app.now_playing_shared().is_some()
+        || app.queue.get().is_some_and(|queue| !queue.queue.is_empty())
 }
 
 /// Saves the current and upcoming queue as a playlist.
@@ -628,7 +635,8 @@ fn recents_contents_body(
         // Check if scroll is near end (same heuristic as widgets::load_more_when_near_end)
         let clip = ui.clip_rect();
         let cursor = ui.cursor().top();
-        if can_load && cursor - clip.bottom() < 900.0 {
+        // After a failed page only the Retry and Load more buttons ask again.
+        if can_load && app.recents.error.is_none() && cursor - clip.bottom() < 900.0 {
             app.actions.push(Action::LoadMoreRecents);
         }
         if theme::soft_button(
@@ -691,6 +699,13 @@ pub const FLOATING_WIDTH: f32 = 334.0;
 const FLOATING_MARGIN: f32 = 8.0;
 /// The room above the panel's title.
 const FLOATING_TOP_PAD: f32 = 22.0;
+/// The floating panel's drop shadow.
+const FLOATING_SHADOW: egui::epaint::Shadow = egui::epaint::Shadow {
+    offset: [0, 10],
+    blur: 24,
+    spread: 0,
+    color: egui::Color32::from_black_alpha(60),
+};
 
 /// The floating panel's rect in a window of `screen`.
 pub fn floating_rect(ctx: &egui::Context, screen: egui::Rect) -> egui::Rect {
@@ -826,34 +841,55 @@ pub fn floating_panel(app: &mut App, ui: &mut egui::Ui) {
                     egui::pos2(clip.max.x, clip.max.y.min(bar_top)),
                 ));
             }
-            let native = crate::native_theme::active();
-            let (fill, stroke, corners, use_shadow) = if let Some(nt) = native.as_deref() {
-                let corner_r = nt.corners.panel.clamp(0.0, 255.0).round() as u8;
-                let corners = egui::CornerRadius::same(corner_r);
-                let reg = nt.region(crate::native_theme::RegionKind::Queue);
-                let painted = crate::native_theme::paint::paint_region_bg(
+            let native = super::plugin_dom::native_shell(crate::native_theme::RegionKind::Queue);
+            let (fill, stroke, corners, use_shadow) = if let Some(nt) = &native {
+                let key = crate::luna::dom_anchors::keys::QUEUE_PANEL;
+                let corners = super::plugin_dom::corners(key).unwrap_or_else(native_corners);
+                let mut reg = nt.region.clone();
+                if reg.has_fill {
+                    reg.fill = over_view(app, &ctx, reg.fill);
+                }
+                let reg = &reg;
+                // A region painted here lies under the frame, so its shadow
+                // goes down first: the frame's would be drawn over the fill.
+                if !over_now_playing && reg.has_fill && reg.fill.a() == 255 {
+                    ui.painter().add(FLOATING_SHADOW.as_shape(panel, corners));
+                }
+                let painted = crate::native_theme::paint::paint_region(
                     ui,
                     panel,
                     corners,
                     crate::native_theme::RegionKind::Queue,
-                    nt,
+                    reg,
+                    nt.edge,
                 );
-                let native_stroke = crate::native_theme::paint::region_stroke(nt);
-                let stroke = if painted && native_stroke.is_some() {
+                let mut stroke = if painted && nt.edge.is_said() {
                     egui::Stroke::NONE
                 } else {
-                    native_stroke.unwrap_or_else(|| {
-                        egui::Stroke::new(1.0, floating_border(&palette, over_now_playing))
-                    })
+                    let own = floating_border(&palette, over_now_playing);
+                    nt.edge.stroke(egui::Stroke::new(1.0, own))
                 };
-                let fill = if painted {
+                let mut fill = if painted {
                     egui::Color32::TRANSPARENT
                 } else if reg.has_fill {
                     reg.fill
                 } else {
                     floating_fill(&palette, over_now_playing)
                 };
-                let use_shadow = !over_now_playing && (!painted || reg.fill.a() == 255);
+                let mut use_shadow = !over_now_playing && !painted;
+                // What a plugin lays on the panel goes over its shadow, fill
+                // and line, which the frame would paint over it.
+                if !painted && super::plugin_dom::paints_box(key) {
+                    if use_shadow {
+                        ui.painter().add(FLOATING_SHADOW.as_shape(panel, corners));
+                    }
+                    let inside = egui::StrokeKind::Inside;
+                    ui.painter().rect(panel, corners, fill, stroke, inside);
+                    fill = egui::Color32::TRANSPARENT;
+                    stroke.color = egui::Color32::TRANSPARENT;
+                    use_shadow = false;
+                }
+                super::plugin_dom::queue_panel(ui, panel, over_now_playing);
                 (fill, stroke, corners, use_shadow)
             } else {
                 let key = crate::luna::dom_anchors::keys::QUEUE_PANEL;
@@ -924,12 +960,7 @@ pub fn floating_panel(app: &mut App, ui: &mut egui::Ui) {
                 // Over the now-playing view the panel is see-through, and a
                 // shadow would show through it.
                 .shadow(if use_shadow {
-                    egui::epaint::Shadow {
-                        offset: [0, 10],
-                        blur: 24,
-                        spread: 0,
-                        color: egui::Color32::from_black_alpha(60),
-                    }
+                    FLOATING_SHADOW
                 } else {
                     egui::epaint::Shadow::NONE
                 })
@@ -950,7 +981,8 @@ pub fn floating_panel(app: &mut App, ui: &mut egui::Ui) {
                 ui.set_min_size(inner);
                 ui.set_max_size(inner);
                 if native.is_some() {
-                    floating_contents(app, ui);
+                    let queue = crate::native_theme::RegionKind::Queue;
+                    super::on_region::show(app, ui, queue, floating_contents);
                 } else {
                     // Under a theme the panel's words are TIDAL's own colours.
                     let page_palette = app.palette;
@@ -963,6 +995,24 @@ pub fn floating_panel(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         });
+}
+
+/// The panel's glass over the now-playing view, whose dark cover a light
+/// theme's would let through under the panel's dark words.
+fn over_view(app: &App, ctx: &egui::Context, fill: egui::Color32) -> egui::Color32 {
+    let over = super::now_playing::slide(ctx, super::now_playing::open(app));
+    let queue = crate::native_theme::RegionKind::Queue;
+    let words = super::on_region::palette(&app.palette, queue);
+    if over <= 0.0 || words.dark == super::now_playing::palette(app, ctx).dark {
+        return fill;
+    }
+    crate::motion::blend(fill, crate::native_theme::over_view(fill, &words), over)
+}
+
+/// The panel's corners under the active native theme.
+pub(super) fn native_corners() -> egui::CornerRadius {
+    let panel = crate::native_theme::active().map_or(12.0, |nt| nt.corners.panel);
+    egui::CornerRadius::same(panel.clamp(0.0, 255.0).round() as u8)
 }
 
 /// TIDAL's queue glass, `linear-gradient(rgba(60, 60, 60, .35),
@@ -988,18 +1038,33 @@ fn floating_fill(palette: &theme::Palette, over_now_playing: bool) -> egui::Colo
         // blue page a blue grey). The page is `main`'s fill as the theme
         // paints it.
         super::plugin_dom::token_queue_fill().unwrap_or_else(|| {
-            // What lies under the panel is the page's own fill.
-            let page =
-                super::plugin_dom::surface(crate::luna::dom_anchors::keys::MAIN, palette.window)
-                    .to_opaque();
-            if page == egui::Color32::BLACK {
-                egui::Color32::from_gray(23)
-            } else {
-                super::plugin_dom::queue_fill_from(page)
+            // What lies under the panel is the page's own fill; a native
+            // theme's panel keeps to the theme's.
+            if crate::native_theme::is_active() {
+                return dark_fill(palette);
             }
+            let main = crate::luna::dom_anchors::keys::MAIN;
+            glass_over(super::plugin_dom::surface(main, palette.window))
         })
     } else {
         palette.panel.to_opaque()
+    }
+}
+
+/// TIDAL's grey glass over the page of a dark `palette`.
+pub(crate) fn dark_fill(palette: &theme::Palette) -> egui::Color32 {
+    if palette.tidal_dark() {
+        egui::Color32::from_gray(23)
+    } else {
+        glass_over(palette.window)
+    }
+}
+
+fn glass_over(page: egui::Color32) -> egui::Color32 {
+    if page.to_opaque() == egui::Color32::BLACK {
+        egui::Color32::from_gray(23)
+    } else {
+        super::plugin_dom::queue_fill_from(page)
     }
 }
 
@@ -1020,7 +1085,7 @@ fn floating_border(palette: &theme::Palette, over_now_playing: bool) -> egui::Co
 fn floating_contents(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
-    let offer_save = !app.queue_playlist_uris().is_empty();
+    let offer_save = offers_save(app);
     let mut close = false;
     let mut save = false;
     let luna = super::plugin_dom::on();
@@ -1802,6 +1867,40 @@ mod history_click_tests {
         );
     }
 
+    /// A later page of the Recent tab that failed waits for Retry: the
+    /// list's end staying on screen must not ask again on every pass.
+    #[test]
+    fn a_failed_page_of_recents_is_not_asked_for_again_by_itself() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = app();
+        app.network_reachable = true;
+        app.recents_view = vec![crate::api::models::PlayHistory {
+            track: crate::api::models::Track {
+                uri: "tidal:track:1".into(),
+                name: "Song".into(),
+                ..Default::default()
+            },
+            played_at: None,
+            context: None,
+        }];
+        app.recents.loaded_once = true;
+        app.recents.error = Some("no".into());
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::recents_contents(&mut app, ui);
+            });
+            output.textures_delta.clear();
+        }
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::LoadMoreRecents)),
+            "{:?}",
+            app.actions
+        );
+    }
+
     /// Clicks on a Next up row in the panel: each press and release at the
     /// row's middle, starting at each of the given times (seconds).
     fn click_next_up(app: &mut App, presses: &[f64]) {
@@ -2435,6 +2534,67 @@ mod one_scroll_tests {
         assert!(fills.contains(&QUEUE_GLASS), "{fills:?}");
     }
 
+    /// A themed panel's fill is painted before the frame, so the frame's
+    /// own shadow (a filled, blurred box) lay over it and darkened it.
+    #[test]
+    fn a_themed_panels_shadow_lies_under_its_fill() {
+        let mut app = app();
+        app.show_queue_panel = true;
+        let fill = egui::Color32::from_rgb(40, 52, 80);
+        let mut variant = crate::native_theme::ThemeVariant::default();
+        variant.regions.queue.fill = Some(fill);
+        let resolved = crate::native_theme::resolve_variant("test:queue".into(), &variant, true, 1);
+        let fill = resolved.region(crate::native_theme::RegionKind::Queue).fill;
+        assert_eq!(fill.a(), 255);
+        app.palette = resolved.palette;
+        crate::native_theme::set(Some(std::sync::Arc::new(resolved)));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut boxes = Vec::new();
+        for frame in 0..40 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    time: Some(f64::from(frame) * 0.1),
+                    ..Default::default()
+                },
+                |ui| floating_panel(&mut app, ui),
+            );
+            output.textures_delta.clear();
+            // The panel's own boxes, in paint order.
+            fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Color32, f32)>) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    egui::Shape::Rect(r) if r.rect.width() > 320.0 => {
+                        out.push((r.fill, r.blur_width))
+                    }
+                    _ => {}
+                }
+            }
+            boxes.clear();
+            output
+                .shapes
+                .iter()
+                .for_each(|c| walk(&c.shape, &mut boxes));
+        }
+        crate::native_theme::clear();
+        let filled = boxes
+            .iter()
+            .position(|(c, _)| *c == fill)
+            .unwrap_or_else(|| panic!("the theme's fill is painted: {boxes:?}"));
+        assert!(
+            boxes.iter().any(|(_, blur)| *blur > 0.0),
+            "the panel keeps its shadow: {boxes:?}"
+        );
+        assert!(
+            boxes[filled..].iter().all(|(_, blur)| *blur == 0.0),
+            "no shadow over the fill: {boxes:?}"
+        );
+    }
+
     #[test]
     fn opening_puts_playing_from_at_the_top_with_history_above() {
         let mut app = app();
@@ -2745,5 +2905,73 @@ mod beside_page_tests {
 
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(all(test, feature = "demo"))]
+mod frame_cost_tests {
+    use super::*;
+
+    /// The queue page built the address of every queued song on each frame,
+    /// only to know whether to offer "Save as playlist".
+    #[test]
+    fn a_queue_frame_does_not_copy_the_songs_out_of_sight() {
+        let run = |count: usize| {
+            let root = crate::paths::unique_test_dir("queue-frame-cost");
+            let ctx = egui::Context::default();
+            let mut app = App::new(
+                &crate::backend::Waker::default(),
+                crate::paths::AppDirs {
+                    config: root.join("config"),
+                    state: root.join("state"),
+                    cache: root.join("cache"),
+                },
+                crate::settings::Settings::default(),
+                crate::app::AppOptions {
+                    media_controls: false,
+                    restore_sign_in: false,
+                    tray: false,
+                },
+            );
+            app.attach(&ctx);
+            crate::demo::populate(&mut app);
+            app.remote = None;
+            app.reveal_theme_changes = false;
+            let crate::model::Loadable::Loaded(queue) = &mut app.queue else {
+                panic!("the sample queue");
+            };
+            queue.queue = vec![queue.queue[0].clone(); count];
+            app.open(crate::model::Page::Queue);
+            let mut frame = || {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    app.background_frame(ui.ctx());
+                    app.frame_ui(ui);
+                });
+                out.textures_delta.clear();
+            };
+            for _ in 0..10 {
+                frame();
+            }
+            let allocations = (0..5)
+                .map(|_| {
+                    let before = crate::bench::thread_allocations();
+                    frame();
+                    crate::bench::thread_allocations() - before
+                })
+                .min()
+                .unwrap();
+            app.backend.shutdown();
+            let _ = std::fs::remove_dir_all(&root);
+            allocations
+        };
+        let (few, many) = (run(60), run(1060));
+        assert!(many < few + 500, "{few} allocations, then {many}");
     }
 }

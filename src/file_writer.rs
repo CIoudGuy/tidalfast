@@ -91,6 +91,14 @@ impl Writer {
             let _ = wait.recv();
         }
     }
+
+    /// Holds the thread until the returned sender is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> SyncSender<()> {
+        let (release, wait) = sync_channel(0);
+        self.sender.send(Message::Hold(wait)).unwrap();
+        release
+    }
 }
 
 impl Default for Writer {
@@ -154,15 +162,6 @@ mod tests {
         let dir = crate::paths::unique_test_dir(&format!("writer-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    impl Writer {
-        /// Holds the thread until the returned sender is dropped.
-        fn hold(&self) -> SyncSender<()> {
-            let (release, wait) = sync_channel(0);
-            self.sender.send(Message::Hold(wait)).unwrap();
-            release
-        }
     }
 
     /// Saving the play history hands the write to the writer and returns:

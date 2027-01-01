@@ -1534,7 +1534,7 @@
 			const rtl = s.direction === "rtl";
 			const align = { left: 0, center: 1, right: 2, start: rtl ? 2 : 0, end: rtl ? 0 : 2 }[s.textAlign] ?? 0;
 			const base = { alphabetic: 0, top: 1, middle: 2, bottom: 3, hanging: 4, ideographic: 5 }[s.textBaseline] ?? 0;
-			const str = String(text).replace(/[\t\n\f\r]/g, " ");
+			const str = String(text).toWellFormed().replace(/[\t\n\f\r]/g, " ");
 			const k = this._scale();
 			N.text(this._id, str, [+x, +y, f.px, f.weight, f.italic ? 1 : 0, align, base, maxWidth === undefined ? -1 : +maxWidth, ...s.m], encodePaint(stroke ? s.stroke : s.fill, s.globalAlpha, s.m), [stroke ? 1 : 0, s.lineWidth * k, s.op], f.family ?? "");
 			this._changed();
@@ -1547,7 +1547,8 @@
 		}
 		measureText(t) {
 			const f = this._s.fontInfo;
-			const [w, asc, desc] = N.measure(String(t), f.px, f.weight, f.family ?? "");
+			// A title made shorter until it fits may end in half an emoji.
+			const [w, asc, desc] = N.measure(String(t).toWellFormed(), f.px, f.weight, f.family ?? "");
 			return { width: w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: w, actualBoundingBoxAscent: asc, actualBoundingBoxDescent: desc, fontBoundingBoxAscent: asc, fontBoundingBoxDescent: desc, emHeightAscent: asc, emHeightDescent: desc, hangingBaseline: asc * 0.8, alphabeticBaseline: 0, ideographicBaseline: -desc };
 		}
 		drawFocusIfNeeded() {}
@@ -3185,7 +3186,7 @@
 			if (bytes.byteLength === 0) {
 				return rejectWith("Unable to decode audio data: empty buffer.");
 			}
-			return L.callOpAsync("audio.decode", { data: L.b64enc(bytes) }).then(
+			return L.callOpAsync("audio.decode", { data: L.b64enc(bytes), rate: this.sampleRate }).then(
 				(res) => {
 					if (!res || !Array.isArray(res.channels) || !(res.length > 0) || !(res.sampleRate > 0)) {
 						throw domErr("Unable to decode audio data.", "EncodingError");
@@ -3197,11 +3198,10 @@
 						sampleRate: res.sampleRate,
 					});
 					for (let c = 0; c < chCount && c < res.channels.length; c++) {
+						// Little-endian, as every machine this app runs on.
 						const raw = L.b64dec(res.channels[c]);
-						const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
 						const dst = out.getChannelData(c);
-						const n = Math.min(dst.length, raw.byteLength >> 2);
-						for (let i = 0; i < n; i++) dst[i] = view.getFloat32(i * 4, true);
+						dst.set(new Float32Array(raw.buffer, raw.byteOffset, Math.min(dst.length, raw.byteLength >> 2)));
 					}
 					if (typeof ok === "function") setTimeout(() => ok(out), 0);
 					return out;
@@ -3267,7 +3267,34 @@
 			return Promise.resolve();
 		}
 	}
-	Object.assign(g, { AudioContext, webkitAudioContext: AudioContext, BaseAudioContext, AnalyserNode, ChannelSplitterNode, ChannelMergerNode, GainNode, BiquadFilterNode, OscillatorNode, AudioBuffer, AudioBufferSourceNode, AudioDestinationNode, MediaStreamAudioSourceNode, MediaElementAudioSourceNode });
+	// Decodes audio at a rate of the plugin's choosing (a waveform needs only
+	// a few thousand samples a second). There is no audio graph to render.
+	class OfflineAudioContext extends BaseAudioContext {
+		constructor(channels, length, sampleRate) {
+			super();
+			const o = typeof channels === "object" && channels !== null ? channels : { numberOfChannels: channels, length, sampleRate };
+			const rate = Number(o.sampleRate);
+			if (!(rate >= 3000 && rate <= 768000)) throw domErr(`Failed to construct 'OfflineAudioContext': The hardware sample rate provided (${o.sampleRate}) is outside the range [3000, 768000].`, "NotSupportedError");
+			this.length = Number(o.length) >>> 0;
+			if (this.length === 0) throw domErr("Failed to construct 'OfflineAudioContext': The number of frames provided (0) is less than or equal to the minimum bound (0).", "NotSupportedError");
+			Object.defineProperty(this, "sampleRate", { value: rate, enumerable: true });
+			this.state = "suspended";
+			this.oncomplete = null;
+		}
+		get currentTime() {
+			return 0;
+		}
+		startRendering() {
+			return Promise.reject(domErr("Tidalfast does not render audio graphs.", "NotSupportedError"));
+		}
+		suspend() {
+			return Promise.reject(domErr("Tidalfast does not render audio graphs.", "NotSupportedError"));
+		}
+		resume() {
+			return Promise.reject(domErr("cannot resume an offline context that has not started", "InvalidStateError"));
+		}
+	}
+	Object.assign(g, { AudioContext, webkitAudioContext: AudioContext, BaseAudioContext, OfflineAudioContext, AnalyserNode, ChannelSplitterNode, ChannelMergerNode, GainNode, BiquadFilterNode, OscillatorNode, AudioBuffer, AudioBufferSourceNode, AudioDestinationNode, MediaStreamAudioSourceNode, MediaElementAudioSourceNode });
 
 	// ---------------------------------------------------------------- <video>
 	let player = null;
@@ -3592,7 +3619,8 @@
 	let lastTrack = null;
 	let lastMediaSessionSig = "";
 	let timeTimer = null;
-	const wantsTimeUpdate = () => !!(player._ls?.has("timeupdate") || g.document._ls?.has("timeupdate") || player._on?.timeupdate);
+	const hearsTime = (n) => !!n._ls?.get("timeupdate")?.some((l) => !l.quiet);
+	const wantsTimeUpdate = () => !!(hearsTime(player) || hearsTime(g.document) || player._on?.timeupdate);
 	const stopTimeTimer = () => {
 		if (timeTimer !== null) {
 			clearInterval(timeTimer);

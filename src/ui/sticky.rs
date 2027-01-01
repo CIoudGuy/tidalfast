@@ -266,7 +266,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, area: Rect) {
     if fade <= 0.0 {
         return;
     }
-    let palette = app.palette;
+    let page = app.palette;
+    let palette = bar_palette(&page);
     let locale = app.locale;
     let bar = Rect::from_min_size(area.min, vec2(area.width(), BAR_HEIGHT));
     // The bar takes the pointer from the rows scrolling under it.
@@ -284,6 +285,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, area: Rect) {
     layer.set_clip_rect(bar.intersect(ui.clip_rect()));
     layer.multiply_opacity(fade);
     let ui = &mut layer;
+    if palette != page {
+        theme::apply_colors(ui, &palette);
+    }
     // TIDAL's header backdrop: the page's colour, and in the dark theme
     // the blurred cover over it, as at the top of the page. A plugin may
     // take the cover off its `::before` and tint it instead
@@ -291,38 +295,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, area: Rect) {
     let key = crate::luna::dom_anchors::keys::PAGE_SMALL_HEADER;
     super::plugin_dom::page_small_header(bar);
     if let Some(nt) = crate::native_theme::active() {
-        match native_sticky_backdrop(&nt) {
-            StickyBackdrop::Glass { veil } => {
-                crate::native_theme::paint::paint_region_bg(
-                    ui,
-                    bar,
-                    egui::CornerRadius::ZERO,
-                    crate::native_theme::RegionKind::Topbar,
-                    &nt,
-                );
-                if let Some(tint) = veil {
-                    ui.painter().rect_filled(bar, 0.0, tint);
-                }
-                if crate::native_theme::paint::region_stroke(&nt).is_none() {
-                    let line_stroke = egui::Stroke::new(1.0, palette.hairline());
-                    ui.painter().hline(
-                        bar.x_range(),
-                        bar.bottom() - line_stroke.width * 0.5,
-                        line_stroke,
-                    );
-                }
-            }
-            StickyBackdrop::Opaque(fill) => {
-                ui.painter().rect_filled(bar, 0.0, fill);
-                let line_stroke = crate::native_theme::paint::region_stroke(&nt)
-                    .unwrap_or_else(|| egui::Stroke::new(1.0, palette.hairline()));
-                ui.painter().hline(
-                    bar.x_range(),
-                    bar.bottom() - line_stroke.width * 0.5,
-                    line_stroke,
-                );
-            }
-        }
+        paint_native_bar(ui, bar, &nt, &palette);
     } else {
         let fill = super::plugin_dom::surface(key, palette.window);
         super::plugin_dom::claim_fill_of(key);
@@ -372,6 +345,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, area: Rect) {
             inner.bottom(),
         ),
     );
+    app.palette = palette;
     paint_identity(app, ui, &hero, left_rect, &fit);
     let right_rect = Rect::from_min_max(
         pos2(
@@ -386,6 +360,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, area: Rect) {
             .layout(Layout::right_to_left(Align::Center)),
     );
     buttons(app, &mut right, &actions, &fit, locale);
+    app.palette = page;
 }
 
 /// Where the bar's cover is drawn and where its title starts, from the
@@ -647,6 +622,66 @@ fn buttons(app: &mut App, ui: &mut egui::Ui, note: &ActionsNote, fit: &Fit, loca
     collection::clear_button_style(ui);
 }
 
+/// The colours of what is on a pinned bar: the top bar's where a native theme
+/// paints it like that.
+pub(super) fn bar_palette(page: &theme::Palette) -> theme::Palette {
+    let topbar = crate::native_theme::RegionKind::Topbar;
+    let alike = crate::native_theme::active().is_some_and(|nt| {
+        let own = nt.region(topbar);
+        own.has_glass() || own.has_fill && own.fill.a() >= OPAQUE
+    });
+    if alike {
+        super::on_region::palette(page, topbar)
+    } else {
+        *page
+    }
+}
+
+/// The alpha from which a top bar's fill hides the page under a pinned bar.
+const OPAQUE: u8 = 245;
+
+/// A pinned bar's backdrop and hairline under a native theme: the top bar's
+/// glass, or a fill that covers the page scrolling under it.
+pub(super) fn paint_native_bar(
+    ui: &egui::Ui,
+    bar: Rect,
+    nt: &crate::native_theme::ResolvedTheme,
+    palette: &theme::Palette,
+) {
+    let topbar = crate::native_theme::RegionKind::Topbar;
+    let hairline = || {
+        let own = egui::Stroke::new(1.0, palette.hairline());
+        let line_stroke = nt.edge_of(topbar).stroke(own);
+        ui.painter().hline(
+            bar.x_range(),
+            bar.bottom() - line_stroke.width * 0.5,
+            line_stroke,
+        );
+    };
+    match native_sticky_backdrop(nt) {
+        StickyBackdrop::Glass { veil } => {
+            crate::native_theme::paint::paint_region_bg(
+                ui,
+                bar,
+                egui::CornerRadius::ZERO,
+                topbar,
+                nt,
+            );
+            if let Some(tint) = veil {
+                ui.painter().rect_filled(bar, 0.0, tint);
+            }
+            // The region draws the theme's own border itself.
+            if !nt.edge_of(topbar).is_said() {
+                hairline();
+            }
+        }
+        StickyBackdrop::Opaque(fill) => {
+            ui.painter().rect_filled(bar, 0.0, fill);
+            hairline();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StickyBackdrop {
     /// Active theme configures real GPU backdrop blur on `Topbar`; optional
@@ -665,7 +700,7 @@ fn native_sticky_backdrop(nt: &crate::native_theme::ResolvedTheme) -> StickyBack
             Color32::from_rgba_unmultiplied(r, g, b, 120 - reg.fill.a())
         });
         StickyBackdrop::Glass { veil }
-    } else if reg.has_fill && reg.fill.a() >= 245 {
+    } else if reg.has_fill && reg.fill.a() >= OPAQUE {
         let [r, g, b, _] = reg.fill.to_srgba_unmultiplied();
         StickyBackdrop::Opaque(Color32::from_rgb(r, g, b))
     } else if nt.has_canvas_bg() {

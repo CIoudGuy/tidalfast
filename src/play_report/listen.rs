@@ -17,6 +17,10 @@ use crate::tidal_engine::{LocalState, LocalTrack, Playback, Quality};
 /// (tidal-activity.md 2.3; the same rule as [`crate::history`]).
 pub const STREAM_AFTER_MS: u64 = 30_000;
 
+/// How long without an engine report before assuming the computer slept rather
+/// than extrapolating playback forward.
+const TIMER_LATE_MS: i64 = 30_000;
+
 /// Whether `listened_ms` of a `duration_ms` track is a stream.
 pub fn is_stream(listened_ms: u64, duration_ms: u32) -> bool {
     listened_ms > 0
@@ -138,8 +142,14 @@ impl Session {
 
     fn finish(mut self, now_ms: i64) -> Option<Listen> {
         if self.playing {
-            let position = self.position_at(now_ms);
-            self.stop(position, now_ms);
+            // The engine reports once a second while playing; a long silence
+            // means the computer slept and the music did not advance.
+            if now_ms.saturating_sub(self.observed_ms) > TIMER_LATE_MS {
+                self.stop(self.position_ms, self.observed_ms);
+            } else {
+                let position = self.position_at(now_ms);
+                self.stop(position, now_ms);
+            }
         }
         if self.actions.is_empty() {
             return None;
@@ -212,7 +222,16 @@ impl ListenTracker {
             || (session.playing && playing && position.saturating_add(3_000) < expected);
         if seeked {
             if session.playing {
-                session.stop(expected, now_ms);
+                // Behind the clock with no seek and no jump back: the music
+                // only got this far (the computer slept).
+                let slept =
+                    state.seek_sequence == session.seek_sequence && position >= session.position_ms;
+                let reached = if slept {
+                    position.min(expected)
+                } else {
+                    expected
+                };
+                session.stop(reached, now_ms);
             }
             if playing {
                 session.start(position, now_ms);
@@ -386,5 +405,64 @@ mod tests {
         assert!(!is_stream(29_999, 600_000));
         assert!(is_stream(10_000, 20_000));
         assert!(!is_stream(0, 0));
+    }
+
+    /// The computer sleeps in the middle of a song: the hours without a
+    /// report were not listened to.
+    #[test]
+    fn the_time_the_computer_slept_is_not_listened_time() {
+        let mut timeline = Timeline::new();
+        timeline.load(0.0, track("1", 180_000), None);
+        timeline.play_at(0.0, 0);
+        timeline.play_at(5.0, 5_000);
+        timeline.play_at(3_600.0, 6_000);
+        let listen = timeline
+            .tracker
+            .finish(1_760_000_000_000 + 3_600_000)
+            .unwrap();
+        assert_eq!(listen.listened_ms, 6_000);
+        assert!(!listen.completed && !listen.is_stream());
+    }
+
+    /// Waking from sleep straight into a track change, stop, or quit must not
+    /// extrapolate the slept time into a fake completed stream.
+    #[test]
+    fn waking_into_skip_stop_or_quit_does_not_count_sleep_as_listened_time() {
+        let base = 1_760_000_000_000i64;
+        let start = || {
+            let mut timeline = Timeline::new();
+            timeline.load(0.0, track("1", 180_000), None);
+            timeline.play_at(0.0, 0);
+            timeline.play_at(5.0, 5_000);
+            timeline
+        };
+
+        // Wake and immediately skip to another track.
+        let mut skip = start();
+        skip.load(3_600.0, track("2", 200_000), None);
+        assert_eq!(skip.listens.len(), 1);
+        let listen = &skip.listens[0];
+        assert_eq!(listen.listened_ms, 5_000);
+        assert_eq!(listen.end_position_ms(), 5_000);
+        assert_eq!(listen.end_ms(), base + 5_000);
+        assert!(!listen.completed && !listen.is_stream());
+
+        // Wake and immediately stop playback.
+        let mut stop = start();
+        stop.report(3_600.0, |state| state.playback = Playback::Stopped);
+        assert_eq!(stop.listens.len(), 1);
+        let listen = &stop.listens[0];
+        assert_eq!(listen.listened_ms, 5_000);
+        assert_eq!(listen.end_position_ms(), 5_000);
+        assert_eq!(listen.end_ms(), base + 5_000);
+        assert!(!listen.completed && !listen.is_stream());
+
+        // Wake and sign out / quit before any progress tick arrives.
+        let mut quit = start();
+        let listen = quit.tracker.finish(base + 3_600_000).unwrap();
+        assert_eq!(listen.listened_ms, 5_000);
+        assert_eq!(listen.end_position_ms(), 5_000);
+        assert_eq!(listen.end_ms(), base + 5_000);
+        assert!(!listen.completed && !listen.is_stream());
     }
 }

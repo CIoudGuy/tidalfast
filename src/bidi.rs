@@ -219,7 +219,8 @@ pub fn galley_pos(rect: Rect, galley: &Galley) -> Pos2 {
 }
 
 /// Paints one line of text centred on `y`, starting at `left`, or ending at
-/// `right` when it reads right to left. Returns the painted rect.
+/// `right` when it reads right to left; what does not fit between the two
+/// ends in an ellipsis. Returns the painted rect.
 pub fn paint_line(
     painter: &Painter,
     left: f32,
@@ -229,16 +230,16 @@ pub fn paint_line(
     font: FontId,
     color: Color32,
 ) -> Rect {
-    if !has_rtl(text) {
-        return painter.text(pos2(left, y), Align2::LEFT_CENTER, text, font, color);
-    }
-    let galley = layout_line(painter, text, font, color);
-    let rect = if is_rtl(text) {
+    let room = (right - left).max(0.0);
+    let galley = layout(painter, text, font, color, room, 1, Some(ELLIPSIS));
+    let rtl = galley.job.halign == Align::RIGHT;
+    let rect = if rtl {
         Align2::RIGHT_CENTER.anchor_size(pos2(right, y), galley.size())
     } else {
         Align2::LEFT_CENTER.anchor_size(pos2(left, y), galley.size())
     };
-    painter.galley(rect.min, galley, color);
+    let at = if rtl { rect.right_top() } else { rect.min };
+    painter.galley(at, galley, color);
     rect
 }
 
@@ -1118,6 +1119,43 @@ mod tests {
             let mut galley = original.clone();
             reorder(&mut galley);
             assert!(Arc::ptr_eq(&original, &galley));
+        });
+        output.textures_delta.clear();
+    }
+
+    /// A long name on Home's shortcuts was cut in the middle of a letter,
+    /// where TIDAL ends it with an ellipsis.
+    #[test]
+    fn a_line_wider_than_its_place_ends_in_an_ellipsis() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for text in [
+                "A playlist with a name much longer than its tile",
+                "\u{5e8}\u{5e9}\u{5d9}\u{5de}\u{5ea} \u{5d4}\u{5e9}\u{5de}\u{5e2}\u{5d4} \u{5e2}\u{5dd} \u{5e9}\u{5dd} \u{5d0}\u{5e8}\u{5d5}\u{5da}",
+            ] {
+                let font = FontId::proportional(12.0);
+                let line = |left: f32, right: f32| {
+                    paint_line(ui.painter(), left, right, 50.0, text, font.clone(), Color32::WHITE)
+                };
+                let whole = line(10.0, 2000.0);
+                let cut = line(10.0, 90.0);
+                assert!(whole.width() > 100.0, "{text}: {whole:?}");
+                assert!(cut.left() >= 9.5 && cut.right() <= 90.5, "{text}: {cut:?}");
+                assert_eq!(cut.center().y.round(), 50.0);
+            }
+            assert_eq!(
+                paint_line(
+                    ui.painter(),
+                    10.0,
+                    200.0,
+                    50.0,
+                    "Short",
+                    FontId::proportional(12.0),
+                    Color32::WHITE
+                )
+                .left(),
+                10.0
+            );
         });
         output.textures_delta.clear();
     }

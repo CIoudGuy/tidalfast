@@ -94,11 +94,13 @@ pub(super) fn draw(
     // 1. Backup & Migration
     group_card(ui, palette, "Backup & Migration", |ui| {
         // Export row
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            theme::text(ui, "Export", theme::medium(13.5), palette.text);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+        setting_row(
+            ui,
+            12.0,
+            |ui| {
+                theme::text(ui, "Export", theme::medium(13.5), palette.text);
+            },
+            |ui| {
                 if theme::soft_button(
                     ui,
                     palette,
@@ -110,15 +112,17 @@ pub(super) fn draw(
                 {
                     out.push(Do::Export(page.include_code));
                 }
-                let mut include = page.include_code;
-                if widgets::switch(ui, palette, &t("Include plugin source code"), &mut include)
-                    .changed()
-                {
-                    page.include_code = include;
-                }
-                caption(ui, "Include plugin code", palette.secondary);
-            });
-        });
+                side_by_side(ui, |ui| {
+                    let mut include = page.include_code;
+                    if widgets::switch(ui, palette, &t("Include plugin source code"), &mut include)
+                        .changed()
+                    {
+                        page.include_code = include;
+                    }
+                    caption(ui, "Include plugin code", palette.secondary);
+                });
+            },
+        );
         match &page.transfer {
             Some(Ok(msg)) => {
                 ui.add_space(4.0);
@@ -134,11 +138,13 @@ pub(super) fn draw(
         row_divider(ui, palette);
 
         // Import backup row
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            theme::text(ui, "Import backup", theme::medium(13.5), palette.text);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+        setting_row(
+            ui,
+            8.0,
+            |ui| {
+                theme::text(ui, "Import backup", theme::medium(13.5), palette.text);
+            },
+            |ui| {
                 let path = page.import_path.trim().trim_matches('"').to_string();
                 if ui
                     .add_enabled_ui(!path.is_empty(), |ui| {
@@ -182,8 +188,8 @@ pub(super) fn draw(
                         t("Settings file to import"),
                     )
                 });
-            });
-        });
+            },
+        );
         if let Some(Confirm::Import(path)) = page.confirm.clone() {
             ui.add_space(8.0);
             let file = path
@@ -303,9 +309,13 @@ pub(super) fn draw(
     // 3. Developer
     group_card(ui, palette, "Developer", |ui| {
         // Developer log level segmented control
-        ui.horizontal_wrapped(|ui| {
-            theme::text(ui, "Developer log", theme::medium(13.5), palette.text);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        setting_row(
+            ui,
+            8.0,
+            |ui| {
+                theme::text(ui, "Developer log", theme::medium(13.5), palette.text);
+            },
+            |ui| {
                 let levels = [
                     (DevLogFilter::Off, "Off"),
                     (DevLogFilter::Errors, "Errors"),
@@ -313,56 +323,60 @@ pub(super) fn draw(
                     (DevLogFilter::Info, "Info"),
                 ];
                 segmented_choice(ui, palette, &levels, &mut page.dev_log_filter);
-            });
-        });
+            },
+        );
 
         row_divider(ui, palette);
 
         // Install dev plugin local path/folder picker row
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            theme::text(ui, "Install dev plugin", theme::medium(13.5), palette.text);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+        setting_row(
+            ui,
+            8.0,
+            |ui| {
+                theme::text(ui, "Install dev plugin", theme::medium(13.5), palette.text);
+            },
+            |ui| {
                 let path = page.dev_plugin_path.trim().to_string();
                 let mut submit = false;
-                if ui
-                    .add_enabled_ui(!path.is_empty(), |ui| {
-                        theme::soft_button(ui, palette, None, &t("Install"), false)
-                    })
-                    .inner
-                    .clicked()
-                {
-                    submit = true;
-                }
-                let picking = page.dev_pick_rx.is_some();
-                if ui
-                    .add_enabled_ui(!picking, |ui| {
-                        theme::soft_button(
-                            ui,
-                            palette,
-                            Some(Icon::Folder),
-                            if picking { "Choosing..." } else { "Browse" },
-                            false,
-                        )
-                    })
-                    .inner
-                    .clicked()
-                {
-                    let (tx, rx) = mpsc::channel();
-                    let wake = ui.ctx().clone();
-                    if std::thread::Builder::new()
-                        .name("luna-dev-pick".into())
-                        .spawn(move || {
-                            let picked = rfd::FileDialog::new().pick_folder();
-                            let _ = tx.send(picked);
-                            wake.request_repaint();
+                side_by_side(ui, |ui| {
+                    if ui
+                        .add_enabled_ui(!path.is_empty(), |ui| {
+                            theme::soft_button(ui, palette, None, &t("Install"), false)
                         })
-                        .is_ok()
+                        .inner
+                        .clicked()
                     {
-                        page.dev_pick_rx = Some(rx);
+                        submit = true;
                     }
-                }
+                    let picking = page.dev_pick_rx.is_some();
+                    if ui
+                        .add_enabled_ui(!picking, |ui| {
+                            theme::soft_button(
+                                ui,
+                                palette,
+                                Some(Icon::Folder),
+                                if picking { "Choosing..." } else { "Browse" },
+                                false,
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        let (tx, rx) = mpsc::channel();
+                        let wake = ui.ctx().clone();
+                        if std::thread::Builder::new()
+                            .name("luna-dev-pick".into())
+                            .spawn(move || {
+                                let picked = rfd::FileDialog::new().pick_folder();
+                                let _ = tx.send(picked);
+                                wake.request_repaint();
+                            })
+                            .is_ok()
+                        {
+                            page.dev_pick_rx = Some(rx);
+                        }
+                    }
+                });
                 let edit = Frame::new()
                     .fill(super::input_fill(palette))
                     .stroke(Stroke::new(1.0, palette.hairline()))
@@ -393,24 +407,26 @@ pub(super) fn draw(
                     out.push(Do::InstallDev(path));
                     page.dev_plugin_path.clear();
                 }
-            });
-        });
+            },
+        );
 
         row_divider(ui, palette);
 
         // Compact Redux & IPC logging switches (@luna/dev)
         let log = &snapshot.dev_log;
         let mut next = log.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            theme::text(
-                ui,
-                t("Render redux events"),
-                theme::medium(13.0),
-                palette.text,
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
+        setting_row(
+            ui,
+            10.0,
+            |ui| {
+                theme::text(
+                    ui,
+                    t("Render redux events"),
+                    theme::medium(13.0),
+                    palette.text,
+                );
+            },
+            |ui| {
                 let mut on = log.redux;
                 if widgets::switch(ui, palette, &t("Render redux events"), &mut on).changed() {
                     next.redux = on;
@@ -446,8 +462,8 @@ pub(super) fn draw(
                 if !r.has_focus() && !r.lost_focus() {
                     page.filter_draft = None;
                 }
-            });
-        });
+            },
+        );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
@@ -467,7 +483,7 @@ pub(super) fn draw(
                 }
                 caption(ui, &t("Render IPC"), palette.secondary);
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut guide = |ui: &mut Ui| {
                 if theme::link(
                     ui,
                     t("Making plugins for Tidalfast"),
@@ -478,7 +494,12 @@ pub(super) fn draw(
                 {
                     out.push(Do::OpenUrl(MAKING_PLUGINS_URL.to_string()));
                 }
-            });
+            };
+            if ui.max_rect().width() < STACKED_ROW_W {
+                guide(ui);
+            } else {
+                ui.with_layout(Layout::right_to_left(Align::Center), guide);
+            }
         });
         if next != *log {
             out.push(Do::SetDevLog(next));
@@ -490,6 +511,48 @@ pub(super) fn draw(
             developer_console(ui, palette, locale, snapshot, page, out);
         }
     });
+}
+
+/// Narrower than this, a row's controls go on their own lines under its name:
+/// at its end they would run over the name and off the page.
+const STACKED_ROW_W: f32 = 400.0;
+
+/// A setting's name with its controls at the end of the line, `spacing`
+/// apart.
+fn setting_row(
+    ui: &mut Ui,
+    spacing: f32,
+    name: impl FnOnce(&mut Ui),
+    controls: impl FnOnce(&mut Ui),
+) {
+    if ui.available_width() < STACKED_ROW_W {
+        name(ui);
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            controls(ui);
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            name(ui);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = spacing;
+                controls(ui);
+            });
+        });
+    }
+}
+
+/// Controls of a [`setting_row`] that stay on one line when it is stacked. At
+/// the end of a line they already are, and a row of their own there would sit
+/// lower than the button before it.
+fn side_by_side(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    if ui.layout().prefer_right_to_left() {
+        add(ui);
+    } else {
+        ui.horizontal(add);
+    }
 }
 
 fn group_card(ui: &mut Ui, palette: &Palette, title: &str, add: impl FnOnce(&mut Ui)) {
@@ -631,14 +694,18 @@ fn import_row(
         }
     }
     let scanning = matches!(page.import, ImportState::Scanning(_));
-    ui.horizontal(|ui| {
-        theme::text(
-            ui,
-            "Import from TidaLuna",
-            theme::medium(13.5),
-            palette.text,
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    setting_row(
+        ui,
+        8.0,
+        |ui| {
+            theme::text(
+                ui,
+                "Import from TidaLuna",
+                theme::medium(13.5),
+                palette.text,
+            );
+        },
+        |ui| {
             if scanning {
                 caption(ui, &t("Reading…"), palette.dim);
             }
@@ -668,8 +735,8 @@ fn import_row(
                     Err(e) => ImportState::Failed(e.to_string()),
                 };
             }
-        });
-    });
+        },
+    );
 
     let mut finished = None;
     match &mut page.import {

@@ -6,13 +6,14 @@
 //! to the Luna thread as [`WsEvent`]s.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::HeaderValue;
@@ -32,6 +33,44 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// reporting an unclean close.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How far the plugin may be behind before its socket is read no further: a
+/// peer that sends faster than the plugin takes messages in then waits, as
+/// it would for any slow reader, and its messages do not fill the memory.
+const AHEAD: usize = MAX_MESSAGE_BYTES;
+
+/// The messages the plugin has not taken in yet.
+#[derive(Debug, Default)]
+struct Behind {
+    bytes: AtomicUsize,
+    less: Notify,
+}
+
+/// One message's part of [`Behind`], given back when its event is dropped.
+#[derive(Debug)]
+struct Held {
+    behind: Arc<Behind>,
+    bytes: usize,
+}
+
+impl Held {
+    fn new(behind: &Arc<Behind>, bytes: usize) -> Self {
+        // Messages without content take room too.
+        let bytes = bytes + size_of::<WsEvent>();
+        behind.bytes.fetch_add(bytes, Ordering::AcqRel);
+        Self {
+            behind: behind.clone(),
+            bytes,
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.behind.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.behind.less.notify_one();
+    }
+}
+
 /// What happened on a WebSocket, delivered to `__luna_ws`.
 #[derive(Debug)]
 pub struct WsEvent {
@@ -43,6 +82,7 @@ pub struct WsEvent {
     pub data: String,
     pub code: u16,
     pub was_clean: bool,
+    _held: Option<Held>,
 }
 
 impl WsEvent {
@@ -53,23 +93,26 @@ impl WsEvent {
             data: protocol,
             code: 0,
             was_clean: false,
+            _held: None,
         }
     }
 
-    fn text(handle: u32, data: String) -> Self {
+    fn text(handle: u32, data: String, behind: &Arc<Behind>) -> Self {
         Self {
             handle,
             kind: "text",
+            _held: Some(Held::new(behind, data.len())),
             data,
             code: 0,
             was_clean: false,
         }
     }
 
-    fn binary(handle: u32, bytes: &[u8]) -> Self {
+    fn binary(handle: u32, bytes: &[u8], behind: &Arc<Behind>) -> Self {
         Self {
             handle,
             kind: "binary",
+            _held: Some(Held::new(behind, bytes.len())),
             data: B64.encode(bytes),
             code: 0,
             was_clean: false,
@@ -83,6 +126,7 @@ impl WsEvent {
             data: why,
             code: 0,
             was_clean: false,
+            _held: None,
         }
     }
 
@@ -93,6 +137,7 @@ impl WsEvent {
             data: reason,
             code,
             was_clean,
+            _held: None,
         }
     }
 }
@@ -107,6 +152,8 @@ enum Cmd {
 struct Conn {
     plugin: String,
     tx: mpsc::UnboundedSender<Cmd>,
+    /// Dropped with it, which its thread hears of whatever it waits for.
+    _kept: oneshot::Sender<()>,
 }
 
 /// Manages open WebSockets for one Luna runtime.
@@ -159,11 +206,13 @@ impl WsHub {
         }
         let handle = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::unbounded_channel();
+        let (kept, gone) = oneshot::channel();
         self.conns.insert(
             handle,
             Conn {
                 plugin: plugin.to_string(),
                 tx,
+                _kept: kept,
             },
         );
         std::thread::Builder::new()
@@ -181,7 +230,20 @@ impl WsHub {
                         return;
                     }
                 };
-                rt.block_on(run(handle, url, protocols, rx, &notify));
+                rt.block_on(async {
+                    // A peer that reads nothing would keep the connection of
+                    // a plugin that stopped, and what it still had to send.
+                    let left = async {
+                        let _ = gone.await;
+                        tokio::time::sleep(CLOSE_TIMEOUT * 2).await;
+                    };
+                    tokio::select! {
+                        () = run(handle, url, protocols, rx, &notify) => {}
+                        () = left => {
+                            notify(WsEvent::close(handle, 1006, String::new(), false));
+                        }
+                    }
+                });
             })
             .map_err(|e| {
                 self.conns.remove(&handle);
@@ -330,14 +392,17 @@ async fn run(
 
     notify(WsEvent::open(handle, negotiated));
 
+    let behind = Arc::new(Behind::default());
     loop {
+        let full = behind.bytes.load(Ordering::Acquire) >= AHEAD;
         tokio::select! {
-            incoming = ws.next() => match incoming {
+            () = behind.less.notified(), if full => {}
+            incoming = ws.next(), if !full => match incoming {
                 Some(Ok(Message::Text(text))) => {
-                    notify(WsEvent::text(handle, text.to_string()));
+                    notify(WsEvent::text(handle, text.to_string(), &behind));
                 }
                 Some(Ok(Message::Binary(bytes))) => {
-                    notify(WsEvent::binary(handle, &bytes));
+                    notify(WsEvent::binary(handle, &bytes, &behind));
                 }
                 Some(Ok(Message::Ping(payload))) => {
                     let _ = ws.send(Message::Pong(payload)).await;
@@ -458,6 +523,7 @@ mod tests {
                 Conn {
                     plugin: "P".into(),
                     tx,
+                    _kept: oneshot::channel().0,
                 },
             );
         }
@@ -468,5 +534,92 @@ mod tests {
         // Another plugin can still open sockets, and unloading P frees P's slots.
         hub.close_plugin("P");
         assert_eq!(hub.open_by("P"), 0);
+    }
+
+    /// A WebSocket server for one connection; returns its address.
+    fn serve<F: Future<Output = ()>>(
+        f: impl FnOnce(tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> F + Send + 'static,
+    ) -> String {
+        let (tell, at) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tell.send(format!("ws://{}/", l.local_addr().unwrap()))
+                    .unwrap();
+                let (stream, _) = l.accept().await.unwrap();
+                f(tokio_tungstenite::accept_async(stream).await.unwrap()).await;
+            });
+        });
+        at.recv().unwrap()
+    }
+
+    /// A plugin that has not come to its messages yet is not sent all of an
+    /// endless row of them, and gets the rest once it goes on.
+    #[test]
+    fn a_plugin_that_is_behind_is_waited_for() {
+        const SIZE: usize = 256 << 10;
+        const MANY: usize = 160;
+        let url = serve(async |mut ws| {
+            for _ in 0..MANY {
+                let part = Message::Binary(vec![7; SIZE].into());
+                ws.send(part).await.unwrap();
+            }
+            let _ = ws.close(None).await;
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let (tx, events) = std::sync::mpsc::channel();
+        let mut hub = WsHub::default();
+        hub.connect("P", url, Vec::new(), move |ev| {
+            let _ = tx.send(ev);
+        })
+        .unwrap();
+        let mut waiting = Vec::new();
+        while let Ok(ev) = events.recv_timeout(Duration::from_millis(700)) {
+            waiting.push(ev);
+        }
+        let first = waiting.iter().filter(|e| e.kind == "binary").count();
+        assert_eq!(first, MAX_MESSAGE_BYTES / SIZE);
+        drop(waiting);
+        let mut rest = 0;
+        while let Ok(ev) = events.recv_timeout(Duration::from_secs(10)) {
+            match ev.kind {
+                "binary" => rest += 1,
+                "close" => break,
+                _ => {}
+            }
+        }
+        assert_eq!(first + rest, MANY);
+    }
+
+    /// What a plugin that was turned off still had to send to a peer that
+    /// reads nothing does not keep its connection.
+    #[test]
+    fn a_peer_that_reads_nothing_does_not_keep_a_socket() {
+        let url = serve(async |_ws| std::future::pending().await);
+        let (tx, events) = std::sync::mpsc::channel();
+        let mut hub = WsHub::default();
+        let there = Arc::new(());
+        let held = there.clone();
+        let handle = hub
+            .connect("P", url, Vec::new(), move |ev| {
+                let _ = (&held, tx.send(ev));
+            })
+            .unwrap();
+        assert_eq!(events.recv().unwrap().kind, "open");
+        for _ in 0..32 {
+            hub.send_binary(handle, vec![0; 1 << 20]).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        hub.close_plugin("P");
+        let mut waits = 0;
+        while Arc::strong_count(&there) > 1 && waits < 100 {
+            std::thread::sleep(Duration::from_millis(100));
+            waits += 1;
+        }
+        assert_eq!(Arc::strong_count(&there), 1, "it is still open");
     }
 }

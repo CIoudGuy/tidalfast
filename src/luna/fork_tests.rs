@@ -635,3 +635,38 @@ exports.start = () => {{
     );
     done(luna, dir);
 }
+
+/// An interval that is `unref()`ed (a socket's heartbeat) does not keep a
+/// script alive, and one that is `ref()`ed again does.
+#[test]
+fn an_unrefed_timer_does_not_hold_a_script_open() {
+    let native = format!(
+        r#"{PARENT}
+const script = `
+let beats = 0;
+const beat = setInterval(() => {{
+	if (++beats < 3 || process.argv[2] === "free") return;
+	process.send("beat " + beats);
+	clearInterval(beat);
+}}, 5);
+beat.unref();
+if (process.argv[2] !== "free") beat.ref();
+setTimeout(() => {{}}, 1);
+`;
+const said = (how) => {{
+	const heard = [];
+	return forkScript(script, [how], {{}}, (_, m) => heard.push(m)).then((r) => [...heard, r.seen.at(-2)].join());
+}};
+exports.free = () => said("free");
+exports.held = () => said("held");
+"#
+    );
+    let (r, luna, dir) = fork_run(
+        &native,
+        r#"check("free", () => n("free")).then(() => check("held", () => n("held"))).then(() => (R.done = true));"#,
+        None,
+    );
+    assert_eq!(r["free"], json!("exit:0:null"), "{r}");
+    assert_eq!(r["held"], json!("beat 3,exit:0:null"), "{r}");
+    done(luna, dir);
+}

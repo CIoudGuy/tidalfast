@@ -349,7 +349,8 @@ div._dataContainer_66f4f40::before { --img: none !important; background-color: r
 [id^="main"] { background: linear-gradient(to bottom, rgba(0, 0, 0, 0.7) 0%, #000 100%), url("https://example.invalid/a.jpg") no-repeat; background-size: cover; }
 ._sidebarWrapper_0000000 { background-color: #445566; }
 ._fixedNavigation_00842ee { color: #abcdef; }
-[class="_containerRow_abcdef0"] { background-color: #010203; }
+[class="_contentItem_abcdef0"] { background-color: #010203; }
+[class="_containerRow_1fe391c"] { background-color: #040506; }
 ._container_1234567 { color: #ff0000; }
 "#;
     let files: Files = Arc::default();
@@ -365,6 +366,7 @@ div._dataContainer_66f4f40::before { --img: none !important; background-color: r
     // which an exact `[class=...]` rule does not match; without one the
     // module class is its only one.
     frame.player = None;
+    frame.sidebar.rows = vec![(Some([16.0, 400.0, 208.0, 56.0]), false)];
     if let Some(page) = frame.page.as_mut() {
         // An album's header: TIDAL 2.46.0's `_dataContainer_66f4f40`, a
         // module whose hash the anchor carries exactly.
@@ -424,8 +426,15 @@ div._dataContainer_66f4f40::before { --img: none !important; background-color: r
         Some("rgb(171, 205, 239)")
     );
     assert_eq!(
-        o.hosts[CONTAINER_ROW].style.background_color.as_deref(),
+        o.hosts[lib_row(0).as_str()]
+            .style
+            .background_color
+            .as_deref(),
         Some("rgb(1, 2, 3)")
+    );
+    assert_eq!(
+        o.hosts[CONTAINER_ROW].style.background_color.as_deref(),
+        Some("rgb(4, 5, 6)")
     );
     assert!(
         !o.hosts

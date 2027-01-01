@@ -68,19 +68,20 @@ pub(super) fn volume(
 ) -> VolumeOutcome {
     let palette = super::player_bar::bar_palette(app, ui.ctx());
     let glyph = super::player_bar::utility_glyph(crate::luna::dom_anchors::keys::MUTE);
+    let name = if shown == 0 {
+        gettext(app.locale, "Unmute")
+    } else {
+        gettext(app.locale, "Mute")
+    };
     let button = ui
         .add_enabled_ui(adjustable, |ui| {
-            theme::player_icon_button(
+            theme::player_icon(
                 ui,
                 volume_icon(shown),
                 16.0,
                 glyph.unwrap_or(super::player_bar::rest_ink(&palette)),
                 glyph.unwrap_or(palette.text),
-                &if shown == 0 {
-                    gettext(app.locale, "Unmute")
-                } else {
-                    gettext(app.locale, "Mute")
-                },
+                &name,
             )
         })
         .inner;
@@ -117,6 +118,12 @@ pub(super) fn volume(
         ctx.data_mut(|data| data.remove::<f64>(state_id));
     }
     let open = popup_allowed && (over || lingering || focused || demo_popup("volume"));
+    // With no room under the button the tooltip goes above the popup too.
+    let mut about = button.clone();
+    if open {
+        about.interact_rect = about.interact_rect.union(popup_rect);
+    }
+    about.on_hover_text(name);
     let mut event = SliderEvent::None;
     if wheel && adjustable {
         let notches = wheel_notches(ui, &button);
@@ -488,7 +495,7 @@ fn popover_with_devices(
     device_names: Option<&[String]>,
 ) {
     let _ = ui.allocate_rect(rect, Sense::hover());
-    let palette = app.palette;
+    let palette = super::widgets::menu_palette(&app.palette);
     let unstyled_dark = palette.unstyled_dark_menu();
     let primary_ink = if unstyled_dark {
         Color32::WHITE
@@ -511,20 +518,13 @@ fn popover_with_devices(
         palette.surface
     };
     let painter = ui.painter().clone();
-    painter.add(
-        egui::epaint::Shadow {
-            offset: [0, 4],
-            blur: 20,
-            spread: 0,
-            color: Color32::from_black_alpha(77),
-        }
-        .as_shape(rect, CornerRadius::same(12)),
-    );
+    let boxed = super::theme_boxes::menu(super::widgets::menu_box(&palette));
+    painter.add(boxed.shadow.as_shape(rect, boxed.corner_radius));
     painter.rect(
         rect,
-        12.0,
-        palette.menu_bg(),
-        palette.menu_border(),
+        boxed.corner_radius,
+        boxed.fill,
+        boxed.stroke,
         egui::StrokeKind::Inside,
     );
     let inner = rect.shrink(4.0);
@@ -616,7 +616,7 @@ fn popover_with_devices(
             .max_rect(row.shrink2(vec2(12.0, 8.0)))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    if super::widgets::switch(&mut child, &app.palette, &label, &mut on).changed() {
+    if super::widgets::switch(&mut child, &palette, &label, &mut on).changed() {
         app.settings.bit_perfect = on;
         app.actions.push(Action::SettingsChanged);
         app.actions.push(Action::RestartEngine);
@@ -800,6 +800,66 @@ mod tests {
         assert_eq!(volume_icon(100), Icon::PlayerVolume);
     }
 
+    /// An app and the folder it keeps its files in.
+    fn test_app(palette: theme::Palette) -> (App, std::path::PathBuf) {
+        let root = crate::paths::unique_test_dir("player-utility-test");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.palette = palette;
+        (app, root)
+    }
+
+    /// In a bar at the window's foot there is no room for a tooltip under
+    /// the button: the speaker's lay on the foot of the volume popup.
+    #[test]
+    fn the_speakers_tooltip_keeps_off_the_volume_popup() {
+        let palette = theme::Palette::dark();
+        let (app, root) = test_app(palette);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::apply(&ctx, &palette);
+        let (mut button, mut popup) = (Rect::NOTHING, None);
+        let mut tooltip = None;
+        for frame in 0..30 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                time: Some(f64::from(frame) * 0.1),
+                ..Default::default()
+            };
+            if (1..3).contains(&frame) {
+                let over = button.center() + vec2(frame as f32, 0.0);
+                input.events.push(egui::Event::PointerMoved(over));
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                let at = Rect::from_center_size(pos2(200.0, 256.0), Vec2::splat(28.0));
+                let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(at));
+                let volume = volume(&app, &mut bar, 60, true, true, false);
+                (button, popup) = (volume.button.rect, volume.popup);
+            });
+            out.textures_delta.clear();
+            tooltip = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Mute" => Some(t.visual_bounding_rect()),
+                _ => None,
+            });
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+        let (tooltip, popup) = (tooltip.expect("a tooltip"), popup.expect("a popup"));
+        assert!(!tooltip.intersects(popup), "{tooltip:?} on {popup:?}");
+    }
+
     fn collect_text_colors(shape: &egui::Shape, out: &mut Vec<(String, Color32)>) {
         match shape {
             egui::Shape::Text(text) => {
@@ -821,22 +881,7 @@ mod tests {
     }
 
     fn render_popover_texts(palette: theme::Palette) -> Vec<(String, Color32)> {
-        let root = crate::paths::unique_test_dir("sound-output-popover-test");
-        let mut app = App::new(
-            &crate::backend::Waker::default(),
-            crate::paths::AppDirs {
-                config: root.join("config"),
-                state: root.join("state"),
-                cache: root.join("cache"),
-            },
-            crate::settings::Settings::default(),
-            crate::app::AppOptions {
-                media_controls: false,
-                restore_sign_in: false,
-                tray: false,
-            },
-        );
-        app.palette = palette;
+        let (mut app, root) = test_app(palette);
         app.local.output.bit_perfect = true;
         let devices = super::super::settings::DeviceList::default();
         let ctx = egui::Context::default();

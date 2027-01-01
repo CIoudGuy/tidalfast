@@ -781,6 +781,14 @@ impl AppHost {
         lists.version += 1;
     }
 
+    /// Forget the lists and their songs: they are the signed-in account's.
+    pub fn clear_track_lists(&self) {
+        let mut lists = self.lists.lock().unwrap_or_else(|l| l.into_inner());
+        lists.names.clear();
+        lists.items.clear();
+        lists.version += 1;
+    }
+
     pub fn set_window(&self, window: WindowState) {
         *self.window.lock().unwrap_or_else(|l| l.into_inner()) = window;
     }

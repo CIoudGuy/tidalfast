@@ -50,24 +50,55 @@ use super::{
 /// The shims a forked process runs ([`super::fork`]): the browser-ish
 /// globals and Node's modules, without the page, React or Luna's own API.
 pub(super) fn shims_for_fork() -> impl Iterator<Item = (&'static str, &'static str)> {
-    SHIMS
-        .iter()
-        .copied()
-        .filter(|(file, _)| matches!(*file, "prelude.js" | "node.js"))
+    SHIMS.iter().copied().filter(|(file, _)| {
+        matches!(
+            *file,
+            "prelude.js"
+                | "intl.js"
+                | "encoding.js"
+                | "clone.js"
+                | "streams.js"
+                | "fetch.js"
+                | "crypto.js"
+                | "timing.js"
+        ) || file.starts_with("node")
+    })
 }
 
 /// The shims a dedicated Web Worker runs ([`super::worker`]): browser worker
 /// globals, WebAssembly, OffscreenCanvas/WebCodecs, and transformers/worker glue.
 pub(super) fn shims_for_worker() -> impl Iterator<Item = (&'static str, &'static str)> {
-    SHIMS
-        .iter()
-        .copied()
-        .filter(|(file, _)| matches!(*file, "prelude.js" | "wasm.js" | "media.js" | "ml.js"))
+    SHIMS.iter().copied().filter(|(file, _)| {
+        matches!(
+            *file,
+            "prelude.js"
+                | "intl.js"
+                | "encoding.js"
+                | "clone.js"
+                | "streams.js"
+                | "fetch.js"
+                | "crypto.js"
+                | "timing.js"
+                | "wasm.js"
+                | "media.js"
+                | "xhr.js"
+                | "ml.js"
+        )
+    })
 }
 
 const SHIMS: &[(&str, &str)] = &[
     ("prelude.js", include_str!("js/prelude.js")),
+    ("intl.js", include_str!("js/intl.js")),
+    ("encoding.js", include_str!("js/encoding.js")),
+    ("clone.js", include_str!("js/clone.js")),
+    ("streams.js", include_str!("js/streams.js")),
+    ("fetch.js", include_str!("js/fetch.js")),
+    ("crypto.js", include_str!("js/crypto.js")),
+    ("timing.js", include_str!("js/timing.js")),
     ("wasm.js", include_str!("js/wasm.js")),
+    ("shorthand.js", include_str!("js/shorthand.js")),
+    ("collections.js", include_str!("js/collections.js")),
     ("dom.js", include_str!("js/dom.js")),
     ("tidal_cascade.js", include_str!("js/tidal_cascade.js")),
     // TIDAL's own `::before`/`::after` boxes for css.js (`tidal_pseudo`).
@@ -79,15 +110,46 @@ const SHIMS: &[(&str, &str)] = &[
             ";"
         ),
     ),
+    // TIDAL's own custom properties for tokens.js ([`super::tidal_tokens`]).
+    (
+        "tidal_tokens.js",
+        concat!(
+            "globalThis.__lunaInternal.tidalTokens = ",
+            include_str!("tidal_tokens.json"),
+            ";"
+        ),
+    ),
+    ("tokens.js", include_str!("js/tokens.js")),
     ("css.js", include_str!("js/css.js")),
     ("react.js", include_str!("js/react.js")),
+    ("reactluna.js", include_str!("js/reactluna.js")),
+    ("reactdom.js", include_str!("js/reactdom.js")),
+    ("reactsettings.js", include_str!("js/reactsettings.js")),
     ("ui.js", include_str!("js/ui.js")),
+    // Node's modules: each from its own file, put together by node.js.
+    ("nodeevents.js", include_str!("js/nodeevents.js")),
+    ("nodebuffer.js", include_str!("js/nodebuffer.js")),
+    ("nodeutil.js", include_str!("js/nodeutil.js")),
+    ("nodepath.js", include_str!("js/nodepath.js")),
+    ("nodeurl.js", include_str!("js/nodeurl.js")),
+    ("nodestream.js", include_str!("js/nodestream.js")),
+    ("nodezlib.js", include_str!("js/nodezlib.js")),
+    ("nodecrypto.js", include_str!("js/nodecrypto.js")),
+    ("nodetimers.js", include_str!("js/nodetimers.js")),
+    ("nodefs.js", include_str!("js/nodefs.js")),
+    ("nodenet.js", include_str!("js/nodenet.js")),
+    ("nodehttp.js", include_str!("js/nodehttp.js")),
     ("node.js", include_str!("js/node.js")),
+    ("idb.js", include_str!("js/idb.js")),
     ("core.js", include_str!("js/core.js")),
     ("media.js", include_str!("js/media.js")),
     ("webdom.js", include_str!("js/webdom.js")),
+    ("xhr.js", include_str!("js/xhr.js")),
+    ("webapi.js", include_str!("js/webapi.js")),
     ("lib.js", include_str!("js/lib.js")),
     ("ml.js", include_str!("js/ml.js")),
+    // Last: it reads what the page's globals are.
+    ("nodescope.js", include_str!("js/nodescope.js")),
 ];
 
 /// `@luna/lib`'s `redux.actionTypes`: every action type TIDAL's store
@@ -97,7 +159,6 @@ const ACTION_TYPES: &str = include_str!("action-types.txt");
 
 const LOG_LINES: usize = 300;
 const MAX_CODE: usize = 16 * 1024 * 1024;
-const MAX_ZLIB_OUTPUT: usize = 64 * 1024 * 1024;
 const MAX_SAVE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Upper bound on Base64-encoded length for `limit` decoded bytes.
@@ -142,26 +203,6 @@ fn sanitize_save_basename(raw: &str) -> Option<String> {
     Some(base.to_string())
 }
 
-/// True when a request header carries the internal account-session placeholder
-/// token that must never be transmitted over the wire on a pass-through fetch.
-fn is_placeholder_auth(name: &str, value: &str) -> bool {
-    let v = value.trim();
-    if name.eq_ignore_ascii_case("x-tidal-token") {
-        return v.eq_ignore_ascii_case("tidalfast-account");
-    }
-    if name.eq_ignore_ascii_case("authorization") {
-        let mut parts = v.split_whitespace();
-        return parts
-            .next()
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
-            && parts
-                .next()
-                .is_some_and(|tok| tok.eq_ignore_ascii_case("tidalfast-account"))
-            && parts.next().is_none();
-    }
-    false
-}
-
 /// Results of the manager's network work, done on worker threads.
 pub(crate) enum Fetched {
     /// `<url>.json` + `<url>.mjs` for an install or an update.
@@ -201,6 +242,8 @@ pub(crate) enum Fetched {
         /// The base a colourway turned out to need, found in its repository:
         /// its address and CSS.
         base: Option<(String, String)>,
+        /// Asked for with "Reload theme".
+        reload: bool,
     },
     /// `<url>.json` for a live-reload check.
     LiveCheck {
@@ -450,7 +493,7 @@ struct Inner {
     version: u64,
     http: Option<reqwest::blocking::Client>,
     /// For plugin `fetch`: follows no redirects (see [`fetch`]).
-    plugin_http: Option<reqwest::blocking::Client>,
+    plugin_http: Option<Arc<super::fetch::Http>>,
     /// Plugins that failed inside a JS call; disabled once it returns.
     to_disable: Vec<(String, String, DisableKind)>,
     /// Monotonic counter bumped each time a plugin finishes loading.
@@ -500,6 +543,9 @@ struct Inner {
     overlay_taken: u64,
     /// The last host tree the page script got ([`super::dom::HostTree::wire`]).
     sent_tree: Option<Arc<super::dom::HostTree>>,
+    /// How long the first plugin turned on while the app runs may wait for
+    /// one ([`Engine::wait_for_page`]); zero once it has.
+    wait_for_dom: Duration,
     /// The store's large parts as reads of the state last had them
     /// (`getState` leaves out the ones the reader already holds).
     state_parts: super::redux::StateParts,
@@ -510,6 +556,8 @@ struct Inner {
     live_busy: HashSet<String>,
     /// Plugin URLs the automatic update check is installing.
     auto_updating: HashSet<String>,
+    /// Plugin URLs the user asked to update and has not heard about yet.
+    asked_updates: HashSet<String>,
     /// Plugin names currently undergoing a batch `check_updates(true)` check
     /// or package download/reload, synced to JS so dependants wait for all
     /// updating dependencies instead of reloading prematurely.
@@ -798,7 +846,7 @@ impl Inner {
         super::unregister_plugin_tracks(self.id, name);
         self.listener_owners.retain(|_, owner| owner != name);
         self.listening_ports.retain(|_, (owner, _)| owner != name);
-        self.fail_local_playback(Some(name), "ECANCELED: the plugin stopped");
+        self.fail_local_playback(Some(name), STOPPED);
         self.net.close_plugin(name);
         self.ws.close_plugin(name);
         if self.sync_program_asks.contains(name) {
@@ -827,7 +875,7 @@ impl Inner {
             let _ = self.tx.send(Msg::OpDone {
                 id: op,
                 ok: false,
-                json: json!("ECANCELED: the plugin stopped").to_string(),
+                json: json!(STOPPED).to_string(),
             });
         }
         self.dirty = true;
@@ -1004,11 +1052,11 @@ impl Inner {
         Ok(c)
     }
 
-    fn plugin_http(&mut self) -> Result<reqwest::blocking::Client, String> {
+    fn plugin_http(&mut self) -> Result<Arc<super::fetch::Http>, String> {
         if let Some(c) = &self.plugin_http {
             return Ok(c.clone());
         }
-        let c = plugin_client_builder().build().map_err(|e| e.to_string())?;
+        let c = Arc::new(super::fetch::Http::new()?);
         self.plugin_http = Some(c.clone());
         Ok(c)
     }
@@ -1178,9 +1226,16 @@ impl Inner {
         }
     }
 
+    /// Whether the app draws the themes (see [`super::LunaConfig::native_themes`]).
+    fn native_themes(&self) -> bool {
+        self.cfg
+            .native_themes
+            .unwrap_or_else(super::themes::native_theme_mode)
+    }
+
     fn has_active_content(&self) -> bool {
         self.records.iter().any(|r| r.enabled)
-            || (!super::themes::native_theme_mode()
+            || (!self.native_themes()
                 && self
                     .themes
                     .values()
@@ -1265,8 +1320,28 @@ pub(super) fn bytes_of(buf: &ArrayBuffer<'_>, off: f64, len: f64) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+/// How many bytes scripts are given until what they dropped of them is
+/// collected.
+const GIVEN: usize = 256 << 20;
+
+/// `bytes` for a script. They are not in the engine's own heap, and it
+/// collects objects that refer to each other (a response and its listeners)
+/// only once that has grown: a plugin that downloads or reads one large file
+/// after the other would fill the memory with those it is done with.
+pub(super) fn give<'js>(ctx: Ctx<'js>, bytes: Vec<u8>) -> rquickjs::Result<ArrayBuffer<'js>> {
+    thread_local! {
+        static SO_FAR: Cell<usize> = const { Cell::new(0) };
+    }
+    let given = SO_FAR.get() + bytes.len();
+    if given > GIVEN {
+        ctx.run_gc();
+    }
+    SO_FAR.set(if given > GIVEN { 0 } else { given });
+    ArrayBuffer::new(ctx, bytes)
+}
+
 pub(super) fn utf8_enc<'js>(ctx: Ctx<'js>, s: String) -> rquickjs::Result<ArrayBuffer<'js>> {
-    ArrayBuffer::new(ctx, s.into_bytes())
+    give(ctx, s.into_bytes())
 }
 
 pub(super) fn utf8_dec(buf: ArrayBuffer<'_>, off: f64, len: f64) -> String {
@@ -1285,7 +1360,7 @@ pub(super) fn b64_dec<'js>(ctx: Ctx<'js>, s: String) -> rquickjs::Result<ArrayBu
                 .decode(s.trim_end_matches('=').as_bytes())
         })
         .unwrap_or_default();
-    ArrayBuffer::new(ctx, bytes)
+    give(ctx, bytes)
 }
 
 /// A JS failure, with the plugin its stack names (for the log only: the
@@ -1304,7 +1379,13 @@ use super::caller::plugin_from_stack;
 
 fn describe<'js>(ctx: &Ctx<'js>, err: CaughtError<'js>) -> JsFailure {
     let (message, stack) = match &err {
-        CaughtError::Exception(e) => (e.message().unwrap_or_else(|| "Error".into()), e.stack()),
+        CaughtError::Exception(e) => {
+            let message = e.message().unwrap_or_else(|| "Error".into());
+            let stack = e
+                .stack()
+                .map(|s| super::caller::frames(&message, &s).to_string());
+            (message, stack)
+        }
         CaughtError::Value(v) => (
             ctx.json_stringify(v.clone())
                 .ok()
@@ -1324,6 +1405,9 @@ fn describe<'js>(ctx: &Ctx<'js>, err: CaughtError<'js>) -> JsFailure {
         interrupted,
     }
 }
+
+/// What the calls a stopped plugin had waiting fail with.
+pub(super) const STOPPED: &str = "ECANCELED: the plugin stopped";
 
 /// The global array of `[promise, reason]` rejections nobody has handled yet.
 const REJECTIONS: &str = "__luna_rejections";
@@ -1768,9 +1852,10 @@ fn patch_overlay(inner: &S, styles: Vec<(u64, Style)>) -> Result<Value, String> 
         // Style-only patches leave root theme, host overrides, and box
         // topology untouched, so theme versions carry forward and
         // `may_move_boxes` is guaranteed false without scanning the full
-        // overlay again.
-        ov.root_theme_version = cur.root_theme_version;
-        ov.theme_version = cur.theme_version;
+        // overlay again. Only a sheet behind the page is part of the look.
+        let recoloured = u64::from(!cur.same_sheets(&ov));
+        ov.root_theme_version = cur.root_theme_version + recoloured;
+        ov.theme_version = cur.theme_version + recoloured;
         ov.version = cur.version + 1;
         drop(cur);
         let Ok(mut slot) = cell.lock() else {
@@ -1916,7 +2001,7 @@ fn op_sync(inner: &S, who: Who, name: &str, arg: &str) -> String {
     // The overlay (hundreds of kB with many plugins, at every change they
     // make) is read straight into its type, not through a JSON value first.
     if name == "dom.overlay" {
-        let out = match serde_json::from_str::<DomOverlay>(arg) {
+        let out = match super::text::from_script::<DomOverlay>(arg) {
             Ok(ov) => {
                 inner.borrow_mut().overlay_taken = 1;
                 publish_overlay(inner, ov)
@@ -1930,7 +2015,7 @@ fn op_sync(inner: &S, who: Who, name: &str, arg: &str) -> String {
         .to_string();
     }
     if name == "dom.overlay_patch" {
-        let out = match serde_json::from_str::<OverlayPatch>(arg) {
+        let out = match super::text::from_script::<OverlayPatch>(arg) {
             Ok(patch) => patch_overlay_parts(inner, patch),
             Err(e) => Err(format!("overlay patch: {e}")),
         };
@@ -1941,7 +2026,7 @@ fn op_sync(inner: &S, who: Who, name: &str, arg: &str) -> String {
         .to_string();
     }
     if name == "dom.overlay_styles" {
-        let out = match serde_json::from_str::<Vec<(u64, Style)>>(arg) {
+        let out = match super::text::from_script::<Vec<(u64, Style)>>(arg) {
             Ok(styles) => patch_overlay(inner, styles),
             Err(e) => Err(format!("overlay styles: {e}")),
         };
@@ -1951,7 +2036,7 @@ fn op_sync(inner: &S, who: Who, name: &str, arg: &str) -> String {
         }
         .to_string();
     }
-    let a: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+    let a: Value = super::text::from_script(arg).unwrap_or(Value::Null);
     let out = match op_sync_inner(inner, &who, name, &a) {
         Ok(v) => json!({ "ok": v }),
         Err(e) => json!({ "err": e }),
@@ -1981,7 +2066,7 @@ fn fetch_take<'js>(c: Ctx<'js>, token: String) -> rquickjs::Result<ArrayBuffer<'
     let caller = super::caller::caller(&c);
     let bytes = super::downloads::take(runtime, caller.plugin(), &token)
         .map_err(|e| rquickjs::Exception::throw_message(&c, &e))?;
-    ArrayBuffer::new(c, bytes)
+    give(c, bytes)
 }
 
 /// `__fetch_drop(token)`: the response holding a large fetched body went
@@ -2011,10 +2096,10 @@ fn fs_bytes_js<'js>(
         caller: super::caller::caller(&c),
         claimed,
     };
-    let a: Value = serde_json::from_str(&arg).unwrap_or(Value::Null);
+    let a: Value = super::text::from_script(&arg).unwrap_or(Value::Null);
     let data = data.map(|b| bytes_of(&b, 0.0, b.len() as f64));
     match fs_bytes(&inner, &who, &a, data) {
-        Ok(Some(bytes)) => Ok(ArrayBuffer::new(c, bytes)?.into_value()),
+        Ok(Some(bytes)) => Ok(give(c, bytes)?.into_value()),
         Ok(None) => Ok(rquickjs::Value::new_undefined(c)),
         Err(e) => Err(rquickjs::Exception::throw_message(&c, &e)),
     }
@@ -2039,31 +2124,7 @@ fn fs_bytes(
         i.used(&plugin, Permission::PluginFiles);
         (i.storage.data_dir(&plugin), i.id)
     };
-    let path = str_of(a, "path");
-    match str_of(a, "op") {
-        "read" => {
-            if let Some(offset) = a.get("offset").and_then(Value::as_u64) {
-                let length = a
-                    .get("length")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(super::fsops::MAX_READ_RANGE as u64)
-                    .min(super::fsops::MAX_READ_RANGE as u64) as usize;
-                super::fsops::read_range(runtime, &plugin, &home, path, offset, length).map(Some)
-            } else {
-                super::fsops::read_bytes(runtime, &plugin, &home, path).map(Some)
-            }
-        }
-        "write" => super::fsops::write_bytes(
-            runtime,
-            &plugin,
-            &home,
-            path,
-            &data.unwrap_or_default(),
-            a["append"].as_bool() == Some(true),
-        )
-        .map(|()| None),
-        op => Err(format!("EINVAL: fs {op} has no bytes")),
-    }
+    super::fsops::bytes_op(runtime, &plugin, &home, a, data)
 }
 
 fn str_of<'a>(a: &'a Value, k: &str) -> &'a str {
@@ -2103,6 +2164,33 @@ pub(super) fn pure_op(name: &str, a: &Value) -> Option<Result<Value, String>> {
             rand::RngCore::fill_bytes(&mut rand::rng(), &mut buf);
             Ok(json!(B64.encode(buf)))
         }
+        "crypto.hmac" => B64
+            .decode(str_of(a, "key"))
+            .and_then(|key| Ok((key, B64.decode(str_of(a, "data"))?)))
+            .map_err(|e| e.to_string())
+            .and_then(|(key, data)| hmac(str_of(a, "alg"), &key, &data))
+            .map(|h| json!(B64.encode(h))),
+        // Named time zones and the system's own (js/intl.js).
+        "time.zone" => Ok(json!(jiff::tz::TimeZone::system().iana_name())),
+        "time.offset" => Ok(json!(
+            jiff::tz::TimeZone::get(str_of(a, "zone"))
+                .ok()
+                .zip(
+                    jiff::Timestamp::from_millisecond(a["at"].as_f64().unwrap_or_default() as i64)
+                        .ok()
+                )
+                .map(|(zone, at)| f64::from(zone.to_offset(at).seconds()) / 60.0)
+        )),
+        // `TextDecoder` (js/encoding.js).
+        "text.label" => Ok(json!(super::text::name(str_of(a, "label")))),
+        "text.decode" => B64
+            .decode(str_of(a, "data"))
+            .map_err(|e| e.to_string())
+            .and_then(|data| {
+                let is = |k: &str| a[k].as_bool() == Some(true);
+                super::text::decode(str_of(a, "encoding"), &data, is("last"), is("fatal"))
+            })
+            .map(|text| json!(text)),
         "crypto.hash" => B64
             .decode(str_of(a, "data"))
             .map_err(|e| e.to_string())
@@ -2878,6 +2966,8 @@ It is installed and switched on; what it may do is asked when it does it, and it
                     }
                     i.log(Some(&name), LogLevel::Info, "Unloaded".into());
                 }
+                // Some seconds after that: the answers it never read go.
+                "over" => super::fetch::drop_unread(i.id, &name),
                 "message" => {
                     i.rt(&name).message = a
                         .get("error")
@@ -3204,20 +3294,9 @@ It is installed and switched on; what it may do is asked when it does it, and it
             let sent = super::net::dgram_send_loopback(host, port, &data)?;
             Ok(json!(sent))
         }
-        "crypto.hmac" => {
-            let key = B64.decode(str_of(a, "key")).map_err(|e| e.to_string())?;
-            let data = B64.decode(str_of(a, "data")).map_err(|e| e.to_string())?;
-            Ok(json!(B64.encode(hmac(str_of(a, "alg"), &key, &data)?)))
-        }
-        "zlib" => {
-            let data = decode_b64_capped(
-                str_of(a, "data"),
-                MAX_ZLIB_OUTPUT,
-                "zlib: input too large",
-                None,
-            )?;
-            let level = a["level"].as_i64().filter(|l| (0..=9).contains(l));
-            Ok(json!(B64.encode(zlib(str_of(a, "mode"), &data, level)?)))
+        "fetch.abort" => {
+            super::fetch::abort(inner.borrow().id, str_of(a, "call"));
+            Ok(Value::Null)
         }
         "fs" => {
             let plugin = who.acting()?;
@@ -3228,7 +3307,15 @@ It is installed and switched on; what it may do is asked when it does it, and it
                 }
                 if matches!(
                     str_of(a, "op"),
-                    "read" | "write" | "mkdir" | "remove" | "rename" | "copy"
+                    "read"
+                        | "write"
+                        | "mkdir"
+                        | "remove"
+                        | "rename"
+                        | "copy"
+                        | "truncate"
+                        | "utimes"
+                        | "chmod"
                 ) {
                     i.used(&plugin, Permission::PluginFiles);
                 }
@@ -3334,6 +3421,19 @@ It is installed and switched on; what it may do is asked when it does it, and it
             i.listener_owners.insert(h, plugin);
             Ok(json!(h))
         }
+        // What one of the plugin's requests was upgraded to (a WebSocket's
+        // connection): a socket like those it opens itself.
+        "net.adopt" => {
+            let plugin = who.acting()?;
+            let mut i = inner.borrow_mut();
+            let stream = super::fetch::upgraded(i.id, &plugin, str_of(a, "token"))
+                .ok_or("EPIPE: socket is closed")?;
+            let tx = i.tx.clone();
+            let h = i.net.take_over(&plugin, stream, move |ev| {
+                let _ = tx.send(Msg::Net(ev));
+            })?;
+            Ok(json!(h))
+        }
         // A plugin's own sockets only.
         "net.write" => {
             let plugin = who.acting()?;
@@ -3343,7 +3443,26 @@ It is installed and switched on; what it may do is asked when it does it, and it
             if !i.net.owned_by(handle, &plugin) {
                 return Err("EPIPE: socket is closed".into());
             }
-            i.net.write(handle, data)?;
+            i.net.write(handle, data, a["tell"] == json!(true))?;
+            Ok(Value::Null)
+        }
+        "net.more" => {
+            let plugin = who.acting()?;
+            let handle = a["handle"].as_u64().unwrap_or(0) as u32;
+            let mut i = inner.borrow_mut();
+            if i.net.owned_by(handle, &plugin) {
+                let bytes = a["bytes"].as_u64().unwrap_or(0) as usize;
+                i.net.more(handle, bytes);
+            }
+            Ok(Value::Null)
+        }
+        "net.end" => {
+            let plugin = who.acting()?;
+            let handle = a["handle"].as_u64().unwrap_or(0) as u32;
+            let mut i = inner.borrow_mut();
+            if i.net.owned_by(handle, &plugin) {
+                i.net.end(handle);
+            }
             Ok(Value::Null)
         }
         "net.close" => {
@@ -3787,7 +3906,11 @@ fn url_parts(u: &url::Url) -> Value {
     let port = u.port().map(|p| p.to_string()).unwrap_or_default();
     json!({
         "href": u.as_str(),
-        "origin": u.origin().ascii_serialization(),
+        "origin": if u.scheme() == "file" {
+            "file://".to_string()
+        } else {
+            u.origin().ascii_serialization()
+        },
         "protocol": format!("{}:", u.scheme()),
         "username": u.username(),
         "password": u.password().unwrap_or_default(),
@@ -3805,46 +3928,12 @@ fn hash(alg: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(match alg {
         "md5" => md5::Md5::digest(data).to_vec(),
         "sha1" => sha1::Sha1::digest(data).to_vec(),
+        "sha224" => sha2::Sha224::digest(data).to_vec(),
         "sha256" => sha2::Sha256::digest(data).to_vec(),
         "sha384" => sha2::Sha384::digest(data).to_vec(),
         "sha512" => sha2::Sha512::digest(data).to_vec(),
         other => return Err(format!("Digest method not supported: {other}")),
     })
-}
-
-/// Node `zlib` for plugins (`inflate`, `deflate`, `gzip`, `gunzip`, `unzip`,
-/// `inflateRaw`, `deflateRaw`). Output is capped at [`MAX_ZLIB_OUTPUT`].
-fn zlib(mode: &str, data: &[u8], level: Option<i64>) -> Result<Vec<u8>, String> {
-    use flate2::Compression;
-    use std::io::Read;
-    let level = level.map_or(Compression::default(), |l| Compression::new(l as u32));
-    let read_all = |mut r: Box<dyn Read + '_>| -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        r.as_mut()
-            .take(MAX_ZLIB_OUTPUT as u64 + 1)
-            .read_to_end(&mut out)
-            .map_err(|e| format!("zlib: {e}"))?;
-        if out.len() > MAX_ZLIB_OUTPUT {
-            return Err("zlib: output too large".into());
-        }
-        Ok(out)
-    };
-    match mode {
-        "inflate" => read_all(Box::new(flate2::read::ZlibDecoder::new(data))),
-        "inflateRaw" => read_all(Box::new(flate2::read::DeflateDecoder::new(data))),
-        "gunzip" => read_all(Box::new(flate2::read::MultiGzDecoder::new(data))),
-        "unzip" => {
-            if data.starts_with(&[0x1f, 0x8b]) {
-                read_all(Box::new(flate2::read::MultiGzDecoder::new(data)))
-            } else {
-                read_all(Box::new(flate2::read::ZlibDecoder::new(data)))
-            }
-        }
-        "deflate" => read_all(Box::new(flate2::read::ZlibEncoder::new(data, level))),
-        "deflateRaw" => read_all(Box::new(flate2::read::DeflateEncoder::new(data, level))),
-        "gzip" => read_all(Box::new(flate2::read::GzEncoder::new(data, level))),
-        other => Err(format!("zlib: {other} is not supported")),
-    }
 }
 
 fn hmac(alg: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
@@ -3859,6 +3948,7 @@ fn hmac(alg: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(match alg {
         "md5" => run!(md5::Md5),
         "sha1" => run!(sha1::Sha1),
+        "sha224" => run!(sha2::Sha224),
         "sha256" => run!(sha2::Sha256),
         "sha384" => run!(sha2::Sha384),
         "sha512" => run!(sha2::Sha512),
@@ -3887,7 +3977,7 @@ fn denied(access: &super::Access) -> String {
 /// denied answer at once; otherwise the question is put to the user and
 /// the op settles with the answer (see [`Msg::PermissionAnswer`]).
 fn permit(inner: &S, who: &Who, arg: &str, id: f64) {
-    let a: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+    let a: Value = super::text::from_script(arg).unwrap_or(Value::Null);
     let tx = inner.borrow().tx.clone();
     let settle = |ok: bool, value: Value| {
         let _ = tx.send(Msg::OpDone {
@@ -3970,7 +4060,7 @@ fn op_async(inner: &S, who: Who, name: String, arg: String, id: f64) {
         }
     }
     let lookup = name.starts_with("host.");
-    let mut a: Value = serde_json::from_str(&arg).unwrap_or(Value::Null);
+    let mut a: Value = super::text::from_script(&arg).unwrap_or(Value::Null);
     // The host's outbound policy hears who asks from the live frames.
     let plugin = who.attributed();
     if let Some(o) = a.as_object_mut() {
@@ -3990,18 +4080,38 @@ fn op_async(inner: &S, who: Who, name: String, arg: String, id: f64) {
         });
         return;
     }
+    // The next piece of a body still arriving, whenever it comes.
+    if name == "fetch.more" {
+        let tx = inner.borrow().tx.clone();
+        let runtime = inner.borrow().id;
+        super::fetch::more(runtime, str_of(&a, "token"), move |r| {
+            let (ok, json) = match r {
+                Ok(more) => (true, json!(more).to_string()),
+                Err(e) => (false, json!(e).to_string()),
+            };
+            let _ = tx.send(Msg::OpDone { id, ok, json });
+        });
+        return;
+    }
     let (tx, host, http, grants, runtime) = {
         let mut i = inner.borrow_mut();
-        let http = if name == "fetch" {
-            if let Some(p) = &plugin {
-                i.used(p, Permission::Network);
+        let http = match name.as_str() {
+            "fetch" => {
+                if let Some(p) = &plugin {
+                    i.used(p, Permission::Network);
+                }
+                Some(FetchCtx {
+                    client: i.plugin_http(),
+                    spool: i.storage.spool_dir(),
+                    call: super::fetch::open(i.id, str_of(&a, "call")),
+                })
             }
-            Some(FetchCtx {
+            "fetch.rest" => Some(FetchCtx {
                 client: i.plugin_http(),
                 spool: i.storage.spool_dir(),
-            })
-        } else {
-            None
+                call: super::fetch::CallGuard::default(),
+            }),
+            _ => None,
         };
         let grants = Grants {
             writes: i.writes.clone(),
@@ -4254,8 +4364,9 @@ fn mime_for_extension(ext: &str) -> &'static str {
 /// What a `fetch` takes from its runtime: the client and where a large body
 /// goes.
 struct FetchCtx {
-    client: Result<reqwest::blocking::Client, String>,
+    client: Result<Arc<super::fetch::Http>, String>,
     spool: std::path::PathBuf,
+    call: super::fetch::CallGuard,
 }
 
 /// What the user allowed, as the worker threads check it.
@@ -4316,7 +4427,19 @@ fn op_async_run(
                 }
             };
             let http = http.ok_or("no http client")?;
-            fetch(http.client?, a, &ask, &http.spool, runtime)
+            super::fetch::fetch(&*http.client?, a, &ask, runtime, &http.call)
+        }
+        // The rest of a body that was still arriving, once it is here.
+        "fetch.rest" => {
+            let http = http.ok_or("no http client")?;
+            Ok(
+                match super::fetch::rest(runtime, str_of(a, "token"), &http.spool)? {
+                    super::downloads::Body::Memory(body) => json!({ "body": B64.encode(body) }),
+                    super::downloads::Body::File { token, size } => {
+                        json!({ "file": token, "size": size })
+                    }
+                },
+            )
         }
         // `dns.lookup` of a name: asked like a connection to it, then the
         // system resolver answers.
@@ -4539,7 +4662,9 @@ fn audio_save(
     }
     let wanted = str_of(a, "path");
     let source = host.audio_source(Some(plugin), id, a.get("quality").and_then(Value::as_str))?;
-    let target = match super::fsops::granted_for(runtime, plugin, wanted) {
+    let picked = super::fsops::granted_for(runtime, plugin, wanted);
+    let was_picked = picked.is_some();
+    let target = match picked {
         Some(path) => path,
         None => {
             let wanted = std::path::Path::new(wanted);
@@ -4605,14 +4730,33 @@ fn audio_save(
                 .and_then(|c| B64.decode(c).ok()),
         });
     super::audio::save(runtime, plugin, id, source, &target, tags.as_ref())?;
+    // The file the user picked, with the stream's extension.
+    if was_picked && super::fsops::granted_for(runtime, plugin, &target.to_string_lossy()).is_none()
+    {
+        super::fsops::grant(runtime, plugin, &target, false);
+    }
     // The plugin goes on naming the file by the path it gave (a program it
     // hands it to, its own `fs`): that path is this file.
     super::fsops::alias(runtime, plugin, wanted, &target);
     Ok(json!({ "path": target.to_string_lossy() }))
 }
 
+/// How many frames `frames` at `from` Hz become at `to` Hz.
+fn rescaled(frames: usize, from: u32, to: u32) -> usize {
+    (frames as u64 * u64::from(to)).div_ceil(u64::from(from).max(1)) as usize
+}
+
+/// Adds interleaved samples to one buffer per channel.
+fn deinterleave(interleaved: &[f32], planar: &mut [Vec<f32>]) {
+    let channels = planar.len();
+    for (c, ch) in planar.iter_mut().enumerate() {
+        ch.extend(interleaved.iter().skip(c).step_by(channels));
+    }
+}
+
 /// Decodes a compressed audio buffer (WAV, FLAC, MP3, AAC, MP4/M4A, ALAC)
-/// into bounded planar f32 PCM channels for WebAudio `decodeAudioData`.
+/// into bounded planar f32 PCM channels for WebAudio `decodeAudioData`, at
+/// the context's `rate` as the Web Audio standard has it.
 fn audio_decode(a: &Value) -> Result<Value, String> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
@@ -4674,6 +4818,12 @@ fn audio_decode(a: &Value) -> Result<Value, String> {
     let mut num_channels = codec_params.channels.map_or(0, |c| c.count());
     let mut planar: Vec<Vec<f32>> = Vec::new();
     let mut total_samples: usize = 0;
+    let wanted = a["rate"].as_f64().map(|r| r.round()).unwrap_or_default();
+    let wanted = (3000.0..=768_000.0)
+        .contains(&wanted)
+        .then_some(wanted as u32);
+    let mut resampler: Option<crate::resample::Resampler> = None;
+    let mut frames_in: usize = 0;
 
     loop {
         let packet = match format.next_packet() {
@@ -4715,6 +4865,14 @@ fn audio_decode(a: &Value) -> Result<Value, String> {
         if planar.is_empty() {
             num_channels = ch_count;
             planar = vec![Vec::new(); num_channels];
+            resampler = wanted.and_then(|rate| {
+                crate::resample::Resampler::with_taps(
+                    sample_rate,
+                    rate,
+                    num_channels,
+                    crate::resample::STANDARD_TAPS,
+                )
+            });
         } else if ch_count != num_channels {
             return Err("EncodingError: channel layout changed mid-stream".into());
         }
@@ -4725,19 +4883,26 @@ fn audio_decode(a: &Value) -> Result<Value, String> {
         if interleaved.is_empty() {
             continue;
         }
+        frames_in += interleaved.len() / num_channels;
+        let converted = resampler.as_mut().map(|r| r.process(interleaved));
+        let interleaved = converted.as_deref().unwrap_or(interleaved);
         total_samples = total_samples.saturating_add(interleaved.len());
         if total_samples > MAX_DECODE_OUTPUT_SAMPLES {
             return Err("EncodingError: decoded audio exceeds maximum output size".into());
         }
-        let frames = interleaved.len() / num_channels;
+        deinterleave(interleaved, &mut planar);
+    }
+    if let (Some(r), Some(rate)) = (&mut resampler, wanted) {
+        // The filter still holds the last frames: silence pushes them out.
+        let silence = vec![0.0; crate::resample::STANDARD_TAPS * num_channels];
+        while planar[0].len() < rescaled(frames_in, sample_rate, rate) {
+            let tail = r.process(&silence);
+            deinterleave(&tail, &mut planar);
+        }
         for ch in &mut planar {
-            ch.reserve(frames);
+            ch.truncate(rescaled(frames_in, sample_rate, rate));
         }
-        for frame in interleaved.chunks_exact(num_channels) {
-            for (c, &sample) in frame.iter().enumerate() {
-                planar[c].push(sample);
-            }
-        }
+        sample_rate = rate;
     }
 
     if planar.is_empty() || planar[0].is_empty() || sample_rate == 0 {
@@ -4826,161 +4991,6 @@ const LOOKUPS_PER_PLUGIN: usize = 2;
 /// Other asynchronous ops (`fetch`) running at once, and one plugin's.
 const OP_WORKERS: usize = 8;
 const OPS_PER_PLUGIN: usize = 4;
-
-/// The most redirects one plugin fetch follows (as browsers do).
-const MAX_REDIRECTS: usize = 20;
-
-/// A fetch the host answered itself ([`NetVerdict::Respond`]).
-fn responded(url: &str, status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Value {
-    let mut h = serde_json::Map::new();
-    for (k, v) in headers {
-        h.insert(k.to_ascii_lowercase(), json!(v));
-    }
-    json!({
-        "status": status,
-        "statusText": reqwest::StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason()).unwrap_or_default(),
-        "headers": h,
-        "url": url,
-        "body": B64.encode(body),
-    })
-}
-
-/// Asks the outbound policy about one hop: method, URL, headers, body.
-type AskHop<'a> =
-    dyn Fn(&str, &str, &serde_json::Map<String, Value>, Option<Vec<u8>>) -> NetVerdict + 'a;
-
-/// A plugin's `fetch`. The client follows no redirects itself: each hop is
-/// put to the host's outbound policy (`ask`) first, so a plugin's own
-/// server cannot bounce a request on to an address the policy refuses.
-/// The client behind a plugin's `fetch` (and Node `http`/`https`). It speaks
-/// HTTP/1.1 only, as Node's `https` does and as TIDAL's Electron plugins
-/// reach their services. Google's translate endpoint answers every HTTP/2
-/// request from this client with 429 (TranslateLyrics, TidalLyricsTranslate)
-/// and the same request over HTTP/1.1 with 200.
-pub(super) fn plugin_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder()
-        .user_agent(concat!("Tidalfast-Luna/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(60))
-        .connect_timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .http1_only()
-}
-
-fn fetch(
-    client: reqwest::blocking::Client,
-    a: &Value,
-    ask: &AskHop<'_>,
-    spool: &std::path::Path,
-    runtime: super::RuntimeId,
-) -> Result<Value, String> {
-    let mut url = url::Url::parse(str_of(a, "url")).map_err(|e| format!("Invalid URL: {e}"))?;
-    let mut method =
-        reqwest::Method::from_bytes(str_of(a, "method").as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut headers = a["headers"].as_object().cloned().unwrap_or_default();
-    let mut body = match a["body"].as_str() {
-        Some(b) => Some(B64.decode(b).map_err(|e| e.to_string())?),
-        None => None,
-    };
-    let mut hops = 0;
-    let resp = loop {
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(format!("fetch: unsupported scheme {}", url.scheme()));
-        }
-        match ask(method.as_str(), url.as_str(), &headers, body.clone()) {
-            NetVerdict::Allow | NetVerdict::Redirect(_) => {}
-            NetVerdict::Deny(why) | NetVerdict::Ask(why) => {
-                return Err(format!("fetch failed: {why}"));
-            }
-            // The worker's `ask` answers these; a request that skipped it
-            // goes nowhere.
-            NetVerdict::AskOpenApi | NetVerdict::ReadStream => {
-                return Err("fetch failed: not allowed".into());
-            }
-            NetVerdict::Respond {
-                status,
-                headers,
-                body,
-            } => return Ok(responded(url.as_str(), status, headers, body)),
-        }
-        let mut req = client.request(method.clone(), url.clone());
-        for (k, v) in &headers {
-            if let Some(v) = v.as_str() {
-                // Never transmit the internal account-session placeholder over
-                // the wire on a pass-through `NetVerdict::Allow` request.
-                if is_placeholder_auth(k, v) {
-                    continue;
-                }
-                req = req.header(k.as_str(), v);
-            }
-        }
-        if let Some(b) = &body {
-            req = req.body(b.clone());
-        }
-        let resp = req.send().map_err(|e| format!("fetch failed: {e}"))?;
-        let status = resp.status();
-        let next = status
-            .is_redirection()
-            .then(|| resp.headers().get(reqwest::header::LOCATION))
-            .flatten()
-            .and_then(|l| l.to_str().ok())
-            .and_then(|l| url.join(l).ok());
-        let Some(next) = next else { break resp };
-        hops += 1;
-        if hops > MAX_REDIRECTS {
-            return Err("fetch failed: too many redirects".into());
-        }
-        // 303, and 301/302 after a POST, continue as a GET without a body.
-        if status == reqwest::StatusCode::SEE_OTHER
-            || (matches!(status.as_u16(), 301 | 302) && method == reqwest::Method::POST)
-        {
-            if method != reqwest::Method::HEAD {
-                method = reqwest::Method::GET;
-            }
-            body = None;
-            headers.retain(|k, _| {
-                !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length")
-            });
-        }
-        // Credentials stay with the origin they were meant for.
-        if next.origin() != url.origin() {
-            headers.retain(|k, _| {
-                !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("cookie")
-            });
-        }
-        url = next;
-    };
-    let status = resp.status();
-    let mut headers = serde_json::Map::new();
-    for (k, v) in resp.headers() {
-        let v = v.to_str().unwrap_or_default().to_string();
-        let k = k.as_str().to_string();
-        let merged = match headers.get(&k).and_then(Value::as_str) {
-            Some(old) => format!("{old}, {v}"),
-            None => v,
-        };
-        headers.insert(k, json!(merged));
-    }
-    let final_url = resp.url().to_string();
-    // A large body (an AI model) goes to a file as it arrives, shown on the
-    // Plugins page and cut off when the plugin stops; the page reads it
-    // straight into an ArrayBuffer (`__fetch_take`).
-    let plugin = a.get("plugin").and_then(Value::as_str);
-    let total = resp.content_length();
-    let mut out = json!({
-        "status": status.as_u16(),
-        "statusText": status.canonical_reason().unwrap_or_default(),
-        "headers": headers,
-        "url": final_url,
-    });
-    match super::downloads::read_body(resp, total, runtime, plugin, &final_url, spool)? {
-        super::downloads::Body::Memory(body) => out["body"] = json!(B64.encode(body)),
-        super::downloads::Body::File { token, size } => {
-            out["file"] = json!(token);
-            out["size"] = json!(size);
-        }
-    }
-    Ok(out)
-}
 
 // ------------------------------------------------------------------ engine
 
@@ -5292,7 +5302,7 @@ impl Engine {
                         .ok()
                         .flatten()
                         .and_then(|s| s.to_string().ok())
-                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .and_then(|s| super::text::from_script(&s).ok())
                         .unwrap_or(Value::Null)
                 }),
                 Err(e) => Err(describe(&ctx, e)),
@@ -5419,6 +5429,10 @@ impl Engine {
             out
         });
         for f in failures {
+            // A call of a plugin that was stopped meanwhile.
+            if f.message.starts_with(STOPPED) {
+                continue;
+            }
             if let Ok(mut i) = self.inner.try_borrow_mut() {
                 // Debug for plugins people installed (some leave rejections
                 // unhandled); an error with its stack for one under
@@ -5494,7 +5508,7 @@ impl Engine {
                 kind: "log",
                 data,
             } => {
-                let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+                let v: Value = super::text::from_script(&data).unwrap_or(Value::Null);
                 let mut i = self.inner.borrow_mut();
                 let plugin = i.forks.plugin_of(handle).map(str::to_string);
                 i.log(
@@ -5548,7 +5562,7 @@ impl Engine {
                     claimed,
                 };
                 if name == "child.spawnSync" {
-                    let a: Value = serde_json::from_str(&arg).unwrap_or(Value::Null);
+                    let a: Value = super::text::from_script(&arg).unwrap_or(Value::Null);
                     let spec = who.acting().and_then(|p| sync_program(&self.inner, &p, &a));
                     let _ = reply.send(ForkReply::Program(spec));
                     return;
@@ -5557,7 +5571,7 @@ impl Engine {
                 // What the fork opened: its events go to it.
                 let route = match name.as_str() {
                     "child.spawn" => Some(ForkRoute::Child),
-                    "net.connect" | "net.listen" => Some(ForkRoute::Net),
+                    "net.connect" | "net.listen" | "net.adopt" => Some(ForkRoute::Net),
                     "fork.start" => Some(ForkRoute::Fork),
                     _ => None,
                 };
@@ -5985,7 +5999,7 @@ impl Engine {
         cancelled
     }
 
-    /// `__luna_tick`: run the due timers (or, with `peek`, none) and return
+    /// `__luna_tick`: run one due timer (or, with `peek`, none) and return
     /// the time to the next one.
     fn timers_tick(&self, peek: bool) -> Option<Duration> {
         let args = if peek {
@@ -6011,7 +6025,7 @@ impl Engine {
         let mut next = None;
         let started = Instant::now();
         let waiters = self.inner.borrow().interactive_waiters.clone();
-        for _ in 0..50 {
+        for _ in 0..1000 {
             self.pump();
             next = self.timers_tick(false);
             let due_now = next == Some(Duration::ZERO);
@@ -6185,10 +6199,38 @@ impl Engine {
         } else {
             super::ui_stats::record_run_gc_skipped();
         }
+        self.wait_for_page();
         self.host_call(
             "load",
             json!({ "name": name, "spec": spec, "url": url, "pkg": pkg }),
         );
+    }
+
+    /// The window mirrors its page only while a plugin is on. The first one
+    /// turned on while the app runs waits for that, as those on at the start
+    /// do: waveform-seekbar looks for the seek bar as it loads, and with the
+    /// player paused not again.
+    fn wait_for_page(&self) {
+        let footer = super::dom_anchors::keys::FOOTER;
+        let shell = |t: &Arc<super::dom::HostTree>| t.nodes.iter().any(|n| n.key == footer);
+        let (wait, trees, waiters, host) = {
+            let mut i = self.inner.borrow_mut();
+            let wait = std::mem::take(&mut i.wait_for_dom);
+            // A theme turned on before has the page mirrored already.
+            if wait.is_zero() || i.sent_tree.as_ref().is_some_and(shell) {
+                return;
+            }
+            i.sync_active_content();
+            let waiters = i.interactive_waiters.clone();
+            (wait, i.trees.clone(), waiters, i.host.clone())
+        };
+        host.changed();
+        if let Ok(slot) = trees.0.lock() {
+            let _ = trees.1.wait_timeout_while(slot, wait, |slot| {
+                !slot.tree.as_ref().is_some_and(shell) && waiters.load(Ordering::Acquire) == 0
+            });
+        }
+        self.apply_dom_sync();
     }
 
     fn unload_plugin(&self, name: &str) {
@@ -6258,9 +6300,7 @@ impl Engine {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             let mut i = self.inner.borrow_mut();
             i.log(None, LogLevel::Error, format!("Not a plugin URL: {url}"));
-            if !update {
-                i.outcome(url.clone(), Err(format!("Not a plugin URL: {url}")));
-            }
+            i.settled(&url, update, Err(format!("Not a plugin URL: {url}")));
             drop(i);
             if update {
                 self.clear_updating_by_url(&url);
@@ -6273,9 +6313,7 @@ impl Engine {
             i.log(None, LogLevel::Error, e.clone());
             i.auto_updating.remove(&url);
             i.pending_import.remove(&url);
-            if !update {
-                i.outcome(url.clone(), Err(e));
-            }
+            i.settled(&url, update, Err(e));
             drop(i);
             if update {
                 self.clear_updating_by_url(&url);
@@ -6290,9 +6328,7 @@ impl Engine {
         {
             let mut i = self.inner.borrow_mut();
             i.log(None, LogLevel::Error, format!("{url}: {why}"));
-            if !update {
-                i.outcome(url.clone(), Err(why.to_string()));
-            }
+            i.settled(&url, update, Err(why.to_string()));
             drop(i);
             if update {
                 self.clear_updating_by_url(&url);
@@ -6329,9 +6365,9 @@ impl Engine {
             Err(e) => {
                 self.inner.borrow_mut().pending_import.remove(&url);
                 self.inner.borrow_mut().auto_updating.remove(&url);
-                if !update {
-                    self.inner.borrow_mut().outcome(url.clone(), Err(e.clone()));
-                }
+                self.inner
+                    .borrow_mut()
+                    .settled(&url, update, Err(e.clone()));
                 self.inner.borrow_mut().log(
                     None,
                     LogLevel::Error,
@@ -6355,10 +6391,11 @@ impl Engine {
             .filter(|_| dev.is_some() || is_loopback_url(&url));
         let Some(name) = pkg["name"].as_str().map(str::to_string) else {
             let mut i = self.inner.borrow_mut();
+            i.auto_updating.remove(&url);
             i.log(None, LogLevel::Error, format!("{url}.json has no name"));
-            if !update {
-                i.outcome(url.clone(), Err(format!("{url}.json has no name")));
-            }
+            i.settled(&url, update, Err(format!("{url}.json has no name")));
+            drop(i);
+            self.clear_updating_by_url(&url);
             return;
         };
         // A package may not take a name the runtime's own modules use, nor
@@ -6391,10 +6428,10 @@ impl Engine {
             i.auto_updating.remove(&url);
             i.updating_plugins.remove(&name);
             i.log(None, LogLevel::Error, format!("Could not install: {e}"));
-            if !update {
-                i.outcome(url.clone(), Err(e));
-            }
+            i.settled(&url, update, Err(e));
             drop(i);
+            // A renamed package's plugin has its old name in the list.
+            self.clear_updating_by_url(&url);
             self.sync_updating_plugins();
             return;
         }
@@ -6427,10 +6464,22 @@ impl Engine {
                 LogLevel::Info,
                 format!("Dropped an update of {name}: it was uninstalled meanwhile"),
             );
+            i.settled(
+                &url,
+                update,
+                Err(format!("{name} was uninstalled meanwhile")),
+            );
             drop(i);
             self.sync_updating_plugins();
             return;
         }
+        // An update that renames a plugin the user turned off leaves it off.
+        let stays_off = update && !stale.is_empty() && {
+            let i = self.inner.borrow();
+            stale
+                .iter()
+                .all(|n| i.record(n).is_some_and(|r| !r.enabled))
+        };
         for old in &stale {
             self.uninstall(old);
         }
@@ -6453,6 +6502,7 @@ impl Engine {
             if let Err(e) = storage::write_atomic(&path, code.as_bytes()) {
                 i.updating_plugins.remove(&name);
                 i.log(None, LogLevel::Error, format!("Could not save {name}: {e}"));
+                i.settled(&url, update, Err(format!("Could not save {name}: {e}")));
                 drop(i);
                 self.sync_updating_plugins();
                 return;
@@ -6471,7 +6521,7 @@ impl Engine {
                     i.records.push(PluginRecord {
                         name: name.clone(),
                         url: url.clone(),
-                        enabled: true,
+                        enabled: !stays_off,
                         package: pkg.clone(),
                         uses_dom: false,
                         has_settings: false,
@@ -6484,7 +6534,7 @@ impl Engine {
                         used: Vec::new(),
                         stored: StoredClaims::default(),
                     });
-                    true
+                    !stays_off
                 }
             };
             i.set_source_map(&name, source_map);
@@ -6519,23 +6569,20 @@ impl Engine {
                 // Told to the page script when the plugin loads.
                 i.settings_sent = None;
             }
-            if update {
-                if i.auto_updating.remove(&url) {
-                    i.update_seq += 1;
-                    let seq = i.update_seq;
-                    i.background_updates.push(super::BackgroundUpdate {
-                        seq,
-                        name: name.clone(),
-                        version: pkg["version"].as_str().map(str::to_string),
-                    });
-                    let n = i.background_updates.len();
-                    if n > 20 {
-                        i.background_updates.drain(..n - 20);
-                    }
+            if update && i.auto_updating.remove(&url) {
+                i.update_seq += 1;
+                let seq = i.update_seq;
+                i.background_updates.push(super::BackgroundUpdate {
+                    seq,
+                    name: name.clone(),
+                    version: pkg["version"].as_str().map(str::to_string),
+                });
+                let n = i.background_updates.len();
+                if n > 20 {
+                    i.background_updates.drain(..n - 20);
                 }
-            } else {
-                i.outcome(url.clone(), Ok(name.clone()));
             }
+            i.settled(&url, update, Ok(name.clone()));
             i.save_records();
             enabled
         };
@@ -7090,7 +7137,13 @@ impl Engine {
                 self.handle_event(ev);
             }
             Msg::Install(url) => self.install(&url, false),
-            Msg::Update(url) => self.install(&url, true),
+            Msg::Update(url) => {
+                self.inner
+                    .borrow_mut()
+                    .asked_updates
+                    .insert(normalize_plugin_url(&url));
+                self.install(&url, true);
+            }
             Msg::Uninstall(name) => self.remove_plugin(&name),
             Msg::SetEnabled(name, on) => self.set_enabled(&name, on),
             Msg::ResetPlugin(name) => self.reset_plugin(&name),
@@ -7154,6 +7207,7 @@ impl Engine {
                 }
             }
             Msg::RefreshStores => self.refresh_stores(),
+            Msg::RefreshDevStore => self.refresh_dev_store(),
             Msg::SetLiveReload(name, on) => self.set_live_reload(&name, on),
             Msg::SetHideSettings(name, hide) => {
                 {
@@ -7173,7 +7227,7 @@ impl Engine {
             }
             Msg::InstallTheme(url) => self.install_theme(&url),
             Msg::SetThemeEnabled(url, on) => self.set_theme_enabled(&url, on),
-            Msg::ReloadTheme(url) => self.fetch_theme(&url),
+            Msg::ReloadTheme(url) => self.reload_theme(&url),
             Msg::UninstallTheme(url) => self.uninstall_theme(&url),
             Msg::DisableThemes => self.disable_themes(),
             Msg::SetDevLog(log) => self.set_dev_log(log),
@@ -7202,20 +7256,23 @@ impl Engine {
                 });
                 i.dirty = true;
             }
-            Msg::Fetched(Fetched::Theme { url, result, base }) => {
-                self.theme_fetched(url, result, base)
-            }
+            Msg::Fetched(Fetched::Theme {
+                url,
+                result,
+                base,
+                reload,
+            }) => self.theme_fetched(url, result, base, reload),
             Msg::Fetched(Fetched::LiveCheck { name, url, result }) => {
                 self.live_checked(name, url, result)
             }
             Msg::SettingsInput { plugin, id, value } => {
-                let v = match value {
-                    SettingValue::Click => Value::Null,
-                    other => other.to_json(),
+                let what = match value {
+                    SettingValue::Field(_) => "field",
+                    _ => "value",
                 };
                 self.host_call(
                     "settings_input",
-                    json!({ "name": plugin, "id": id, "value": v }),
+                    json!({ "name": plugin, "id": id, what: value.to_json() }),
                 );
             }
             Msg::ContextMenu(target) => {
@@ -7695,22 +7752,19 @@ impl Engine {
             }) => self.dev_fetched(source, poll, result),
             Msg::Fetched(Fetched::Store { url, result }) => {
                 let mut i = self.inner.borrow_mut();
-                let info = match result {
-                    Ok(s) => s,
-                    Err(e) => StoreInfo {
-                        url: url.clone(),
-                        name: None,
-                        description: None,
-                        plugins: Vec::new(),
-                        loading: false,
-                        error: Some(e),
-                        author: None,
-                        author_url: None,
-                        author_avatar: None,
-                        homepage: None,
-                    },
-                };
-                i.store_info.insert(url, info);
+                match (result, i.store_info.get_mut(&url)) {
+                    (Ok(info), _) => {
+                        i.store_info.insert(url, info);
+                    }
+                    // What it listed before stays: that it cannot be reached
+                    // now takes nothing off it.
+                    (Err(e), Some(info)) => {
+                        info.loading = false;
+                        info.error = Some(e);
+                    }
+                    // Removed meanwhile.
+                    (Err(_), None) => {}
+                }
                 i.dirty = true;
             }
             Msg::Sync(reply) => {
@@ -7879,8 +7933,8 @@ impl Engine {
         let end = Instant::now() + Duration::from_millis(500);
         while Instant::now() < end {
             self.pump();
-            let _ = self.call("__luna_tick", vec![]);
-            if !self.rt.is_job_pending() {
+            let more = self.timers_tick(false) == Some(Duration::ZERO);
+            if !more && !self.rt.is_job_pending() {
                 break;
             }
         }
@@ -8261,7 +8315,9 @@ fn get_json(c: &reqwest::blocking::Client, url: &str) -> Result<Value, String> {
         return Err(format!("{url}: HTTP {}", r.status()));
     }
     let bytes = read_capped(r, MAX_JSON, url)?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("{url}: {e}"))
+    // A file saved with a byte order mark reads, as with `fetch().json()`.
+    let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    serde_json::from_slice(json).map_err(|e| format!("{url}: {e}"))
 }
 
 enum JobStep {
@@ -8595,10 +8651,12 @@ fn setup_with(
         state_parts: super::redux::StateParts::default(),
         laid_out: 0,
         sent_tree: None,
+        wait_for_dom: Duration::ZERO,
         live: HashSet::new(),
         live_off_dev: HashSet::new(),
         live_busy: HashSet::new(),
         auto_updating: HashSet::new(),
+        asked_updates: HashSet::new(),
         updating_plugins: HashSet::new(),
         updating_sent: Vec::new(),
         intercepted,
@@ -8745,6 +8803,12 @@ fn setup_with(
                 super::caller::caller(&c).plugin().map(str::to_string)
             })?,
         )?;
+        g.set(
+            "__alone",
+            Function::new(ctx.clone(), |c: Ctx<'_>, plugin: String| {
+                super::caller::alone(&c, &plugin)
+            })?,
+        )?;
         g.set("__eval", Function::new(ctx.clone(), js_eval)?)?;
         g.set("__utf8_enc", Function::new(ctx.clone(), utf8_enc)?)?;
         g.set("__utf8_dec", Function::new(ctx.clone(), utf8_dec)?)?;
@@ -8755,6 +8819,7 @@ fn setup_with(
         g.set("__fetch_drop", Function::new(ctx.clone(), fetch_drop)?)?;
         FS_INNER.with(|f| *f.borrow_mut() = Some(Rc::downgrade(&inner)));
         g.set("__fs_bytes", Function::new(ctx.clone(), fs_bytes_js)?)?;
+        super::zlib::install(&ctx, &g)?;
         {
             let limit = inner.borrow().cfg.memory_limit;
             g.set(
@@ -8827,7 +8892,7 @@ fn setup_with(
                           off: f64,
                           len: f64|
                           -> rquickjs::Result<f64> {
-                        let m: Value = serde_json::from_str(&meta).unwrap_or(Value::Null);
+                        let m: Value = super::text::from_script(&meta).unwrap_or(Value::Null);
                         let url = m["url"].as_str().unwrap_or_default().to_string();
                         let name = m["name"].as_str().unwrap_or_default().to_string();
                         let is_module = m["isModule"].as_bool().unwrap_or(false);
@@ -8974,7 +9039,7 @@ const ENTRY_POINTS: &[&str] = &[
 
 /// Removes the natives and entry points from the global object once the
 /// shims hold them.
-const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__gc_maybe", "__blob_put", "__blob_del", "__canvas", "__wasm", "__video", "__depth", "__webcodecs", "__worker", "__luna_module", "__lunaInternal", "__luna_host", "__luna_theme", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork", "__luna_worker"]) delete globalThis[k];"#;
+const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__alone", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__zlib", "__gc_maybe", "__blob_put", "__blob_del", "__canvas", "__wasm", "__video", "__depth", "__webcodecs", "__worker", "__luna_module", "__lunaInternal", "__luna_host", "__luna_theme", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork", "__luna_worker"]) delete globalThis[k];"#;
 
 fn is_bg_msg(m: &Msg) -> bool {
     matches!(
@@ -9069,13 +9134,20 @@ fn route_msg(m: Msg, fg: &mut VecDeque<Msg>, bg: &mut VecDeque<Msg>, dom_sync: &
             fg.push_back(m);
         }
         Msg::SettingsInput {
-            ref plugin, ref id, ..
+            ref plugin,
+            ref id,
+            ref value,
         } => {
             for slot in fg.iter_mut().rev() {
                 match slot {
                     Msg::SettingsInput {
-                        plugin: pp, id: pi, ..
+                        plugin: pp,
+                        id: pi,
+                        value: before,
                     } if pp == plugin && pi == id => {
+                        if !value.replaces(before) {
+                            break;
+                        }
                         *slot = m;
                         return;
                     }
@@ -9118,6 +9190,7 @@ fn run(
     let until = if engine.inner.borrow().has_active_content() {
         Instant::now() + wait_for_dom
     } else {
+        engine.inner.borrow_mut().wait_for_dom = wait_for_dom;
         Instant::now()
     };
     while Instant::now() < until {
@@ -9625,15 +9698,25 @@ mod setup_tests {
         let mut cfg = LunaConfig::new(dir.clone());
         cfg.default_stores = false;
         cfg.auto_update = false;
-        assert_eq!((SHIMS[0].0, SHIMS[1].0), ("prelude.js", "wasm.js"));
+        assert_eq!(
+            SHIMS[..9].iter().map(|s| s.0).collect::<Vec<_>>(),
+            [
+                "prelude.js",
+                "intl.js",
+                "encoding.js",
+                "clone.js",
+                "streams.js",
+                "fetch.js",
+                "crypto.js",
+                "timing.js",
+                "wasm.js"
+            ]
+        );
         let r = std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
             .spawn(move || {
-                let shims = [
-                    SHIMS[0],
-                    SHIMS[1],
-                    ("broken.js", "throw new Error('a broken shim');"),
-                ];
+                let mut shims = SHIMS[..9].to_vec();
+                shims.push(("broken.js", "throw new Error('a broken shim');"));
                 let (tx, _rx) = std::sync::mpsc::channel();
                 setup_with(
                     cfg,
@@ -9931,6 +10014,67 @@ mod setup_tests {
             &mut dom_sync,
         );
         assert_eq!(fg.len(), 5);
+    }
+
+    /// Presses and keys in a plugin's settings are things that happened, not
+    /// values: two quick presses of a "+" button that waited for a busy
+    /// runtime counted as one. Only a value takes the place of the one
+    /// before it, and only typed text of typed text.
+    #[test]
+    fn route_msg_keeps_every_press_and_key_of_a_setting() {
+        use crate::luna::settings::FieldInput;
+        let sent = |values: &[SettingValue]| {
+            let (mut fg, mut bg, mut dom_sync) = (VecDeque::new(), VecDeque::new(), false);
+            for value in values {
+                route_msg(
+                    Msg::SettingsInput {
+                        plugin: "bloom".into(),
+                        id: "field".into(),
+                        value: value.clone(),
+                    },
+                    &mut fg,
+                    &mut bg,
+                    &mut dom_sync,
+                );
+            }
+            fg.into_iter()
+                .map(|m| match m {
+                    Msg::SettingsInput { value, .. } => value,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let field = |input| SettingValue::Field(input);
+        let typed = |text: &str, edit| {
+            field(FieldInput::Typed {
+                text: text.into(),
+                edit,
+            })
+        };
+        let enter = || field(FieldInput::Key("Enter".into()));
+        assert_eq!(
+            sent(&[SettingValue::Click, SettingValue::Click]),
+            [SettingValue::Click, SettingValue::Click]
+        );
+        assert_eq!(
+            sent(&[
+                typed("a", 1),
+                typed("ab", 2),
+                enter(),
+                typed("c", 3),
+                enter(),
+                enter(),
+                field(FieldInput::Left),
+            ]),
+            [
+                typed("ab", 2),
+                enter(),
+                typed("c", 3),
+                enter(),
+                enter(),
+                field(FieldInput::Left),
+            ]
+        );
     }
 
     #[test]
@@ -10606,44 +10750,6 @@ document.head.appendChild(st);
         );
     }
 
-    #[test]
-    fn zlib_caps_output_at_max_zlib_output() {
-        assert_eq!(MAX_ZLIB_OUTPUT, 64 * 1024 * 1024);
-        // Compress a 1 MiB zero chunk once and concatenate 65 gzip members
-        // (~65 KiB total) so `MultiGzDecoder` hits the 64 MiB cap in milliseconds.
-        let zeros = vec![0u8; 1024 * 1024];
-        let chunk = zlib("gzip", &zeros, Some(1)).unwrap();
-        let mut bomb = Vec::with_capacity(chunk.len() * 65);
-        for _ in 0..65 {
-            bomb.extend_from_slice(&chunk);
-        }
-        assert_eq!(
-            zlib("gunzip", &bomb, None),
-            Err("zlib: output too large".into())
-        );
-    }
-
-    #[test]
-    fn placeholder_auth_strips_trimmed_and_case_folded_variants() {
-        for (k, v) in [
-            ("Authorization", "Bearer tidalfast-account"),
-            ("authorization", "  bearer   TIDALFAST-ACCOUNT  "),
-            ("X-Tidal-Token", "tidalfast-account"),
-            ("x-tidal-token", "  TIDALFAST-ACCOUNT "),
-        ] {
-            assert!(is_placeholder_auth(k, v), "{k}: {v}");
-        }
-        for (k, v) in [
-            ("Authorization", "Bearer real-token"),
-            ("Authorization", "Basic tidalfast-account"),
-            ("Authorization", "Bearer tidalfast-account extra"),
-            ("X-Tidal-Token", "real-token"),
-            ("X-Other", "tidalfast-account"),
-        ] {
-            assert!(!is_placeholder_auth(k, v), "{k}: {v}");
-        }
-    }
-
     fn make_pcm16_wav(sample_rate: u32, channels: u16, interleaved: &[i16]) -> Vec<u8> {
         let data_bytes = (interleaved.len() * 2) as u32;
         let byte_rate = sample_rate * u32::from(channels) * 2;
@@ -10720,7 +10826,7 @@ document.body.appendChild(out);
 let audioSummary = "pending";
 const publish = () => {{
     const t = ui.lunaMuiTheme;
-    const w = ui.waveTokens || {{}};
+    const root = getComputedStyle(document.documentElement);
     out.textContent = JSON.stringify({{
         audio: audioSummary,
         secondary: t.palette.secondary.main,
@@ -10728,8 +10834,8 @@ const publish = () => {{
         bgPaper: t.palette.background.paper,
         paperOverride: t.components.MuiPaper.styleOverrides.root.backgroundColor,
         textPrimary: t.palette.text.primary,
-        waveAccent: w["--wave-color-solid-accent-fill"],
-        waveBase: w["--wave-color-solid-base-fill"],
+        waveAccent: root.getPropertyValue("--wave-color-solid-accent-fill"),
+        waveBase: root.getPropertyValue("--wave-color-solid-base-fill"),
         seenAccents,
     }});
 }};

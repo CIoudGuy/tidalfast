@@ -174,6 +174,13 @@ pub struct HostNode {
     /// plugins find the scroll container and scroll it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll: Option<[f32; 2]>,
+    /// The app's own sample of something TIDAL shows only now and then (a
+    /// menu, the queue's rows, a heading), kept so that a theme's rules for
+    /// it are worked out before one is on screen; with all inside it. TIDAL
+    /// has no such element here: it gets its styles like any other, and no
+    /// script finds it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stand_in: bool,
 }
 
 /// The UI's whole anchor tree for one frame, in document order (a parent
@@ -200,6 +207,16 @@ pub struct HostTree {
     /// element id and `[x, y, width, height]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub node_rects: Vec<(u64, [f32; 4])>,
+    /// The app elements a plugin's `transform` moves, with what they hold,
+    /// once all is laid out, and what it does to a box there: key and
+    /// `[x, y, scale]`. The boxes above are the ones laid out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<(String, [f32; 3])>,
+    /// Which context menu is open: another one is another number, and its
+    /// elements are new ones, not the last menu's with what plugins did to
+    /// them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub menu: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -220,6 +237,7 @@ impl HostTree {
                 && o.attrs == n.attrs
                 && o.text == n.text
                 && o.value == n.value
+                && o.stand_in == n.stand_in
         };
         let nodes = if let Some(prev) = last {
             let mut before: Option<std::collections::HashMap<&str, &HostNode>> = None;
@@ -263,6 +281,8 @@ impl HostTree {
             reduced_motion: self.reduced_motion,
             laid_out: self.laid_out,
             node_rects: &self.node_rects,
+            moved: &self.moved,
+            menu: self.menu,
         }
     }
 }
@@ -281,6 +301,10 @@ pub struct WireTree<'a> {
     laid_out: u64,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     node_rects: &'a [(u64, [f32; 4])],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    moved: &'a [(String, [f32; 3])],
+    #[serde(skip_serializing_if = "is_zero")]
+    menu: u64,
 }
 
 #[derive(Serialize)]
@@ -537,6 +561,10 @@ pub struct VNode {
     /// `<input>`/`<textarea>`/`<select>` value; `checked` for checkboxes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// The last of the user's edits a text field heard of, by the number its
+    /// `input` event came with: [`VNode::value`] is what became of that one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub heard: u64,
     /// An `<img>`'s natural size once it loaded, for an image CSS gives no
     /// size (qr-share's QR code).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -547,15 +575,18 @@ pub struct VNode {
     /// at `opacity: 0` and given `.visible` a frame later). Its transitions
     /// start from here. The moving properties are all copied, so a missing
     /// one was unset.
+    ///
+    /// This style and the next two are boxed: hardly any element has them,
+    /// and every change a plugin makes copies all elements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<Style>,
+    pub from: Option<Box<Style>>,
     /// A range input's track as its `::-webkit-slider-runnable-track` rules
     /// style it (HorizontalVolumeSlider's 4-pixel bar).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub track: Option<Style>,
+    pub track: Option<Box<Style>>,
     /// A range input's thumb as its `::-webkit-slider-thumb` rules style it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thumb: Option<Style>,
+    pub thumb: Option<Box<Style>>,
     /// The page's focused element (`document.activeElement`): a field a
     /// script focused takes the keyboard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -734,7 +765,8 @@ pub struct DomOverlay {
     #[serde(skip_serializing_if = "is_zero")]
     pub theme_version: u64,
     /// Changes only when root theme globals change (`vars`, `page`,
-    /// `wimp_fill`, `keyframes`). When only `hosts` entries enter, leave, or
+    /// `wimp_fill`, `keyframes`, the sheets behind the page). When only
+    /// `hosts` entries enter, leave, or
     /// change (e.g. virtualized track rows scrolling), the UI can keep
     /// cached looks for unchanged hosts instead of rebuilding every cache.
     #[serde(skip)]
@@ -817,8 +849,8 @@ pub struct DomOverlay {
 }
 
 impl Style {
-    /// Whether the two styles lay a box out the same: only colours, opacity,
-    /// shadows, transforms, filters and the like differ (a theme's hover
+    /// Whether the two styles leave a box in the same place: only colours,
+    /// opacity, shadows, filters and the like differ (a theme's hover
     /// colour, radiant-lyrics' player bar tint), which move no box.
     pub fn same_layout(&self, other: &Style) -> bool {
         macro_rules! same {
@@ -879,19 +911,44 @@ impl Style {
             grid_template_rows,
             grid_column,
             grid_row,
-        )
+        ) && (self.transform == other.transform || self.moves() == other.moves())
+    }
+
+    /// The functions of `transform` that move or scale the box. One that only
+    /// turns (a cover leaning under the pointer, `rotateX()`) leaves it.
+    fn moves(&self) -> Vec<&str> {
+        let transform = self.transform.as_deref().unwrap_or_default();
+        let (mut out, mut from, mut depth) = (Vec::new(), 0, 0);
+        for (i, c) in transform.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => continue,
+            }
+            if c == ')' && depth == 0 {
+                let f = transform[from..=i].trim();
+                let turns = ["rotate", "perspective", "skew"];
+                if !turns.iter().any(|name| f.starts_with(name)) {
+                    out.push(f);
+                }
+                from = i + 1;
+            }
+        }
+        out
     }
 }
 
 impl DomOverlay {
     /// Whether `new` keeps the same root theme globals (variables, page style,
-    /// `#wimp` fill, and keyframes), even if individual `hosts` entries changed.
+    /// `#wimp` fill, keyframes and sheets behind the page), even if individual
+    /// `hosts` entries changed.
     pub fn same_root_theme(&self, new: &DomOverlay) -> bool {
         self.vars == new.vars
             && self.page == new.page
             && self.wimp_fill == new.wimp_fill
             && self.scrollbar == new.scrollbar
             && self.keyframes == new.keyframes
+            && self.same_sheets(new)
     }
 
     /// Whether `new` gives the app's elements the same look as this overlay:
@@ -1188,6 +1245,13 @@ mod tests {
         assert_eq!(style.mask_repeat.as_deref(), Some("no-repeat"));
         assert_eq!(style.mask_composite.as_deref(), Some("intersect"));
         assert!(!style.same_layout(&Style::default()));
+        let turned = |transform: &str| Style {
+            transform: Some(transform.into()),
+            ..Style::default()
+        };
+        let lean = turned("perspective(1000px) rotateX(2deg)");
+        assert!(lean.same_layout(&turned("perspective(1000px) rotateX(-3deg)")));
+        assert!(!lean.same_layout(&turned("translateY(calc(1px + 9px)) rotateX(2deg)")));
 
         let plain: VNode = serde_json::from_str(r#"{"id":1,"tag":"div"}"#).unwrap();
         assert!(!plain.top_layer);

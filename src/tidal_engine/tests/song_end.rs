@@ -485,6 +485,38 @@ fn flac_song(rate: u32, ms: u32) -> Song {
     }
 }
 
+/// A FLAC stream whose `STREAMINFO` total-sample count is zero (unknown),
+/// mirroring unindexed DASH streams where `decode::Stream::duration_ms()` is
+/// `None` and only catalog `LocalTrack::duration_ms` knows the length.
+fn unindexed_flac_song(rate: u32, ms: u32) -> Song {
+    let mut flac = Flac::tone(rate, ms);
+    let packed = u64::from_be_bytes(flac.streaminfo[10..18].try_into().unwrap());
+    let unindexed = packed & !((1u64 << 36) - 1);
+    flac.streaminfo[10..18].copy_from_slice(&unindexed.to_be_bytes());
+    Song {
+        parts: vec![Arc::new(flac.file())],
+        mime: "audio/flac",
+        codec: "flac",
+        duration_ms: ms,
+    }
+}
+
+/// A FLAC stream whose header and catalog declare `declared_ms` while only
+/// containing `actual_ms` of audio frames (so it ends unexpectedly early).
+fn short_body_long_header_flac_song(rate: u32, declared_ms: u32, actual_ms: u32) -> Song {
+    let mut flac = Flac::tone(rate, actual_ms);
+    let declared_samples = u64::from(rate) * u64::from(declared_ms) / 1000;
+    let packed = u64::from_be_bytes(flac.streaminfo[10..18].try_into().unwrap());
+    let forged = (packed & !((1u64 << 36) - 1)) | declared_samples;
+    flac.streaminfo[10..18].copy_from_slice(&forged.to_be_bytes());
+    Song {
+        parts: vec![Arc::new(flac.file())],
+        mime: "audio/flac",
+        codec: "flac",
+        duration_ms: declared_ms,
+    }
+}
+
 fn aac_song(ms: u32) -> Song {
     let track = Track::aac(ms);
     Song {
@@ -540,6 +572,9 @@ struct Songs {
     slow_retry: Mutex<Duration>,
     /// Nor for stations.
     stations_down: AtomicBool,
+    /// When true, populates album URI + disc/track numbers so consecutive
+    /// tracks look like a sequential album.
+    album_metadata: bool,
 }
 
 /// The connection for song `id` drops after `cut_at` bytes, and the server
@@ -604,7 +639,13 @@ impl Songs {
             streams_down: AtomicBool::new(false),
             slow_retry: Mutex::new(Duration::ZERO),
             stations_down: AtomicBool::new(false),
+            album_metadata: false,
         }
+    }
+
+    fn with_album_metadata(mut self) -> Self {
+        self.album_metadata = true;
+        self
     }
 
     fn local(&self, id: u32) -> Option<LocalTrack> {
@@ -614,6 +655,9 @@ impl Songs {
             uri: format!("tidal:track:{id}"),
             title: format!("Song {id}"),
             duration_ms: song.duration_ms,
+            album_uri: self.album_metadata.then(|| "tidal:album:1".into()),
+            disc_number: self.album_metadata.then_some(1),
+            track_number: self.album_metadata.then_some(id),
             ..LocalTrack::default()
         })
     }
@@ -1187,25 +1231,124 @@ fn a_song_queued_by_hand_plays_next_then_the_album_goes_on() {
 }
 
 #[test]
-fn a_crossfade_joins_songs_and_a_different_rate_joins_without_one() {
+fn a_crossfade_joins_songs_across_matching_and_mixed_sample_rates() {
     let songs = Songs::new(
         vec![
             (1, flac_song(44_100, 1_500)),
             (2, flac_song(44_100, 1_500)),
             (3, flac_song(48_000, 1_500)),
             (4, dash_flac_song(48_000, 1_500)),
+            (5, flac_song(96_000, 1_500)),
+            (6, flac_song(44_100, 1_500)),
         ],
-        vec![1, 2, 3, 4],
+        vec![1, 2, 3, 4, 5, 6],
     );
     let config = EngineConfig {
         crossfade_ms: 600,
         ..quiet_config()
     };
-    let mut player = Player::new(config, Arc::new(songs), Some(3));
+    let mut player = Player::new(config, Arc::new(songs), Some(5));
     player.play_album(None, false);
-    player.until(|seen| seen.stopped && played_count(seen) >= 4);
-    assert_eq!(player.seen.played, uris(&[1, 2, 3, 4]));
+    player.until(|seen| seen.stopped && played_count(seen) >= 6);
+    assert_eq!(player.seen.played, uris(&[1, 2, 3, 4, 5, 6]));
     assert!(player.seen.errors.is_empty(), "{:?}", player.seen.errors);
+}
+
+#[test]
+fn consecutive_album_tracks_stay_gapless_under_crossfade() {
+    // Same album, consecutive track numbers: gapless mode keeps full track
+    // lengths without crossfading over intentional album transitions.
+    let album_songs = Songs::new(
+        vec![(1, flac_song(44_100, 1_500)), (2, flac_song(44_100, 1_500))],
+        vec![1, 2],
+    )
+    .with_album_metadata();
+    let config = EngineConfig {
+        crossfade_ms: 600,
+        gapless: true,
+        ..quiet_config()
+    };
+    let mut album_player = Player::new(config.clone(), Arc::new(album_songs), Some(5));
+    album_player.play_album(None, false);
+    album_player.until(|seen| seen.stopped && played_count(seen) >= 2);
+    assert_eq!(album_player.seen.played, uris(&[1, 2]));
+    assert!(
+        album_player.seen.errors.is_empty(),
+        "{:?}",
+        album_player.seen.errors
+    );
+    let album_frames = album_player.frames.load(Ordering::SeqCst);
+
+    // Without consecutive album metadata (e.g. a mixed playlist), the same
+    // two tracks crossfade and overlap by ~600 ms.
+    let playlist_songs = Songs::new(
+        vec![(1, flac_song(44_100, 1_500)), (2, flac_song(44_100, 1_500))],
+        vec![1, 2],
+    );
+    let mut playlist_player = Player::new(config, Arc::new(playlist_songs), Some(5));
+    playlist_player.play_album(None, false);
+    playlist_player.until(|seen| seen.stopped && played_count(seen) >= 2);
+    assert_eq!(playlist_player.seen.played, uris(&[1, 2]));
+    assert!(
+        playlist_player.seen.errors.is_empty(),
+        "{:?}",
+        playlist_player.seen.errors
+    );
+    let playlist_frames = playlist_player.frames.load(Ordering::SeqCst);
+
+    // 3.0 s gapless (~132,300 frames) vs ~2.4 s crossfaded (~105,840 frames).
+    assert!(
+        album_frames >= 44_100 * 28 / 10,
+        "album tracks should stay full length: got {album_frames} frames"
+    );
+    assert!(
+        playlist_frames <= 44_100 * 26 / 10,
+        "playlist tracks should overlap during crossfade: got {playlist_frames} frames"
+    );
+    assert!(
+        album_frames > playlist_frames + 44_100 * 3 / 10,
+        "album ({album_frames}) should exceed crossfaded playlist ({playlist_frames})"
+    );
+}
+
+#[test]
+fn manual_next_smooth_skips_across_mixed_rates_without_sink_stop() {
+    let songs = Songs::new(
+        vec![(1, flac_song(44_100, 6_000)), (2, flac_song(48_000, 1_500))],
+        vec![1, 2],
+    );
+    let config = EngineConfig {
+        crossfade_ms: 1_000,
+        ..quiet_config()
+    };
+    let mut player = Player::new(config, Arc::new(songs), Some(4));
+    player.play_album(None, false);
+    // Wait until track 1 is playing, track 2 is preloaded, and smooth skip
+    // is armed (track 2 decoded its first packet).
+    let frames = Arc::clone(&player.frames);
+    let armed = Arc::clone(&player.engine.smooth_skip_armed);
+    player.watch_until(|| {
+        frames.load(Ordering::SeqCst) >= 44_100 / 4 && armed.load(Ordering::Relaxed)
+    });
+    player.engine.command(PlayerCommand::Next).unwrap();
+    assert!(
+        !player.engine.audio.waiting_for_track(),
+        "armed smooth manual skip must not trigger audio.interrupt() before crossfading"
+    );
+    player.until(|seen| seen.played == uris(&[1, 2]));
+    assert_eq!(
+        player.stops.load(Ordering::SeqCst),
+        0,
+        "smooth manual skip must keep the sink running across the transition"
+    );
+    player.until(|seen| seen.stopped && played_count(seen) >= 2);
+    assert_eq!(player.seen.played, uris(&[1, 2]));
+    assert!(player.seen.errors.is_empty(), "{:?}", player.seen.errors);
+    let total_frames = player.frames.load(Ordering::SeqCst);
+    assert!(
+        total_frames < 44_100 * 4,
+        "manual Next should skip track 1 early instead of playing all 6s: got {total_frames} frames"
+    );
 }
 
 #[test]
@@ -1667,4 +1810,68 @@ fn autoplay_waits_for_the_network_rather_than_stopping() {
     let asked = lock(&songs.asked).clone();
     let stations = asked.iter().filter(|a| a.starts_with("autoplay")).count();
     assert!(stations <= 4, "asked again and again: {asked:?}");
+}
+
+/// An unindexed stream (`duration_ms() == None`) still honors the short-next-track
+/// crossfade guard via its catalog `track.duration_ms` fallback.
+#[test]
+fn crossfade_short_next_track_guard_uses_catalog_duration_for_unindexed_streams() {
+    let songs = Songs::new(
+        vec![
+            (1, flac_song(44_100, 2_000)),
+            (2, unindexed_flac_song(44_100, 300)),
+        ],
+        vec![1, 2],
+    );
+    let config = EngineConfig {
+        crossfade_ms: 1_200,
+        ..quiet_config()
+    };
+    let mut player = Player::new(config, Arc::new(songs), Some(5));
+    player.play_album(None, false);
+    player.until(|seen| seen.stopped && played_count(seen) >= 2);
+    assert_eq!(player.seen.played, uris(&[1, 2]));
+    assert!(player.seen.errors.is_empty(), "{:?}", player.seen.errors);
+    let total_frames = player.frames.load(Ordering::SeqCst);
+    // Without the catalog fallback, a 1.2 s crossfade would start at 0.8 s into
+    // track 1 and finish after ~1.1 s (~48,500 frames). Guarded by track 2's
+    // 300 ms catalog duration, track 1 plays at least ~1.7 s before any fade,
+    // yielding ~2.0 s (~88,200 frames).
+    assert!(
+        total_frames >= 44_100 * 18 / 10,
+        "short unindexed next track must block an oversized crossfade: got {total_frames} frames"
+    );
+}
+
+/// When an incoming track ends unexpectedly early while a crossfade from track
+/// 1 is still active, `track_ended()` clears `self.outgoing` so track 1 never
+/// bleeds into track 3.
+#[test]
+fn short_incoming_track_ending_early_clears_outgoing_without_bleeding_into_third_track() {
+    let songs = Songs::new(
+        vec![
+            (1, flac_song(44_100, 2_000)),
+            (2, short_body_long_header_flac_song(44_100, 2_000, 200)),
+            (3, flac_song(48_000, 1_000)),
+        ],
+        vec![1, 2, 3],
+    );
+    let config = EngineConfig {
+        crossfade_ms: 1_000,
+        gapless: false,
+        ..quiet_config()
+    };
+    let mut player = Player::new(config, Arc::new(songs), Some(5));
+    player.play_album(None, false);
+    player.until(|seen| seen.stopped && played_count(seen) >= 3);
+    assert_eq!(player.seen.played, uris(&[1, 2, 3]));
+    assert!(player.seen.errors.is_empty(), "{:?}", player.seen.errors);
+    // Track 1 -> 2 crossfades (no drain: stops == 0); track 2 ends early and
+    // clears `outgoing`, so non-gapless track 2 -> 3 drains (stops == 1); then
+    // queue end drains (stops == 2).
+    assert_eq!(
+        player.stops.load(Ordering::SeqCst),
+        2,
+        "clearing outgoing on early track_ended must allow non-gapless drain before track 3"
+    );
 }

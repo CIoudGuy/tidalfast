@@ -269,17 +269,7 @@ fn card_with_gap(
         .response
         .rect;
     if let (Some(slot), Some(nt)) = (bg_slot, native.as_deref()) {
-        widgets::paint_native_region_into(
-            ui,
-            slot,
-            card,
-            corners,
-            crate::native_theme::RegionKind::Cards,
-            nt,
-            fill,
-            stroke,
-            egui::epaint::Shadow::NONE,
-        );
+        widgets::paint_page_card_into(ui, slot, card, corners, nt, fill, stroke);
     } else if let (Some(slot), Some(key)) = (bg_slot, themed_card) {
         super::plugin_dom::paint_card_into(
             ui,
@@ -484,11 +474,7 @@ fn clickable_row(
             }
             None
         };
-        let base_desc_color = if palette.tidal_dark() {
-            Color32::from_rgb(175, 175, 182)
-        } else {
-            palette.secondary
-        };
+        let base_desc_color = palette.second_line();
         let (title_color, desc_color) = if let Some(rk) = &row_key {
             let row_ink = super::plugin_dom::look_text(rk, row_look.as_deref(), palette.text);
             let title_key = format!("{rk}:title");
@@ -1960,6 +1946,29 @@ fn quality_glow_texture(ctx: &egui::Context) -> egui::TextureHandle {
     tex
 }
 
+/// The dot of a choice not taken. The faint words of some themes are nearly
+/// as strong as their text, which would put it before the chosen one.
+fn unchosen_dot(palette: &Palette) -> Color32 {
+    if super::plugin_dom::contrast(palette.dim, palette.window) <= 5.5 {
+        palette.dim
+    } else {
+        crate::motion::blend(palette.window, palette.text, 0.55)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_unchosen_dot_is_fainter_than_a_chosen_one() {
+    let contrast = super::plugin_dom::contrast;
+    let mut palette = Palette::light();
+    assert_eq!(unchosen_dot(&palette), palette.dim);
+    // Several light themes write all their words in nearly one black.
+    palette.dim = Color32::from_rgb(30, 24, 28);
+    let dot = contrast(unchosen_dot(&palette), palette.window);
+    assert!(dot < contrast(palette.text, palette.window) / 2.0, "{dot}");
+    assert!(dot > 2.0, "{dot}");
+}
+
 /// TIDAL 2.49.0's glowing radio dot: a 10px solid dot inside a soft halo.
 fn paint_radio_dot(
     painter: &egui::Painter,
@@ -1992,9 +2001,9 @@ fn paint_radio_dot(
                 Color32::from_rgb(0x6e, 0x6e, 0x76),
             )
         } else if palette.dark {
-            (palette.text.gamma_multiply(0.08), palette.dim)
+            (palette.text.gamma_multiply(0.08), unchosen_dot(palette))
         } else {
-            (Color32::from_black_alpha(15), palette.dim)
+            (Color32::from_black_alpha(15), unchosen_dot(palette))
         };
         painter.circle_filled(center, 11.0, halo);
         painter.circle_filled(center, 5.0, dot);
@@ -2446,11 +2455,7 @@ fn draw_audio_quality_section(
                             egui::Align2::LEFT_TOP,
                             row_info.description.as_ref(),
                             theme::medium(12.0),
-                            if palette.tidal_dark() {
-                                Color32::from_rgb(175, 175, 182)
-                            } else {
-                                palette.secondary
-                            },
+                            palette.second_line(),
                         ));
                     }
                     if super::plugin_dom::on() {
@@ -2544,16 +2549,14 @@ fn draw_audio_quality_section(
             .response
             .rect;
         if let (Some(slot), Some(nt)) = (bg_slot, native.as_deref()) {
-            widgets::paint_native_region_into(
+            widgets::paint_page_card_into(
                 ui,
                 slot,
                 card_rect,
                 card_corners,
-                crate::native_theme::RegionKind::Cards,
                 nt,
                 card_fill,
                 card_stroke,
-                egui::epaint::Shadow::NONE,
             );
         }
         let noted = super::plugin_dom::rect(card_rect);
@@ -3266,11 +3269,7 @@ fn draw_connect_section(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsSt
 
     state.any_visible = true;
     section_heading(ui, &palette, connect_title);
-    let desc_color = if palette.tidal_dark() {
-        Color32::from_rgb(175, 175, 182)
-    } else {
-        palette.secondary
-    };
+    let desc_color = palette.second_line();
 
     if services_any {
         let gap = if options_any { 16.0 } else { 40.0 };
@@ -4115,11 +4114,7 @@ fn draw_about_tab(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsState<'_
                         ui,
                         format!("Tidalfast {}", env!("CARGO_PKG_VERSION")),
                         theme::medium(13.0),
-                        if palette.tidal_dark() {
-                            Color32::from_rgb(175, 175, 182)
-                        } else {
-                            palette.secondary
-                        },
+                        palette.second_line(),
                     );
                     ui.add_space(2.0);
                     theme::text(
@@ -4634,11 +4629,7 @@ fn quality_choice(
             egui::Align2::LEFT_TOP,
             detail,
             theme::medium(12.0),
-            if palette.tidal_dark() {
-                Color32::from_rgb(175, 175, 182)
-            } else {
-                palette.secondary
-            },
+            palette.second_line(),
         ));
     }
     if super::plugin_dom::on() {

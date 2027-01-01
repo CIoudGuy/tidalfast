@@ -128,7 +128,7 @@ pub(super) fn draw(
     ctx.data_mut(|d| d.insert_temp(Id::new(DRAWER_OPEN_PASS_KEY), pass_nr));
 
     let scr = ctx.content_rect();
-    let titlebar_h = super::super::titlebar::height(ctx);
+    let titlebar_h = super::super::right_dock_top(ctx);
     let player_h = super::super::player_bar::reserved_height(ctx);
     let floating_bar = super::super::player_bar::page_runs_under(ctx);
     let rect = drawer_rect(scr, titlebar_h, player_h, floating_bar);
@@ -163,6 +163,7 @@ pub(super) fn draw(
             });
     }
 
+    let palette = &super::super::on_region::beside_page(palette);
     let bg = palette.panel;
     let compat = crate::luna::compat_note(&info.url, Some(&info.name));
     let creator_id = creators.creator_for_plugin(&info.url, &info.name).cloned();
@@ -189,6 +190,7 @@ pub(super) fn draw(
             ui.set_min_size(rect.size());
             ui.set_max_size(rect.size());
             ui.set_clip_rect(rect);
+            theme::apply_colors(ui, palette);
             let native = crate::native_theme::active();
             let mut native_painted_border = false;
             if let Some(nt) = native.as_deref() {
@@ -201,7 +203,8 @@ pub(super) fn draw(
                         crate::native_theme::RegionKind::Queue,
                         nt,
                     );
-                    native_painted_border = nt.border.is_some();
+                    native_painted_border =
+                        nt.edge_of(crate::native_theme::RegionKind::Queue).is_said();
                 } else {
                     ui.painter().rect_filled(rect, 0.0, bg);
                 }
@@ -209,10 +212,11 @@ pub(super) fn draw(
                 ui.painter().rect_filled(rect, 0.0, bg);
             }
             if !native_painted_border {
+                let own = Stroke::new(1.0, palette.hairline());
+                let queue = crate::native_theme::RegionKind::Queue;
                 let border_col = native
                     .as_deref()
-                    .and_then(crate::native_theme::paint::region_stroke)
-                    .unwrap_or_else(|| Stroke::new(1.0, palette.hairline()));
+                    .map_or(own, |nt| nt.edge_of(queue).stroke(own));
                 ui.painter()
                     .line_segment([rect.left_top(), rect.left_bottom()], border_col);
                 if rect.top() > scr.top() {
@@ -647,11 +651,25 @@ pub(super) fn draw_permissions_view(
         .copied()
         .filter(|p| is_observed_capability(*p) && !denied_perms.contains(p))
         .collect();
+    // A plugin's permissions also list what it only tried to use, so one is
+    // summed up as allowed only with a grant behind it.
+    let mut granted: Vec<Permission> = info
+        .grants
+        .iter()
+        .chain(once_grants.iter().copied())
+        .map(Access::permission)
+        .collect();
+    if info.account_writes || once_account_writes {
+        granted.push(Permission::AccountWrites);
+    }
+    if !info.programs.is_empty() || !once_programs.is_empty() {
+        granted.push(Permission::RunPrograms);
+    }
     let extra_gated: Vec<Permission> = info
         .permissions
         .iter()
         .copied()
-        .filter(|p| !is_observed_capability(*p) && !denied_perms.contains(p))
+        .filter(|p| !is_observed_capability(*p) && !denied_perms.contains(p) && granted.contains(p))
         .collect();
 
     let has_allowed_perms = info.account_writes

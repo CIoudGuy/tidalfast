@@ -763,7 +763,8 @@ struct Cache {
 /// 2: theme previews. 3: a cache from before the download counts were
 /// dropped is read as it is (its download totals are ignored). 4: native
 /// importer previews with per-region glass, flush-left chrome, and full bases.
-const CACHE_VERSION: u32 = 4;
+/// 5: previews of the importer that weighs rules as a browser does.
+const CACHE_VERSION: u32 = 5;
 
 fn index_of(cache: &Cache) -> Index {
     let mut index = Index {
@@ -829,14 +830,22 @@ fn repo_api(repo: &str) -> String {
 }
 
 fn read_cache(path: &Path) -> Cache {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Cache>(&text).ok())
-        .filter(|c| c.version == CACHE_VERSION)
-        .unwrap_or(Cache {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    match serde_json::from_str::<Cache>(&text) {
+        Ok(cache) if cache.version == CACHE_VERSION => cache,
+        // Only the previews are out of date. Asked with their ETags they
+        // would stay so until a theme's author changes it.
+        Ok(cache) if cache.version == 4 => Cache {
+            version: CACHE_VERSION,
+            themes_fetched_at: None,
+            css: HashMap::new(),
+            ..cache
+        },
+        _ => Cache {
             version: CACHE_VERSION,
             ..Cache::default()
-        })
+        },
+    }
 }
 
 /// Atomically: write beside, then rename.
@@ -1686,6 +1695,9 @@ fn fetch_store(
     };
     let first_look = !cache.stores_seen.contains_key(&store.url);
     let store_new = Some(repo.created).filter(|t| *t > 0 && now - t < RECENT_DAYS * 86400);
+    // Without a GitHub store's release the dates below are a guess: shown,
+    // and not remembered, so the release gives its own later.
+    let remember = release.is_some() || github_release(&store.url).is_none();
     let mut dates = HashMap::new();
     for p in &store.plugins {
         // The newest of the plugin's own files (bundle or manifest): on a
@@ -1694,7 +1706,13 @@ fn fetch_store(
             .as_ref()
             .map(|r| plugin_built(r, &p.file).unwrap_or(r.published))
             .or(store_built);
-        let seen = cache.plugins.entry(p.url.clone()).or_default();
+        let mut guess;
+        let seen = if remember {
+            cache.plugins.entry(p.url.clone()).or_default()
+        } else {
+            guess = cache.plugins.get(&p.url).cloned().unwrap_or_default();
+            &mut guess
+        };
         let d = plugin_dates(seen, p.hash.as_deref(), asset, store_new, first_look, now);
         dates.insert(
             p.url.clone(),
@@ -1704,7 +1722,7 @@ fn fetch_store(
             },
         );
     }
-    if ok && !store.plugins.is_empty() {
+    if ok && remember && !store.plugins.is_empty() {
         cache.stores_seen.insert(store.url.clone(), now);
     }
     if !dates.is_empty() {
@@ -2213,7 +2231,7 @@ mod wave17c_tests {
     #[test]
     fn cache_version_and_css_head_handle_full_bases() {
         const { assert!(CSS_HEAD >= 512 * 1024) };
-        assert_eq!(CACHE_VERSION, 4);
+        assert_eq!(CACHE_VERSION, 5);
         assert_eq!(parse_color("white"), Some([255, 255, 255]));
         assert_eq!(parse_color("BLACK !important"), Some([0, 0, 0]));
     }

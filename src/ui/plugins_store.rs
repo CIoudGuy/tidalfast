@@ -851,7 +851,7 @@ pub(super) fn card_corner_radius() -> CornerRadius {
 }
 
 /// Paints a Theme / Store / Plugin card container honoring active
-/// `NativeTheme` `Cards` glass/fill, `nt.corners.card`, and `region_stroke`.
+/// `NativeTheme` `Cards` glass/fill, outline and `nt.corners.card`.
 pub(super) fn paint_card_box(
     ui: &Ui,
     palette: &Palette,
@@ -867,19 +867,18 @@ pub(super) fn paint_card_box(
         palette.surface
     };
     if let Some(nt) = crate::native_theme::active() {
-        let painted = crate::native_theme::paint::paint_region_bg(
+        let cards = crate::native_theme::RegionKind::Cards;
+        let painted = crate::native_theme::paint::paint_region(
             ui,
             rect,
             radius,
-            crate::native_theme::RegionKind::Cards,
-            &nt,
+            cards,
+            &nt.regions.page_cards,
+            nt.edge_of(cards),
         );
         if !painted {
             ui.painter().rect_filled(rect, radius, fill);
-            if let Some(stroke) = crate::native_theme::paint::region_stroke(&nt) {
-                ui.painter()
-                    .rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
-            }
+            nt.edge_of(cards).paint(ui.painter(), rect, radius);
         } else if hovered {
             ui.painter()
                 .rect_filled(rect, radius, palette.surface_hover.gamma_multiply(0.35));
@@ -1045,6 +1044,25 @@ pub(super) fn updates(snapshot: &LunaSnapshot) -> Vec<String> {
         .collect()
 }
 
+fn update_all_label(locale: Locale, count: usize) -> String {
+    format!("{} ({count})", gettext(locale, "Update all"))
+}
+
+/// How wide [`update_all_button`] draws; nothing when there is nothing to
+/// update.
+pub(super) fn update_all_width(ui: &Ui, locale: Locale, snapshot: &LunaSnapshot) -> f32 {
+    let count = updates(snapshot).len();
+    if count == 0 {
+        return 0.0;
+    }
+    let label = update_all_label(locale, count);
+    ui.painter()
+        .layout_no_wrap(label, theme::semibold(13.0), Color32::WHITE)
+        .size()
+        .x
+        + 36.0
+}
+
 /// Compact right-aligned `Update all (N)` pill button when updates exist.
 pub(super) fn update_all_button(
     ui: &mut Ui,
@@ -1057,7 +1075,7 @@ pub(super) fn update_all_button(
     if urls.is_empty() {
         return;
     }
-    let label = format!("{} ({})", gettext(locale, "Update all"), urls.len());
+    let label = update_all_label(locale, urls.len());
     let r = theme::pill_button_named(ui, palette, &label, &gettext(locale, "Update all"), true);
     if r.clicked() {
         out.push(Do::UpdateAll(urls));
@@ -1066,7 +1084,7 @@ pub(super) fn update_all_button(
 
 // ------------------------------------------------------------ Segmented UI
 
-fn segmented_bar_width<T>(ui: &Ui, items: &[(T, String, Option<usize>)]) -> f32 {
+pub(super) fn segmented_bar_width<T>(ui: &Ui, items: &[(T, String, Option<usize>)]) -> f32 {
     if items.is_empty() {
         return 0.0;
     }
@@ -1236,9 +1254,22 @@ fn sort_items(locale: Locale, popular: bool) -> Vec<(Sort, String, Option<usize>
     items
 }
 
+/// The order a list is shown in: `Popular` needs stars, and reads as `Updated`
+/// until they load. The user's choice itself stays.
+fn shown_sort(choice: Sort, popular: bool) -> Sort {
+    if choice == Sort::Popular && !popular {
+        Sort::Updated
+    } else {
+        choice
+    }
+}
+
 fn sort_switcher(ui: &mut Ui, palette: &Palette, locale: Locale, sort: &mut Sort, popular: bool) {
     let items = sort_items(locale, popular);
-    segmented_bar(ui, palette, &items, sort);
+    let mut shown = shown_sort(*sort, popular);
+    if segmented_bar(ui, palette, &items, &mut shown) {
+        *sort = shown;
+    }
 }
 
 // ------------------------------------------------------------ Plugin Store
@@ -1259,23 +1290,13 @@ pub(super) fn store_tab(
 ) {
     let t = |s: &'static str| gettext(locale, s).into_owned();
     let now_s = ui.input(|i| i.time);
-    reconcile_store_pending(page, snapshot, locale, now_s, out);
 
     let query = page.search.trim().to_lowercase();
     let popular = index.plugins.values().any(|d| d.stars > 0);
-    if page.plugin_sort == Sort::Popular && !popular {
-        page.plugin_sort = Sort::Updated;
-    }
-    let key = view_key(snapshot, index, &query, page.plugin_sort, now);
+    let sort = shown_sort(page.plugin_sort, popular);
+    let key = view_key(snapshot, index, &query, sort, now);
     if page.view.as_ref().is_none_or(|v| v.key != key) {
-        page.view = Some(build_view(
-            snapshot,
-            index,
-            &query,
-            page.plugin_sort,
-            now,
-            key,
-        ));
+        page.view = Some(build_view(snapshot, index, &query, sort, now, key));
     }
     let Some(view) = page.view.take() else {
         return;
@@ -1295,13 +1316,10 @@ pub(super) fn store_tab(
 
     // Sub-bar: [All | New | Stores (N)] left, [Popular | Updated | Name] + Update all right.
     let left_w = segmented_bar_width(ui, &sub_items);
+    let sort_w = segmented_bar_width(ui, &sort_items(locale, popular));
+    let update_w = update_all_width(ui, locale, snapshot);
     let right_w = if page.store_sub != StoreSubTab::Stores {
-        let has_updates = snapshot
-            .plugins
-            .iter()
-            .any(|p| p.update_available && p.dev.is_none());
-        segmented_bar_width(ui, &sort_items(locale, popular))
-            + if has_updates { 128.0 } else { 0.0 }
+        sort_w + if update_w > 0.0 { update_w + 8.0 } else { 0.0 }
     } else {
         0.0
     };
@@ -1323,13 +1341,24 @@ pub(super) fn store_tab(
             segmented_bar(ui, palette, &sub_items, &mut page.store_sub);
         });
         ui.add_space(8.0);
+        let beside = sort_w + 8.0 + update_w <= ui.available_width();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             sort_switcher(ui, palette, locale, &mut page.plugin_sort, popular);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                update_all_button(ui, palette, locale, snapshot, out);
-            });
+            if beside {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    update_all_button(ui, palette, locale, snapshot, out);
+                });
+            }
         });
+        if !beside {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    update_all_button(ui, palette, locale, snapshot, out);
+                });
+            });
+        }
     }
     ui.add_space(16.0);
 
@@ -1386,7 +1415,7 @@ pub(super) fn store_tab(
                         plugin,
                         cached,
                         index.dates(&plugin.url),
-                        page.plugin_sort,
+                        sort,
                         now,
                         now_s,
                         &mut page.store_pending,
@@ -1411,10 +1440,6 @@ pub(super) fn store_tab(
     }
 
     page.view = Some(view);
-    if !page.store_pending.is_empty() {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(250));
-    }
     if let Some(cid) = open_creator_id {
         creators::open_creator(page, creators_idx, cid, None);
         ui.ctx().request_repaint();
@@ -1442,7 +1467,7 @@ pub(super) fn store_tab(
     }
 }
 
-fn reconcile_store_pending(
+pub(super) fn reconcile_store_pending(
     page: &mut PageState,
     snapshot: &LunaSnapshot,
     locale: Locale,
@@ -1467,8 +1492,7 @@ fn reconcile_store_pending(
             match &o.result {
                 Ok(name) => {
                     page.store_errors.remove(&norm);
-                    let msg = gettext(locale, "Loaded plugin {name}!").replace("{name}", name);
-                    out.push(Do::Toast(msg));
+                    out.push(Do::Toast(installed_message(snapshot, name, locale)));
                 }
                 Err(err) => {
                     page.store_errors.insert(norm, err.clone());
@@ -1532,7 +1556,9 @@ fn plugin_cell(
     let display_name = &cached.display_name;
     let info = installed_info(snapshot, view, plugin).filter(|_| plugin.installed);
     let update = info.is_some_and(|i| i.update_available);
-    let norm_url = crate::luna::normalize_plugin_url(&plugin.url);
+    // An installed plugin is updated from the address it was installed from,
+    // which the listing's need not be.
+    let norm_url = crate::luna::normalize_plugin_url(info.map_or(&plugin.url, |i| &i.url));
     let is_pending = store_pending.contains_key(&norm_url)
         || info
             .is_some_and(|i| matches!(i.status, PluginStatus::Installing | PluginStatus::Loading));
@@ -1649,11 +1675,13 @@ fn plugin_cell(
             ActionTone::Accent,
             None,
         );
-        if r.clicked() {
+        if r.clicked()
+            && let Some(info) = info
+        {
             action_clicked = true;
             store_pending.insert(norm_url.clone(), (seen_seq, now_s));
             store_errors.remove(&norm_url);
-            out.push(Do::Install(plugin.url.clone()));
+            out.push(Do::Update(info.url.clone()));
         }
     } else if let Some(info) = info {
         let more = overflow_btn(&mut f, palette, &format!("Actions for {raw_name}"));
@@ -2188,7 +2216,11 @@ fn store_cell(
         store.loading,
         !store.loading,
     ) {
-        out.push(Do::AddStore(store.url.clone()));
+        out.push(if dev {
+            Do::ReloadDevStore
+        } else {
+            Do::AddStore(store.url.clone())
+        });
     }
 
     // Title + optional DEV badge + plugin count pill.
@@ -2478,9 +2510,6 @@ pub(super) fn themes_tab(
     let Some(tview) = page.themes_view.take() else {
         return;
     };
-    if page.theme_sort == Sort::Popular && !tview.popular {
-        page.theme_sort = Sort::Updated;
-    }
 
     // When headless tests omit NativeThemesCtx, default from BuiltIn to Community
     // (or MyThemes if only installed themes exist and catalogue is empty).
@@ -2778,7 +2807,7 @@ pub(super) fn themes_tab(
                 &page.install,
                 native,
                 now,
-                page.theme_sort,
+                shown_sort(page.theme_sort, tview.popular),
                 "search-community",
                 anchors,
                 &mut open_creator_id,
@@ -2923,7 +2952,7 @@ pub(super) fn themes_tab(
                         &page.install,
                         native,
                         now,
-                        page.theme_sort,
+                        shown_sort(page.theme_sort, tview.popular),
                         "community",
                         anchors,
                         &mut open_creator_id,
@@ -3193,7 +3222,10 @@ fn native_theme_card(
         let mut acts: Vec<(Icon, &str)> = vec![(Icon::Pencil, "Customize theme")];
         if editable {
             acts.push((Icon::Download, "Export theme"));
-            if theme.source_url.is_some() {
+            // The plugin runtime fetches it. A "Save as new" copy keeps the
+            // address, and is the user's own.
+            let imported = theme.source_url.is_some() && theme.id.starts_with("luna:");
+            if imported && snapshot.is_some() {
                 acts.push((Icon::Refresh, "Reload theme"));
             }
             acts.push((Icon::Trash, "Delete theme"));
@@ -3210,22 +3242,7 @@ fn native_theme_card(
                         out.push(Do::ReloadTheme(url.clone()));
                     }
                 }
-                Icon::Trash => {
-                    let luna_url = theme.source_url.as_deref().and_then(|url| {
-                        let id = themes::identity(url);
-                        snapshot.and_then(|s| {
-                            s.themes
-                                .iter()
-                                .find(|th| themes::identity(&th.url) == id)
-                                .map(|th| th.url.clone())
-                        })
-                    });
-                    if let Some(url) = luna_url {
-                        out.push(Do::UninstallTheme(url));
-                    } else {
-                        out.push(Do::DeleteNativeTheme(theme.id.clone()));
-                    }
-                }
+                Icon::Trash => out.push(delete_theme_card(theme, snapshot)),
                 _ => {}
             }
         }
@@ -3359,6 +3376,29 @@ fn native_theme_card(
         }
     }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &theme.name));
+}
+
+/// What the trash button of a theme card asks for.
+fn delete_theme_card(theme: &NativeTheme, snapshot: Option<&LunaSnapshot>) -> Do {
+    // A "Save as new" copy keeps the address, and is deleted on its own.
+    let imported = theme.id.starts_with("luna:");
+    let luna_url = theme
+        .source_url
+        .as_deref()
+        .filter(|_| imported)
+        .and_then(|url| {
+            let id = themes::identity(url);
+            snapshot.and_then(|s| {
+                s.themes
+                    .iter()
+                    .find(|th| themes::identity(&th.url) == id)
+                    .map(|th| th.url.clone())
+            })
+        });
+    match luna_url {
+        Some(url) => Do::UninstallTheme(url),
+        None => Do::DeleteNativeTheme(theme.id.clone()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4038,7 +4078,7 @@ fn is_luna_theme_active(
     now: f64,
 ) -> bool {
     if let Some(nt) = native {
-        if let Some(imported) = nt.store.find_by_source_url(url) {
+        if let Some(imported) = nt.store.imported_by_source_url(url) {
             return nt.active_id == Some(imported.id.as_str());
         }
         return false;
@@ -4145,19 +4185,22 @@ pub(super) fn nav_bar(
         .unwrap_or_else(|| Stroke::new(1.0, palette.hairline()));
 
     let mut right_beside = false;
+    let full = ui.available_width();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
         ui.spacing_mut().item_spacing.y = 10.0;
 
         // Segmented pill track (ZERO bottom underlines).
-        Frame::new()
+        let track = Frame::new()
             .fill(track_fill)
             .stroke(track_stroke)
             .corner_radius(track_r)
             .inner_margin(Margin::same(3))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                // Tabs a narrow page has no room for go on a second line.
+                ui.set_max_width(full - 6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
                     for (choice, label) in [
                         (Tab::Plugins, t("Plugins")),
                         (Tab::Store, "Store".to_string()),
@@ -4289,12 +4332,13 @@ pub(super) fn nav_bar(
                 });
             });
 
+        let room = full - track.response.rect.width() - 12.0;
         let inline_min_w = if page.tab == Tab::Themes {
             390.0
         } else {
             280.0
         };
-        if searchable && ui.available_width() >= inline_min_w {
+        if searchable && room >= inline_min_w {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 nav_actions(ui, palette, page, out);
@@ -4306,25 +4350,37 @@ pub(super) fn nav_bar(
 
     if searchable && !right_beside {
         ui.add_space(10.0);
+        let action_reserve = if page.tab == Tab::Themes {
+            210.0
+        } else {
+            112.0
+        };
+        // Too narrow for both: the buttons go under the search field.
+        let beside = full - action_reserve >= 140.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let action_reserve = if page.tab == Tab::Themes {
-                210.0
+            let width = if beside {
+                ui.available_width() - action_reserve
             } else {
-                112.0
+                ui.available_width()
             };
-            page_search(
-                ui,
-                palette,
-                locale,
-                page,
-                (ui.available_width() - action_reserve).max(140.0),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                nav_actions(ui, palette, page, out);
-            });
+            page_search(ui, palette, locale, page, width);
+            if beside {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    nav_actions(ui, palette, page, out);
+                });
+            }
         });
+        if !beside {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    nav_actions(ui, palette, page, out);
+                });
+            });
+        }
     }
 }
 
@@ -4549,5 +4605,62 @@ mod key_tests {
             view_key(&snap, &with_plugin, "", Sort::Updated, now),
             s_base
         );
+    }
+}
+
+#[cfg(test)]
+mod theme_card_tests {
+    use super::*;
+
+    #[test]
+    fn the_trash_button_of_a_saved_copy_deletes_the_copy() {
+        let url = "https://example.com/ocean.css";
+        let snapshot = LunaSnapshot {
+            themes: vec![crate::luna::ThemeInfo {
+                url: url.into(),
+                ..Default::default()
+            }],
+            ..LunaSnapshot::default()
+        };
+        let mut theme = NativeTheme {
+            id: "user:ocean-copy".into(),
+            source_url: Some(url.into()),
+            ..NativeTheme::default()
+        };
+        assert_eq!(
+            delete_theme_card(&theme, Some(&snapshot)),
+            Do::DeleteNativeTheme("user:ocean-copy".into())
+        );
+        theme.id = "luna:ocean".into();
+        assert_eq!(
+            delete_theme_card(&theme, Some(&snapshot)),
+            Do::UninstallTheme(url.into())
+        );
+    }
+
+    #[test]
+    fn a_store_theme_is_not_applied_while_a_saved_copy_of_it_is() {
+        let url = "https://example.com/ocean.css";
+        let mut store = NativeThemeStore::default();
+        for id in ["user:ocean-copy", "luna:ocean"] {
+            store
+                .save(NativeTheme {
+                    id: id.into(),
+                    source_url: Some(url.into()),
+                    ..NativeTheme::default()
+                })
+                .unwrap();
+            let native = NativeThemesCtx {
+                store: &store,
+                active_id: Some(id),
+            };
+            let field = InstallField::default();
+            let tid = themes::identity(url);
+            assert_eq!(
+                is_luna_theme_active(Some(native), &field, &tid, url, false, 0.0),
+                id == "luna:ocean",
+                "{id}"
+            );
+        }
     }
 }

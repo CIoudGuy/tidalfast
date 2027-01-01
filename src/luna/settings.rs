@@ -112,6 +112,10 @@ pub enum SettingsNode {
         multiline: Option<bool>,
         #[serde(default)]
         placeholder: Option<String>,
+        /// The last [`FieldInput::Typed`] the plugin heard of: `value` is
+        /// what became of that one.
+        #[serde(default)]
+        heard: u64,
     },
     /// `LunaSelectSetting` with `LunaSelectItem` options.
     Select {
@@ -215,6 +219,7 @@ impl SettingsNode {
                 secure: n.secure,
                 multiline: n.multiline,
                 placeholder: n.placeholder,
+                heard: n.heard,
             };
         }
         if v.get("kind").and_then(Value::as_str) == Some("group") {
@@ -283,6 +288,8 @@ struct TextInput {
     multiline: Option<bool>,
     #[serde(default)]
     placeholder: Option<String>,
+    #[serde(default)]
+    heard: u64,
 }
 
 /// Input from the Plugins page for one settings node.
@@ -290,19 +297,56 @@ struct TextInput {
 pub enum SettingValue {
     Bool(bool),
     Number(f64),
+    /// A text field's new text, the field left with it.
     Text(String),
+    /// What the user does in a text field, as it goes.
+    Field(FieldInput),
     /// A select option's `value`.
     Json(Value),
     /// A button press.
     Click,
 }
 
+/// The user in a text field.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum FieldInput {
+    /// It has this text now; `edit` is the edit's number, which
+    /// [`SettingsNode::Text`] has as `heard` once the plugin knows.
+    Typed { text: String, edit: u64 },
+    /// A key it does not type with: `Enter`, `Escape`.
+    Key(String),
+    /// The user left it.
+    Left,
+}
+
 impl SettingValue {
+    /// The runtime need not hear `before`, which still waits for it, when
+    /// this comes after it: both say what the setting now is. A press and a
+    /// key count each time.
+    pub(crate) fn replaces(&self, before: &SettingValue) -> bool {
+        use FieldInput::Typed;
+        match (self, before) {
+            (SettingValue::Click, _) | (_, SettingValue::Click) => false,
+            (SettingValue::Field(new), SettingValue::Field(old)) => {
+                matches!((new, old), (Typed { .. }, Typed { .. }))
+            }
+            (SettingValue::Field(_), _) | (_, SettingValue::Field(_)) => false,
+            _ => true,
+        }
+    }
+
     pub(crate) fn to_json(&self) -> Value {
         match self {
             SettingValue::Bool(b) => Value::Bool(*b),
             SettingValue::Number(n) => serde_json::json!(n),
             SettingValue::Text(s) => Value::String(s.clone()),
+            SettingValue::Field(f) => match f {
+                FieldInput::Typed { text, edit } => {
+                    serde_json::json!({ "typed": text, "edit": edit })
+                }
+                FieldInput::Key(key) => serde_json::json!({ "key": key }),
+                FieldInput::Left => serde_json::json!({ "left": true }),
+            },
             SettingValue::Json(v) => v.clone(),
             SettingValue::Click => Value::Null,
         }

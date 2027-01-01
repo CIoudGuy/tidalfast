@@ -420,6 +420,27 @@ fn colour_words(shape: &mut egui::Shape, color: egui::Color32) {
     }
 }
 
+/// Whether `colour` could not be read on the box the app drew right under the
+/// words at `at` (an explicit badge's): a rule for every word of TIDAL's
+/// leaves those as they are.
+fn lost_on_own_box(
+    list: &egui::layers::PaintList,
+    at: usize,
+    words: Rect,
+    colour: egui::Color32,
+) -> bool {
+    // An icon may stand between the box and its words.
+    let under = (at.saturating_sub(2)..at)
+        .rev()
+        .filter_map(|i| list.all_entries().nth(i))
+        .find(|c| c.shape.visual_bounding_rect().contains_rect(words));
+    matches!(
+        under.map(|c| &c.shape),
+        Some(egui::Shape::Rect(r))
+            if r.brush.is_none() && r.fill.is_opaque() && super::contrast(colour, r.fill) < 2.0
+    )
+}
+
 /// `shape` is words and nothing else.
 fn words(shape: &egui::Shape) -> bool {
     match shape {
@@ -509,6 +530,71 @@ fn filter_color(c: &mut egui::Color32) {
         let a = (f32::from(a) * opacity).round().clamp(0.0, 255.0) as u8;
         *c = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
     });
+}
+
+/// A `filter` on drawn shapes: its colour functions and `opacity()`, then its
+/// drop shadows.
+pub(in crate::ui) struct ShapeFilter {
+    color: Option<crate::css_filter::ColorFilter>,
+    /// The same on a picture, whose own colours are not at hand: how much
+    /// of them is left where all it does is darken.
+    dim: Option<f32>,
+    opacity: f32,
+    shadows: Vec<super::super::theme_layout::BoxShadowLayer>,
+}
+
+impl ShapeFilter {
+    /// `None` for a filter that changes no colour (`none`, `blur(2px)`).
+    pub(in crate::ui) fn parse(value: &str, em: f32, viewport: [f32; 2]) -> Option<Self> {
+        let color = crate::css_filter::ColorFilter::parse(value);
+        let rows = color.as_ref().map_or(Vec::new(), |f| f.color_rows());
+        let darker = |m: &[f32; 12]| {
+            let k = m[0];
+            let only = [k, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0, k, 0.0];
+            (*m == only && k <= 1.0).then_some(k)
+        };
+        let vars = BTreeMap::new();
+        let shadows =
+            |args| super::super::theme_layout::box_shadows(Some(args), &vars, viewport, em);
+        let all = Self {
+            color: color.filter(|_| !rows.is_empty()),
+            dim: rows.iter().map(darker).product(),
+            opacity: filter_opacity(value),
+            shadows: crate::css_filter::drop_shadows(value)
+                .into_iter()
+                .flat_map(shadows)
+                .filter(|l| !l.inset)
+                .collect(),
+        };
+        let some = all.color.is_some() || all.opacity < 0.999 || !all.shadows.is_empty();
+        some.then_some(all)
+    }
+
+    /// `corners` are the box's, for the shadow of a picture filling it.
+    pub(in crate::ui) fn apply(&self, shape: &mut egui::Shape, corners: CornerRadius) {
+        self.recolour(shape);
+        if !self.shadows.is_empty() {
+            apply_drop_shadows(shape, &self.shadows, corners);
+        }
+    }
+
+    fn recolour(&self, shape: &mut egui::Shape) {
+        use egui::epaint::shape_transform::adjust_colors;
+        if let egui::Shape::Vec(all) = shape {
+            all.iter_mut().for_each(|s| self.recolour(s));
+        } else if picture(shape) {
+            let (dim, opacity) = (self.dim.unwrap_or(1.0), self.opacity);
+            adjust_colors(shape, move |c| {
+                let [r, g, b, a] = c.to_array();
+                let [r, g, b] = [r, g, b].map(|v| (f32::from(v) * dim).round() as u8);
+                *c = egui::Color32::from_rgba_premultiplied(r, g, b, a).gamma_multiply(opacity);
+            });
+        } else if self.color.is_some() || self.opacity < 0.999 {
+            FILTER.with(|f| *f.borrow_mut() = Some((self.color.clone(), self.opacity)));
+            adjust_colors(shape, filter_color);
+            FILTER.with(|f| *f.borrow_mut() = None);
+        }
+    }
 }
 
 fn transform_claimed(key: &str) -> bool {
@@ -1682,7 +1768,7 @@ struct RawFlushData {
 /// Paints the boxes themes give the elements no native part paints, at
 /// the end of the pass.
 pub(super) fn flush(ctx: &egui::Context) {
-    if !on() || crate::native_theme::is_active() {
+    if !on() {
         return;
     }
     let _timer = crate::luna::ui_stats::time_underlay_flush();
@@ -1690,6 +1776,7 @@ pub(super) fn flush(ctx: &egui::Context) {
     let input = with(|s| {
         let parts = std::mem::take(&mut s.underlay.parts);
         s.underlay.parts_seen.clear();
+        s.moved.clear();
         #[cfg(any(test, feature = "demo"))]
         s.underlay.painted.clear();
         let tree = s.underlay.now.clone();
@@ -2400,7 +2487,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                             quiet(|| super::color(key)).filter(|c| c.a() > 0 || !*clipped_text)
                         }
                     }?;
-                    Some((i, colour))
+                    (!lost_on_own_box(list, i, b, colour)).then_some((i, colour))
                 })
                 .collect();
             for (i, colour) in found {
@@ -2549,6 +2636,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             placed_map.insert((p.layer, p.idx), pi);
         }
         let has_masks = !plan.mask_layers.is_empty();
+        let mut moved = Vec::new();
         for (layer, movers) in &plan.mover_layers {
             let layer = *layer;
             use egui::emath::TSTransform;
@@ -2558,6 +2646,9 @@ pub(super) fn flush(ctx: &egui::Context) {
                     let t = quiet(|| super::box_transform(ctx, key, *r))?;
                     let boxed = TSTransform::from_translation(*margin) * t;
                     let t = TSTransform::from_translation(*shift) * t;
+                    if *node < drawn.real {
+                        moved.push((key.clone(), [t.translation.x, t.translation.y, t.scaling]));
+                    }
                     Some((*node, *around, t, boxed))
                 })
                 .collect();
@@ -2710,6 +2801,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 }
             });
         }
+        with(|s| s.moved = moved);
     }
     // Native anchor `mask-image` (`linear-gradient(...)` and
     // `radial-gradient(...)`), pre-parsed + pre-banded per `LayerId`.
@@ -4209,6 +4301,7 @@ mod theme_underlay_tests {
             rect: Some([100.0, 100.0, 42.0, 26.0]),
             scroll: None,
             value: None,
+            stand_in: false,
         };
         assert!(
             node_native_round(&switch, None),
@@ -4230,6 +4323,7 @@ mod theme_underlay_tests {
                     rect: Some([40.0, 40.0, 200.0, 200.0]),
                     scroll: None,
                     value: None,
+                    stand_in: false,
                 },
                 HostNode {
                     key: "cover-img".into(),
@@ -4240,6 +4334,7 @@ mod theme_underlay_tests {
                     rect: Some([40.0, 40.0, 200.0, 200.0]),
                     scroll: None,
                     value: None,
+                    stand_in: false,
                 },
                 HostNode {
                     key: "glare-div".into(),
@@ -4250,6 +4345,7 @@ mod theme_underlay_tests {
                     rect: Some([40.0, 40.0, 200.0, 200.0]),
                     scroll: None,
                     value: None,
+                    stand_in: false,
                 },
             ],
             ..HostTree::default()
@@ -4323,6 +4419,7 @@ mod theme_underlay_tests {
                 rect: None,
                 scroll: None,
                 value: None,
+                stand_in: false,
             };
             if let Some(crate::luna::tidal_pseudo::TidalPseudo::Box(own)) =
                 crate::luna::tidal_pseudo::of(&n, false)
@@ -4364,6 +4461,7 @@ mod theme_underlay_tests {
                 rect: Some([100.0, 50.0, 200.0, 40.0]),
                 scroll: None,
                 value: None,
+                stand_in: false,
             }],
             ..HostTree::default()
         });
@@ -4498,6 +4596,7 @@ mod theme_underlay_tests {
             rect: None,
             value: None,
             scroll: None,
+            stand_in: false,
         };
         assert!(node_native_round(
             &make("div", "css-75d7zy _fx_e9c441f"),
@@ -5042,7 +5141,7 @@ mod theme_underlay_tests {
     }
 
     #[test]
-    fn underlay_filter_skips_textured_picture_quads_and_flush_skips_when_native_active() {
+    fn underlay_filter_skips_textured_picture_quads_and_flush_paints_under_a_native_theme() {
         let host_rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 80.0));
         let tree = Arc::new(HostTree {
             nodes: vec![HostNode {
@@ -5112,7 +5211,8 @@ mod theme_underlay_tests {
             "textured picture quad must never be tinted by active CSS filter: {pic_tint:?}"
         );
 
-        // When a native theme is active, underlay::flush must be a no-op.
+        // Under a native theme every rule is a plugin's: a box no native part
+        // reads is painted as it is without one.
         let resolved = crate::native_theme::resolve(
             crate::native_theme::presets::by_id("builtin:amoled-midnight").unwrap(),
             true,
@@ -5133,9 +5233,15 @@ mod theme_underlay_tests {
         crate::native_theme::clear();
         super::super::test_overlay(None);
         super::super::test_clear_underlay();
-        assert!(
-            out_native.shapes.is_empty(),
-            "underlay::flush must not emit CSS boxes while native_theme is active"
+        let fill = super::super::test_colour_at(
+            &out_native.shapes,
+            host_rect.center(),
+            egui::Color32::BLACK,
+        );
+        assert_ne!(
+            fill,
+            egui::Color32::BLACK,
+            "a plugin's box must be painted while a native theme is active"
         );
     }
 }

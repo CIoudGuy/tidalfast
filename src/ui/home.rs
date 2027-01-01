@@ -348,6 +348,12 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                         tile_hover,
                         crate::motion::tidal::HOVER,
                     );
+                    let lit = crate::motion::progress(
+                        ui.ctx(),
+                        response.id.with("lit"),
+                        hovered,
+                        crate::motion::tidal::HOVER,
+                    );
                     let overlay = widgets::card_overlay(ui, &response, hovered);
                     let cover = Rect::from_min_size(
                         pos2(rect.left() + 8.0, rect.center().y - TILE_ART / 2.0),
@@ -388,7 +394,9 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                         if let Some(key) = &themed {
                             super::plugin_dom::claim_fill_of(key);
                         }
-                        ui.painter().rect_filled(rect, tile_corners, fill);
+                        if !super::theme_boxes::tile(ui, rect, tile_corners, lit) {
+                            ui.painter().rect_filled(rect, tile_corners, fill);
+                        }
                     }
                     if let Some(key) = &themed {
                         super::plugin_dom::paint_host_layers_rounded(
@@ -416,6 +424,11 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                         pos2(rect.right() - play_room, rect.bottom()),
                     );
                     let painter = ui.painter().with_clip_rect(text_rect);
+                    let palette = if themed_style.is_some() {
+                        palette
+                    } else {
+                        super::theme_boxes::tile_words(&palette)
+                    };
                     // Words a theme colours (white on the cotton candy tiles).
                     let themed_ink = themed
                         .as_deref()

@@ -6,7 +6,7 @@ Compatibility status of TidaLuna store plugins and catalogue themes running thro
 
 | Category | Live | Tests only | Permission | By design | External | Open | Total |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Store plugins | 78 | 9 | 9 | 6 | 1 | 3 | 106 |
+| Store plugins | 78 | 9 | 9 | 7 | 1 | 2 | 106 |
 | Catalogue themes | 51 | 0 | 0 | 0 | 0 | 0 | 51 |
 
 Store badges ("Not supported", "Partly supported", "Needs your permission") come from `COMPAT` in `src/luna/mod.rs` (checked by `luna::compat_label_tests`). `LastFM` is refused (`luna::UNSUPPORTED`) because it reads TIDAL's web-bundle Last.fm credentials; use Tidalfast's built-in Last.fm / ListenBrainz scrobbling under **Settings > General > Connect** instead.
@@ -131,13 +131,48 @@ Store badges ("Not supported", "Partly supported", "Needs your permission") come
 | SongDownloader ElVigilante | np3ir/songdownloader-store | Permission | FLAC downloader behind `SaveAudio` prompt |
 | DownloadManager | Kisakay/luna-plugins | Permission | FLAC downloader behind `SaveAudio` prompt |
 
+## Plugins in other stores
+
+The table covers the stores TidaLuna lists and six more. `LUNA_SWEEP_STORES=<file>` adds stores of your own choice to the sweep (`src/luna/sweep.rs`), one URL a line, to see how plugins do that nobody looked at before. In December 2026 that was 55 plugins in 35 stores: 43 load, run, show their settings, and unload without an error. The other 12:
+
+| Plugin | Store | What is in the way |
+| --- | --- | --- |
+| QoL, api | Shlould/luna-plugins | The store lists files that are gone (404) |
+| ImprovedSongDownloader | DanielRailean/luna-plugins | Imports Node's `fs/promises` in the part that runs in the page |
+| MediaKeysFixer | DefNotAPenguin/luna-plugins | Uses `globalShortcut` without importing it |
+| link-copy | paul-wtf/luna-plugins | Calls `contextMenu.addButton`, which current TidaLuna does not have |
+| @justdazza/queue-bridge | JustDazza/tidaluna | Needs its own server; puts a click event into its settings, which cannot be saved |
+| @zerotenfuras/song-request | ZeroTenFuras/Tidaluna-SongRequest | Needs Streamer.bot running |
+| TealFM scrobbler | xaiyadev/luna-plugins | Needs an account with the service |
+| Omniphony EX Audio Engine | Cxsmo-ai/Omniphony-EX-Audio-Engine-plugin-for-TIDAL-Luna | Needs the files of its own Windows program |
+| TidalEQ 1.4.1 | BaeHyolyn/TidalEqualizer | Needs `mpv` |
+| Song Downloader Deluxe | dizzoo-debug/dizzoo-tidaluna-plugins | Writes to a folder nobody picked in a dialog |
+| @stealth/audio-compressor | StealthClobber/tidaluna-audio-compressor | Needs a browser's audio element |
+
+Plugins that work on the sound through Web Audio (`AudioWorkletNode`, `createMediaElementSource`, `MediaRecorder`, `getUserMedia`) load and show their controls, but the player's sound does not pass through them.
+
 ## Themes
 
 All **51 catalogue themes** run live, including Catppuccin (Mocha, Macchiato, Frappe, Mocha Blue), Lunallena (default, macOS, visible sidebar), Cotton Candy + 14 colourways + adaptive variants, Cotton Candy Nights + 8 colourways, Cotton Candy Twilight (+ adaptive), Sugarcoat, Meteor Night, Tidal TUI, Tidal Light, Sunken Tidal, Giorgeous, Black Glow, Tidal Amoled, Tidalify, Rosé Pine, Synthwave '77, Abyss Neptune, TidalCustomTheme, Minimalist Black, and Blur.
 
-### TIDAL's own rules
+### How a theme's CSS is drawn
 
-`src/luna/js/tidal_cascade.js` and `src/luna/tidal_pseudo.rs` supply TIDAL's baseline CSS cascade defaults and module-class matching (`_name_hash`) so theme selectors compete with TIDAL's own specificity, border radii, shadows, and glass effects accurately.
+Tidalfast draws its own interface, so a theme's CSS is converted once, when it is installed or updated, into a native theme (`src/native_theme/importer/`). Its rules are matched against a copy of TIDAL's page in the browser's order: conditions (`@media`, `@supports`, `@container`) at a 1400x900 window, `!important`, layers, specificity, and inheritance. What the page would then look like is kept.
+
+- **Carried over:** the page's colours, gradients, dots and pictures; the sidebar, top bar, player bar, queue, menus, dialogs, and cards with their fill, blur, saturation, brightness, corners, and borders; the gradients of menus and of Home's tiles; a floating player bar and sidebar; the sidebar's entries with their fill, words, corners, glow, and the gap between them; the boxes a theme draws round the song list, the search field and the player bar's ends, and the line under each song; what sidebar entries, song rows, and cards look like under the pointer; text, title, Play button, progress, and scrollbar colours, and a tint over the played part of the player bar; the background of Now Playing; the picture behind album and playlist headers; the app's font, with the web fonts a theme brings.
+- **Left out:** animations and transitions, `transform` and masks, conic gradients, the gradients of cards and of the Play button (their mean colour is used), what buttons and tiles look like under the pointer, fonts of single parts (lyrics, headings), text a theme writes with `content`, and layout changes other than the floating bars and the sidebar's gaps. Conditions are not looked at again when the window changes size.
+- **Kept readable:** the sidebar, top bar, title bar, player bar, queue, menus, dialogs, and cards each have words of their own, in the theme's colour for them there: a light menu over a dark page has dark words. Words too close to the colour behind them are moved away from it until they can be read, and a menu of dark glass is made dense enough for its words to be read over a bright picture.
+- **Dialogs:** a dark theme that says nothing of TIDAL's dialogs leaves them in TIDAL's grey. One that makes them see-through without a blur gets the blur of TIDAL's own glass, so that the page does not run through their words.
+
+A theme converted by an older version of Tidalfast is converted again on start, unless it was edited in Customize. **Reload theme** on its card fetches the CSS again and converts what the author has changed; edits made in Customize are kept as a theme of their own.
+
+CSS that a plugin adds is not converted: it goes through the cascade below while the plugin runs. What it gives a bar, a panel, a menu, or the page takes the place of what the theme gives it there, and the theme's look is back once the plugin is off. A plugin that makes the page dark, or lays a dark sheet behind it, turns a light theme to its dark side; a theme without one keeps its shapes in TIDAL's colours. A colour that a plugin gives every word is left out where it cannot be read.
+
+### TIDAL's own rules and values
+
+`src/luna/js/tidal_cascade.js` and `src/luna/tidal_pseudo.rs` supply TIDAL's baseline CSS cascade defaults and module-class matching (`_name_hash`) so a plugin's selectors compete with TIDAL's own specificity, border radii, shadows, and glass effects accurately.
+
+`src/luna/tidal_tokens.json` holds the custom properties that TIDAL 2.49.0's style sheets set on `:root` and `[data-market-theme]` (`--sidebarWidth`, `--wave-color-*`, `--market-core-*`, ...), with a value for dark and one for light where they differ. A plugin's script reads them with `getComputedStyle`, its CSS is drawn with them, and a theme's `var()` is followed through them. In the light look and under a theme, the window's own colours take the place of the ones they stand for.
 
 ## Permissions a plugin asks for
 
@@ -157,7 +192,8 @@ Verified by `src/luna/harden_tests.rs`, `security_tests.rs`, and `permits_flow_t
 
 - **Identity and isolation:** host natives leave `globalThis` via `luna:lockdown.js` before plugin code runs; caller identity comes from live engine frames and internal WeakMaps. Plugins share one JS realm (as in TidaLuna) and cannot import each other's modules.
 - **Network and installs:** HTTPS only for remote installs/updates (plain HTTP on localhost for dev); redirects re-checked; TIDAL auth hosts blocked from plugin `fetch`; HTTP/1.1 client; servers bind `127.0.0.1` only.
-- **Quotas and caps:** 512 MiB JS heap cap, 128 MiB Wasm memory cap, CPU-time watchdog, 64 sockets/plugin, 16 MB per store, 256 MB data folder (canonicalized dialog picks, no symlinks out or Windows NTFS ADS), 512 MB download spool, 10,000 overlay elements, 4 MB CSS cap, GPU max-texture scaling.
+- **Quotas and caps:** 512 MiB JS heap cap, 128 MiB Wasm memory cap, CPU-time watchdog, 64 sockets/plugin, 16 MB per store, 256 MB data folder (canonicalized dialog picks, no symlinks out or Windows NTFS ADS), 512 MB download spool, 10,000 overlay elements nested up to 56 deep (what a box further in holds is drawn without that box), 4 MB CSS cap, GPU max-texture scaling.
+- **Turning off:** a plugin's elements, styles, listeners, timers, requests, and interceptors go with it. Work it started before and finishes later is swept as it ends, and its connections, servers, child processes, and workers are closed about 10 seconds later.
 - **Cleanup:** Uninstall deletes code, data folder, settings, stores, `localStorage` claims, and grants (keeping keys shared with other installed plugins). **Reset to defaults** clears settings/stores/grants while keeping the plugin and data folder.
 
 ## Upgrading Luna

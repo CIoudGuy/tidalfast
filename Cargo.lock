@@ -5440,12 +5440,13 @@ dependencies = [
 
 [[package]]
 name = "tidalfast"
-version = "1.6.0-beta.1"
+version = "1.6.0-beta.2"
 dependencies = [
  "alsa",
  "anyhow",
  "apple-native-keyring-store",
  "base64",
+ "brotli-decompressor",
  "bzip2",
  "clap",
  "cpal",
@@ -5454,6 +5455,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "encoding_rs",
  "fastframe-audio",
  "fastframe-desktop",
  "fastframe-emoji",
@@ -5472,7 +5474,6 @@ dependencies = [
  "fastframe-theme",
  "fastframe-tray",
  "fastframe-update",
- "flate2",
  "futures-util",
  "hmac 0.12.1",
  "image",
@@ -5524,6 +5525,7 @@ dependencies = [
  "wuff",
  "zbus",
  "zbus-secret-service-keyring-store",
+ "zlib-rs",
 ]
 
 [[package]]

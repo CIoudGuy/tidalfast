@@ -15,6 +15,10 @@
 use super::dom::{HostNode, HostTree, Rect};
 use std::collections::HashMap;
 
+#[path = "dom_menu.rs"]
+mod menu;
+pub use menu::{ContextMenu, MenuHeader, MenuItem, SubMenu, context_menu};
+
 /// Stable host keys.
 pub mod keys {
     pub const SHELL: &str = "shell";
@@ -636,6 +640,8 @@ pub mod keys {
     pub const CONTEXT_MENU_TITLE: &str = "contextmenu-header:title";
     pub const CONTEXT_MENU_SUBTITLE: &str = "contextmenu-header:subtitle";
     pub const CONTEXT_MENU_CLOSE: &str = "contextmenu-close";
+    /// The menu's rows, `ul[data-type=list-container__context-menu]`.
+    pub const CONTEXT_MENU_LIST: &str = "contextmenu-list";
 
     /// `sidebar:<data-test>`
     pub fn sidebar_item(test: &str) -> String {
@@ -1057,9 +1063,23 @@ pub mod keys {
     pub fn lyric(index: usize) -> String {
         format!("lyric:{index}")
     }
-    /// `contextmenu:<index>` (the `[data-type=contextmenu-item]` row).
+    /// `contextmenu:<index>` (the `[data-type=contextmenu-item]` row). Its
+    /// parts are `<row>:li` (the `li` round it), `<row>:a` (its button or
+    /// link) and `<row>:label`.
     pub fn menu_item(index: usize) -> String {
         format!("contextmenu:{index}")
+    }
+    /// `<row>.<index>`: a row of the submenu that `row` opens.
+    pub fn submenu_item(row: &str, index: usize) -> String {
+        format!("{row}.{index}")
+    }
+    /// The box of the submenu that `row` opens (`div._subMenuContainer_`).
+    pub fn submenu(row: &str) -> String {
+        format!("{row}:sub")
+    }
+    /// That submenu's rows, its `ul`.
+    pub fn submenu_list(row: &str) -> String {
+        format!("{row}:list")
     }
     /// `confirm-modal:button:<index>`
     pub fn settings_tab(index: usize) -> String {
@@ -1275,6 +1295,24 @@ const LITERAL_CLASSES: &[(&str, &str)] = &[
     ("titleText", "_titleText_51cccae"),
     ("trackContent", "_trackContent_7b758a9"),
     ("utilityButtons", "_utilityButtons_4d7aaf9"),
+    // The player bar's other parts, the header's search box and the shell:
+    // TIDAL 2.49 has one module of each name.
+    ("titleArtistStack", "_titleArtistStack_f04ea70"),
+    ("playerContent", "_playerContent_8ec26af"),
+    ("centerSection", "_centerSection_d198fed"),
+    ("playbackControls", "_playbackControls_991c4b2"),
+    ("scrubberRow", "_scrubberRow_ab735c5"),
+    ("scrubberTime", "_scrubberTime_f2b9e3c"),
+    ("scrubberTimeText", "_scrubberTimeText_5696619"),
+    ("scrubberBar", "_scrubberBar_471abcd"),
+    ("knob", "_knob_653f2fc"),
+    ("interactionLayer", "_interactionLayer_ca5d470"),
+    ("utilityContainer", "_utilityContainer_4b1f859"),
+    ("sliderContainer", "_sliderContainer_da74942"),
+    ("qualityBadgeContainer", "_qualityBadgeContainer_b9ec6fa"),
+    ("searchFieldWithPopover", "_searchFieldWithPopover_267e090"),
+    ("containerRow", "_containerRow_1fe391c"),
+    ("navigationItem", "_navigationItem_4e9deae"),
     ("nativeRange", "_nativeRange_7e12413"),
     ("title", "_title_a453dad"),
     ("icon", "_icon_77f3f89"),
@@ -2461,6 +2499,8 @@ pub trait NodeBuild: Sized {
     fn text(self, text: impl Into<String>) -> Self;
     fn at(self, rect: Option<Rect>) -> Self;
     fn value(self, value: impl Into<String>) -> Self;
+    /// See [`HostNode::stand_in`].
+    fn stand_in(self) -> Self;
     fn test(self, value: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         self.attr("data-test", value)
     }
@@ -2546,6 +2586,11 @@ impl NodeBuild for HostNode {
 
     fn value(mut self, value: impl Into<String>) -> Self {
         self.value = Some(value.into());
+        self
+    }
+
+    fn stand_in(mut self) -> Self {
+        self.stand_in = true;
         self
     }
 }
@@ -3773,27 +3818,6 @@ pub struct NowPlayingTab {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct MenuItem {
-    /// `data-test` of the item's link, TIDAL 2.46.0's (`track-radio`,
-    /// `add-to-queue`, ...); empty for a row TIDAL does not have.
-    pub action: String,
-    pub label: String,
-    pub disabled: bool,
-    pub rect: Option<Rect>,
-    /// An Add to playlist row: the playlist's uuid (no `data-test`; the link
-    /// carries `data-track--playlist-uuid`).
-    pub playlist: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ContextMenu {
-    pub rect: Option<Rect>,
-    /// The header over the rows (the item's picture, title and subtitle).
-    pub header: Option<MenuHeader>,
-    pub items: Vec<MenuItem>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConfirmModal {
     pub rect: Option<Rect>,
     pub title: String,
@@ -4157,13 +4181,15 @@ pub fn build(frame: &Frame) -> HostTree {
     let mut roles = el(keys::QUEUE_ROLES, Some(roles_parent), "div")
         .class("_playQueueItemsContainer_01c88fe")
         .test("playqueue");
+    let mut role_items =
+        el(keys::QUEUE_ROLE_ITEMS, Some(keys::QUEUE_ROLES), "div").class("_playQueueItems_84488b2");
     if frame.queue_panel.is_none() {
-        roles = roles.attr("aria-hidden", "true");
+        roles = roles.attr("aria-hidden", "true").stand_in();
+    } else {
+        role_items = role_items.stand_in();
     }
     out.push(roles);
-    out.push(
-        el(keys::QUEUE_ROLE_ITEMS, Some(keys::QUEUE_ROLES), "div").class("_playQueueItems_84488b2"),
-    );
+    out.push(role_items);
     out.push(
         el(keys::QUEUE_ROLE_TEXT, Some(keys::QUEUE_ROLE_ITEMS), "span")
             .class("_marketText_1lyag_1")
@@ -4314,6 +4340,8 @@ pub fn build(frame: &Frame) -> HostTree {
         reduced_motion: frame.reduced_motion,
         laid_out: 0,
         node_rects: frame.node_rects.clone(),
+        moved: Vec::new(),
+        menu: frame.context_menu.as_ref().map_or(0, |menu| menu.id),
     }
 }
 
@@ -4321,7 +4349,11 @@ pub fn build(frame: &Frame) -> HostTree {
 /// menu roles (no rect: they take their parent's).
 pub fn theme_roles(out: &mut Vec<HostNode>) {
     use keys::*;
-    out.push(el(THEME_ROLES, Some(MAIN_CONTENT), "div").attr("aria-hidden", "true"));
+    out.push(
+        el(THEME_ROLES, Some(MAIN_CONTENT), "div")
+            .attr("aria-hidden", "true")
+            .stand_in(),
+    );
     out.push(
         el(THEME_TEXT, Some(THEME_ROLES), "span")
             .class("wave-text-body-medium")
@@ -5350,7 +5382,11 @@ fn sidebar_with_quality(
     // (Tidal Light's `._marketText_1lyag_1 { color: var(--text-default) }`
     // makes the panel's words black), after the content so no structural
     // selector of the rows counts it.
-    out.push(el(SIDEBAR_ROLES, Some(SIDEBAR_NAV), "div").attr("aria-hidden", "true"));
+    out.push(
+        el(SIDEBAR_ROLES, Some(SIDEBAR_NAV), "div")
+            .attr("aria-hidden", "true")
+            .stand_in(),
+    );
     out.push(el(SIDEBAR_TEXT, Some(SIDEBAR_ROLES), "span").class("_marketText_1lyag_1"));
     out.push(
         el(SIDEBAR_SECONDARY, Some(SIDEBAR_ROLES), "span")
@@ -5833,9 +5869,10 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                     })
                     .at(Some(cover)),
             );
-            // An artist's picture is round by TIDAL's `_round_` class on
-            // it, which themes reach as `[class*="round"]` (Giorgeous) or
-            // beat with `!important` (Tidal TUI's square portraits).
+            // An artist's picture is round by TIDAL's `_rounded_` and
+            // `_round_` classes, which themes reach as `[class*="round"]`
+            // (Giorgeous) or beat with `!important` (Tidal TUI's square
+            // portraits). No other card's picture has them.
             let mut wrapper = el(
                 keys::card_cover_wrapper(i),
                 Some(&keys::card_cover(i)),
@@ -5843,9 +5880,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             )
             .modules(&["imageWrapper"]);
             if card.artist {
-                wrapper = wrapper.class("_round_5776dee");
-            } else {
-                wrapper = wrapper.class("_rounded_cc3b823");
+                wrapper = wrapper.class("_rounded_cc3b823 _round_5776dee");
             }
             out.push(wrapper.at(Some(cover)));
             // TIDAL 2.46.0's card picture is `img._image_145331a`, a mix's
@@ -9745,7 +9780,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     // Left: cover, title, artist, quality, favourite.
     out.push(
         el(TRACK_INFO, Some(PLAYER_CONTENT), "div")
-            .modules(&["trackInfo"])
+            .class("_trackInfo_739e710")
             .test("track-info")
             .attr("data-type", "mediaItem")
             .at(p.rect(P::TrackInfo)),
@@ -9848,7 +9883,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     );
     out.push(
         el(ARTIST_ROW, Some(TITLE_STACK), "div")
-            .modules(&["artistRow"])
+            .class("_artistRow_bd51a79")
             .at(p.rect(P::Artist)),
     );
     out.push(
@@ -9911,7 +9946,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     // draws dark on its light bar.
     out.push(
         el(ACTIONS, Some(TRACK_CONTENT), "div")
-            .modules(&["actions"])
+            .class("_actions_9d49a0b")
             .at(actions_rect),
     );
     // TIDAL 2.46.0's heart (captured): `button._button_c372e89.
@@ -10034,7 +10069,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     let titled = |node: HostNode, label: &'static str| node.attr("title", label);
     out.push(
         button(SHUFFLE, "shuffle", "Shuffle", square(p.rect(P::Shuffle)))
-            .modules(&["shuffleButton"])
+            .class("_shuffleButton_545c75a")
             .attr("role", "switch")
             .attr("aria-checked", p.shuffle.to_string())
             .attr("aria-pressed", p.shuffle.to_string()),
@@ -10110,7 +10145,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     };
     out.push(
         button(REPEAT, "repeat", repeat_label, square(p.rect(P::Repeat)))
-            .modules(&["repeatButton"])
+            .class("_repeatButton_729613e")
             .attr(
                 "data-type",
                 format!(
@@ -10178,6 +10213,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .modules(&["progressBarWrapper"])
             .id("progressBar")
             .test("progress-bar")
+            .attr("aria-label", "Progress bar")
             .attr("role", "slider")
             .attr("aria-valuemin", "0")
             .attr("aria-valuemax", format!("{}", p.duration.round() as u64))
@@ -10191,7 +10227,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     out.push(
         el(PROGRESS_WRAPPER, Some(PROGRESS_BAR), "div")
             .class("_fillingBlock_4ec6ec0")
-            .modules(&["wrapper"])
+            .class("_wrapper_0453bd0")
             .at(rail),
     );
     out.push(el(PROGRESS_KNOB, Some(PROGRESS_WRAPPER), "div").modules(&["knob"]));
@@ -11147,62 +11183,6 @@ fn queue_heading(out: &mut Vec<HostNode>, h: &QueueHeading, slot: &str) {
     }
 }
 
-/// A context menu's header as drawn: its box, the picture's, and the title
-/// and subtitle with their lines' boxes.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MenuHeader {
-    pub rect: Option<Rect>,
-    pub image: Option<Rect>,
-    pub title: String,
-    pub title_rect: Option<Rect>,
-    pub subtitle: String,
-    pub subtitle_rect: Option<Rect>,
-}
-
-/// TIDAL 2.47.0's menu header (captured): `div._header_2f58a49 >
-/// img[data-test=context-menu-album-image]._image_fc5372d._image_145331a,
-/// div._titleGroup_208d294 > div[data-test=contextmenu-title]._title_2bc5e10,
-/// div[data-test=contextmenu-subtitle]._subTitle_193bdcb`.
-fn context_menu_header(out: &mut Vec<HostNode>, header: &MenuHeader) {
-    use keys::*;
-    out.push(
-        el(CONTEXT_MENU_HEADER, Some(CONTEXT_MENU), "div")
-            .class("_header_2f58a49")
-            .at(header.rect),
-    );
-    out.push(
-        el(CONTEXT_MENU_IMAGE, Some(CONTEXT_MENU_HEADER), "img")
-            .class("_image_fc5372d _image_145331a")
-            .test("context-menu-album-image")
-            .at(header.image),
-    );
-    let group = match (header.title_rect, header.subtitle_rect) {
-        (Some(a), Some(b)) => Some(union(a, b)),
-        (a, b) => a.or(b),
-    };
-    out.push(
-        el(CONTEXT_MENU_TITLES, Some(CONTEXT_MENU_HEADER), "div")
-            .class("_titleGroup_208d294")
-            .at(group),
-    );
-    out.push(
-        el(CONTEXT_MENU_TITLE, Some(CONTEXT_MENU_TITLES), "div")
-            .class("_title_2bc5e10")
-            .test("contextmenu-title")
-            .text(header.title.clone())
-            .at(header.title_rect),
-    );
-    if !header.subtitle.is_empty() {
-        out.push(
-            el(CONTEXT_MENU_SUBTITLE, Some(CONTEXT_MENU_TITLES), "div")
-                .class("_subTitle_193bdcb")
-                .test("contextmenu-subtitle")
-                .text(header.subtitle.clone())
-                .at(header.subtitle_rect),
-        );
-    }
-}
-
 /// An SVG or span glyph centered inside a button rect, strictly smaller than
 /// the button so child styling never occludes 100% of the parent button.
 fn centered_icon_rect(btn: Option<[f32; 4]>, size: f32) -> Option<[f32; 4]> {
@@ -11210,80 +11190,6 @@ fn centered_icon_rect(btn: Option<[f32; 4]>, size: f32) -> Option<[f32; 4]> {
     let gw = if w > size { size } else { (w - 2.0).max(0.0) };
     let gh = if h > size { size } else { (h - 2.0).max(0.0) };
     Some([x + (w - gw) * 0.5, y + (h - gh) * 0.5, gw, gh])
-}
-
-/// `[data-test=contextmenu]` with `[data-type=contextmenu-item]` rows.
-pub fn context_menu(out: &mut Vec<HostNode>, menu: &ContextMenu) {
-    out.push(
-        el(keys::CONTEXT_MENU_BOX, None, "div")
-            .class("_container_d3060bb")
-            .class("_visible_4bed23e")
-            .at(menu.rect),
-    );
-    out.push(
-        el(keys::CONTEXT_MENU, Some(keys::CONTEXT_MENU_BOX), "div")
-            .modules(&["contextMenu"])
-            .test("contextmenu")
-            .attr("data-type", "list-container__context-menu")
-            .attr("role", "menu")
-            .at(menu.rect),
-    );
-    if let Some(header) = &menu.header {
-        context_menu_header(out, header);
-    }
-    for (i, item) in menu.items.iter().enumerate() {
-        let row = keys::menu_item(i);
-        let mut node = el(row.clone(), Some(keys::CONTEXT_MENU), "div")
-            .modules(&["actionItem"])
-            .attr("data-type", "contextmenu-item")
-            .attr("role", "menuitem")
-            .at(item.rect);
-        if item.disabled {
-            node = node
-                .modules(&["actionItemDisabled"])
-                .attr("aria-disabled", "true");
-        }
-        out.push(node);
-        // TIDAL 2.46.0's entries are `button._actionText_d77b98b`, except
-        // the ones that open a page, links (`a._actionTextLink_faf5191.
-        // _actionText_d77b98b._link_6a45a19[data-test=track-radio]`):
-        // a theme's rules for `button` or `a` reach them as in TIDAL.
-        let opens_page = item.playlist.is_none() && item.action == "track-radio";
-        let mut link = if opens_page {
-            el(format!("{row}:a"), Some(&row), "a")
-                .class("_actionTextLink_faf5191")
-                .class("_actionText_d77b98b")
-                .class("_link_6a45a19")
-        } else {
-            el(format!("{row}:a"), Some(&row), "button")
-                .class("_actionText_d77b98b")
-                .attr("type", "button")
-        }
-        .at(item.rect);
-        link = match &item.playlist {
-            Some(uuid) => link
-                .attr("data-track--playlist-uuid", uuid.clone())
-                .attr("data-tracktype--playlist-uuid", "string"),
-            None if item.action.is_empty() => link,
-            None => link.test(item.action.clone()),
-        };
-        if item.disabled {
-            link = link.modules(&["disabled"]);
-        }
-        out.push(link);
-        out.push(
-            el(format!("{row}:label"), Some(&format!("{row}:a")), "span")
-                .modules(&["actionTextInner"])
-                .text(item.label.clone())
-                .at(item.rect),
-        );
-    }
-    out.push(
-        el(keys::CONTEXT_MENU_CLOSE, Some(keys::CONTEXT_MENU), "button")
-            .test("context-menu-close-button")
-            .attr("type", "button")
-            .attr("aria-label", "Close"),
-    );
 }
 
 /// `[data-test=confirm-modal]` (or general `ReactModal__Content` dialog)
@@ -11468,12 +11374,12 @@ pub fn sample_frame() -> Frame {
         queue_rows: Vec::new(),
         context_menu: Some(ContextMenu {
             rect: r(400.0, 300.0, 220.0, 120.0),
-            header: None,
             items: vec![MenuItem {
                 action: "track-radio".into(),
                 label: "Go to track radio".into(),
                 ..MenuItem::default()
             }],
+            ..ContextMenu::default()
         }),
         modal: None,
         main_scroll: Some([0.0, 1600.0]),
@@ -11497,6 +11403,25 @@ mod tests {
             .iter()
             .find(|n| n.key == key)
             .unwrap_or_else(|| panic!("no node {key}"))
+    }
+
+    /// A theme's rules name TIDAL 2.49's own classes, hash and all.
+    #[test]
+    fn the_header_and_the_player_bar_carry_tidals_own_classes() {
+        let tree = build(&sample_frame());
+        for (key, class) in [
+            (keys::SEARCH, "_searchFieldWithPopover_267e090"),
+            (keys::PLAYER_CONTENT, "_playerContent_8ec26af"),
+            (keys::CENTER_SECTION, "_centerSection_d198fed"),
+            (keys::TRACK_INFO, "_trackInfo_739e710"),
+            (keys::SHUFFLE, "_shuffleButton_545c75a"),
+            (keys::REPEAT, "_repeatButton_729613e"),
+        ] {
+            let node = find(&tree, key);
+            let own = node.attrs.iter().find(|(name, _)| name == "class");
+            let own = own.map_or("", |(_, value)| value);
+            assert!(own.split(' ').any(|c| c == class), "{key}: {own}");
+        }
     }
 
     /// Home's shortcut tiles as TIDAL 2.46.0 has them: an artist's name in

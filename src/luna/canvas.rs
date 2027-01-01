@@ -599,7 +599,9 @@ impl State {
 
     /// Whether wxh more pixels fit the budget (replacing except's).
     fn fits(&self, w: u32, h: u32, except: Option<u64>) -> bool {
-        self.held(except) + u64::from(w) * u64::from(h) * 4 <= MEMORY_BUDGET
+        // Any size may be asked for: 2^31 each way is 2^64 bytes.
+        let bytes = (u64::from(w) * u64::from(h)).saturating_mul(4);
+        self.held(except).saturating_add(bytes) <= MEMORY_BUDGET
     }
 }
 
@@ -2310,7 +2312,7 @@ fn is_stateless_gl_redraw(prev: &GlFrame, next: &GlFrame) -> bool {
 /// for the context's `getError` (`0` when all were fine and the frame changed,
 /// `-1` when all were fine and the frame was identical to the previous one).
 fn gl_publish<'js>(ctx: Ctx<'js>, id: f64, w: f64, h: f64, cmds: String) -> rquickjs::Result<i32> {
-    let mut cmds: Vec<GlCmd> = serde_json::from_str(&cmds).map_err(|e| throw(&ctx, e))?;
+    let mut cmds: Vec<GlCmd> = super::text::from_script(&cmds).map_err(|e| throw(&ctx, e))?;
     let mut error = 0u32;
     cmds.retain(|c| match cmd_error(c) {
         Some(e) => {
@@ -2872,6 +2874,17 @@ mod tests {
             shutdown();
             assert!(gl_texture(9_000_000_123, |t| t.is_none()));
             assert!(gl_buffer(9_000_000_124).is_none());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_canvas_of_any_size_is_at_most_too_large() {
+        std::thread::spawn(|| {
+            let side = f64::from(1u32 << 31);
+            let id = create(side, side) as u64;
+            with(|s| assert!(s.surfaces[&id].pix.is_none()));
         })
         .join()
         .unwrap();

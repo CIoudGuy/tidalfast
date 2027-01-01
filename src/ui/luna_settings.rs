@@ -515,7 +515,8 @@ pub(crate) enum NumberDraft {
 
 pub(crate) fn clamp_number(n: f64, min: Option<f64>, max: Option<f64>) -> f64 {
     match (min, max) {
-        (Some(lo), Some(hi)) => n.clamp(lo, hi),
+        // `min={1} max={list.length}` of an empty list: `clamp` would panic.
+        (Some(lo), Some(hi)) => n.min(hi).max(lo),
         (Some(lo), None) => n.max(lo),
         (None, Some(hi)) => n.min(hi),
         (None, None) => n,
@@ -712,8 +713,9 @@ fn line_rect(ui: &Ui, field: Rect) -> Rect {
 /// What [`text_field`] shows inside its border.
 pub(crate) enum FieldLabel<'a> {
     /// `TextField`'s `label`: inside while empty and unfocused, else shrunk
-    /// to 75 % on the top border in a notch.
-    Floating(&'a str),
+    /// to 75 % on the top border in a notch, with the `placeholder` inside
+    /// while empty.
+    Floating(&'a str, &'a str),
     /// `OutlinedInput`'s `placeholder`: muted while empty.
     Placeholder(&'a str),
 }
@@ -746,6 +748,8 @@ pub(crate) fn text_field(
         line_rect(ui, field),
         egui::TextEdit::singleline(text)
             .id(id)
+            // Enter is the plugin's to hear; the user stays in the field.
+            .return_key(None)
             .password(secure && !show)
             .frame(egui::Frame::NONE)
             .font(font(ui.ctx(), REM))
@@ -781,8 +785,9 @@ pub(crate) fn text_field(
     let focused = edit.has_focus();
     let empty = text.is_empty();
     let mut notch = None;
+    let mut hint = "";
     match label {
-        FieldLabel::Floating(l) if !l.is_empty() => {
+        FieldLabel::Floating(l, p) if !l.is_empty() => {
             let colour = if focused { mui.accent } else { mui.secondary };
             if empty && !focused {
                 let face = font(ui.ctx(), REM);
@@ -808,22 +813,22 @@ pub(crate) fn text_field(
                 let at = pos2(rect.left() + 14.0, rect.top() - galley.size().y / 2.0);
                 ui.painter().galley(at, galley, colour);
                 notch = Some((rect.left() + 9.0, rect.left() + 14.0 + w + 5.0));
+                hint = p;
             }
         }
-        FieldLabel::Placeholder(p) if empty && !p.is_empty() => {
-            let face = font(ui.ctx(), REM);
-            let colour = mui.text.gamma_multiply(0.42);
-            let galley = ui.fonts_mut(|f| {
-                let mut job = egui::text::LayoutJob::simple_singleline(p.to_owned(), face, colour);
-                job.wrap = egui::text::TextWrapping::truncate_at_width(
-                    (right - rect.left() - 14.0).max(1.0),
-                );
-                f.layout_job(job)
-            });
-            let at = pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0);
-            ui.painter().galley(at, galley, colour);
-        }
-        _ => {}
+        FieldLabel::Floating(_, p) | FieldLabel::Placeholder(p) => hint = p,
+    }
+    if empty && !hint.is_empty() {
+        let face = font(ui.ctx(), REM);
+        let colour = mui.text.gamma_multiply(0.42);
+        let galley = ui.fonts_mut(|f| {
+            let mut job = egui::text::LayoutJob::simple_singleline(hint.to_owned(), face, colour);
+            job.wrap =
+                egui::text::TextWrapping::truncate_at_width((right - rect.left() - 14.0).max(1.0));
+            f.layout_job(job)
+        });
+        let at = pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0);
+        ui.painter().galley(at, galley, colour);
     }
     outline(
         ui,
@@ -1372,6 +1377,12 @@ mod tests {
         assert_eq!(
             step_number(1.0, -1.0, Some(1.0), Some(11.0), Some(5.0)),
             None
+        );
+        // `min={1} max={list.length}` while the list is empty.
+        assert_eq!(step_number(1.0, 1.0, Some(1.0), Some(0.0), None), None);
+        assert_eq!(
+            commit_number_draft("5", 3.0, Some(1.0), Some(0.0)),
+            Some(1.0)
         );
     }
 

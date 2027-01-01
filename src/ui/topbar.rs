@@ -172,6 +172,8 @@ fn badge(
     response
 }
 
+const TOPBAR: crate::native_theme::RegionKind = crate::native_theme::RegionKind::Topbar;
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<super::theme_layout::HeaderTab> {
     let width = ui.available_width();
     // A collapsed sidebar stays as the icon rail, so the window's left
@@ -220,11 +222,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<super::theme_layout::Hea
     // over it, and the page keeps the header's room.
     // A page a theme lays under the header (Tidalify's) is drawn after
     // the header: the header goes over it, as when it is moved.
-    let native = crate::native_theme::active();
-    let native_glass = native.as_deref().is_some_and(|nt| {
-        nt.region(crate::native_theme::RegionKind::Topbar)
-            .has_glass()
-    });
+    let native = super::plugin_dom::native_shell(crate::native_theme::RegionKind::Topbar);
+    let native_glass = native.as_ref().is_some_and(|nt| nt.region.has_glass());
     let flow = if native.is_some() {
         None
     } else {
@@ -240,7 +239,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<super::theme_layout::Hea
                 .max_rect(bar)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        bar_contents(app, &mut child, width, &window_controls, None);
+        super::on_region::show(app, &mut child, TOPBAR, |app, ui| {
+            bar_contents(app, ui, width, &window_controls, None);
+        });
     } else {
         let moved = bar.translate(vec2(0.0, shift));
         let mut clip = ui.clip_rect();
@@ -262,7 +263,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<super::theme_layout::Hea
                         .max_rect(moved)
                         .layout(Layout::left_to_right(Align::Center)),
                 );
-                bar_contents(app, &mut child, width, &window_controls, None);
+                super::on_region::show(app, &mut child, TOPBAR, |app, ui| {
+                    bar_contents(app, ui, width, &window_controls, None);
+                });
             });
     }
     ui.advance_cursor_after_rect(bar);
@@ -294,23 +297,28 @@ fn bar_contents(
         f.shell.header = super::plugin_dom::rect(header.unwrap_or(ui.max_rect()));
     });
     if header.is_none() {
-        if let Some(nt) = crate::native_theme::active() {
+        if let Some(nt) = super::plugin_dom::native_shell(crate::native_theme::RegionKind::Topbar) {
             let boxed = header_box(ui.max_rect());
-            let painted = crate::native_theme::paint::paint_region_bg(
+            let painted = crate::native_theme::paint::paint_region(
                 ui,
                 boxed,
                 CornerRadius::ZERO,
                 crate::native_theme::RegionKind::Topbar,
-                &nt,
+                &nt.region,
+                nt.edge,
             );
-            let reg = nt.region(crate::native_theme::RegionKind::Topbar);
-            if !painted
-                && (reg.has_fill || reg.has_glass())
-                && let Some(stroke) = crate::native_theme::paint::region_stroke(&nt)
-            {
+            // A line the theme gives this bar is there without a fill too.
+            let own_line = crate::native_theme::active()
+                .and_then(|t| t.edges)
+                .is_some_and(|e| e.topbar.is_some());
+            if !painted && own_line {
+                nt.edge.paint(ui.painter(), boxed, CornerRadius::ZERO);
+            } else if !painted && nt.region.has_glass() {
+                let stroke = nt.edge.stroke(egui::Stroke::NONE);
                 ui.painter()
                     .hline(boxed.x_range(), boxed.bottom() - stroke.width * 0.5, stroke);
             }
+            super::plugin_dom::paint_over_native(ui, keys::HEADER, boxed, CornerRadius::ZERO);
         } else {
             // `#mainHeader` as a theme draws it over the page's top: its own
             // background (Giorgeous' dark glass band, TidalCustomTheme's pink,
@@ -935,13 +943,10 @@ fn account_button(app: &mut App, ui: &mut egui::Ui) {
                 Some(app.backend.art()),
             );
         } else {
-            let chip_fill = if palette.dark {
-                egui::Color32::from_rgb(0x1E, 0x1E, 0x1E)
-            } else {
-                palette.surface_active
-            };
+            // The back and forward arrows' chip, as TIDAL gives both.
+            let chip = super::plugin_dom::frosted_chip(&palette);
             ui.painter()
-                .circle_filled(rect.center(), AVATAR_SIZE / 2.0, chip_fill);
+                .circle_filled(rect.center(), AVATAR_SIZE / 2.0, chip);
             super::plugin_dom::paint_themed_icon(
                 ui,
                 keys::PROFILE,
@@ -992,7 +997,7 @@ fn menu_link(app: &mut App, ui: &mut egui::Ui, label: &str, url: &str) {
 /// Settings, My Activity, TidaLuna plugins (when Luna is on), Help and Legal
 /// submenus, and red Log out.
 fn account_menu(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
+    let palette = super::widgets::menu_palette(&app.palette);
     let locale = app.locale;
     ui.set_width(232.0);
     // Its rows follow one another, 42 apart.
@@ -1314,7 +1319,7 @@ mod topbar_fit_tests {
             .filter_map(|s| match &s.shape {
                 egui::Shape::Circle(c)
                     if (c.radius - AVATAR_SIZE / 2.0).abs() < 0.5
-                        && c.fill != app.palette.surface_active
+                        && c.fill != super::super::plugin_dom::frosted_chip(&app.palette)
                         && c.fill.a() > 0 =>
                 {
                     Some(c.fill)

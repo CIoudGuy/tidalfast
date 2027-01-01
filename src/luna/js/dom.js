@@ -10,13 +10,37 @@
 (() => {
 	const g = globalThis;
 	const L = g.__lunaInternal;
-	const D = (L.dom = {});
+	const D = (L.dom = { __proto__: null });
 	const flagged = new Set();
+	// While the shims draw elements that are on no page (a settings panel's),
+	// only what a plugin's own code does then counts as using the page, and
+	// not what it does with the panel's elements.
+	let offPage = 0;
+	D.offPage = (fn) => {
+		offPage++;
+		try {
+			return fn();
+		} finally {
+			offPage--;
+		}
+	};
+	// The element a settings panel is drawn into.
+	D.panelRoot = () => {
+		const el = D.offPage(() => g.document.createElement("div"));
+		el._panel = true;
+		return el;
+	};
+	const inPanel = (node) => {
+		while (node?.parentNode || node?.host instanceof Element) node = node.parentNode ?? node.host;
+		return node?._panel === true;
+	};
 	// Flags the plugin changing the document (once); returns it.
-	const touch = () => {
+	const touch = (node) => {
 		if (reconciling) return undefined;
-		const plugin = L.currentPlugin();
-		if (plugin === undefined || flagged.has(plugin)) return plugin;
+		const plugin = offPage > 0 ? L.pluginFromStack() : L.currentPlugin();
+		if (plugin === undefined) return undefined;
+		L.lateWork?.(plugin);
+		if (flagged.has(plugin) || inPanel(node)) return plugin;
 		flagged.add(plugin);
 		try {
 			L.callOp("plugin.uses_dom", { plugin });
@@ -39,6 +63,14 @@
 	D.bumpDomGen = () => {
 		domGen++;
 	};
+	// A live collection reads its elements again after any change of the tree
+	// or of an attribute (js/collections.js).
+	const liveList = (read, target) => L.lists.live(read, () => nonStyleTreeVer, target);
+	D.liveList = liveList;
+	// One that asks for no attribute reads them again only when nodes came or
+	// went: a loop over an element's 2,000 `children` that sets a class on
+	// each read all of them 2,000 times.
+	const nodesList = (read) => L.lists.live(read, () => nodesVer);
 	const hostIds = new Set(["wimp"]);
 	const hostClasses = new Set();
 	let hostVocabVer = 0;
@@ -64,16 +96,7 @@
 		}
 	};
 	const isHostTracked = (el) => !!el && (el._hostKey !== undefined || el === html || el === body || el === wimp);
-	const runAs = (plugin, fn) => {
-		if (plugin === undefined) return fn();
-		const prev = L.running;
-		L.running = plugin;
-		try {
-			return fn();
-		} finally {
-			L.running = prev;
-		}
-	};
+	const { ownerOf, runAs, setOwner } = L;
 	const pushStackEntry = (stack, plugin, val) => {
 		const i = stack.findIndex((e) => e.plugin === plugin);
 		if (i >= 0) stack.splice(i, 1);
@@ -133,6 +156,16 @@
 		if (reconciling || el._hostKey === undefined || by === undefined) return;
 		const arr = (el._removedBy ??= []);
 		if (!arr.includes(by)) arr.push(by);
+		if (MENU_PARTS.has(el._hostKey)) Promise.resolve().then(() => el._pluginRemoved && closeMenu());
+	};
+	// The open context menu closes when a plugin takes it out of the
+	// document (waveform-seekbar's rows do it on a click) as when its close
+	// button is clicked.
+	const MENU_PARTS = new Set(["contextmenu-box", "contextmenu", "contextmenu-list"]);
+	const closeMenu = () => {
+		try {
+			L.reduxStore?.dispatch({ type: "contextMenu/CLOSE" });
+		} catch {}
 	};
 	const noteHostMoved = (el, parent, by) => {
 		if (reconciling || el._hostKey === undefined || by === undefined) return;
@@ -200,6 +233,7 @@
 	// querySelector caches.
 	let treeVer = 0;
 	let nonStyleTreeVer = 0;
+	let nodesVer = 0;
 	// Bumped by anything a frame changes (see animation frames).
 	let frameWork = 0;
 	// What has to go out next is more than `stylePatch` below: the whole
@@ -563,6 +597,15 @@
 	// elements before using any cascade (`loseHover` / `loseActive`).
 	let hoverLost = null;
 	let activeLost = null;
+	// What held that element as it went: the pointer is still in there, so
+	// the next one it comes over (a row made anew) is all it enters.
+	let hoverHeld = null;
+	const holdHover = (c) => {
+		const at = hoverHeld ?? hovered;
+		if (!at || !c.isConnected || !flatContains(c, at)) return;
+		const p = parentForEvents(c);
+		hoverHeld = p instanceof ShadowRoot ? p.host : p;
+	};
 	const unhover = (c) => {
 		if (!hovered || !(c instanceof Element) || !c.isConnected || !(c === hovered || flatContains(c, hovered))) return;
 		hoverLost ??= new Set();
@@ -745,18 +788,26 @@
 			}
 		};
 
+	// What a listener calls, and as which plugin. The lists are on the node,
+	// where every plugin reaches them: what one writes over there must not
+	// run as another.
+	const calls = L.notes();
+	const listener = (l) => {
+		calls.set(l, { cb: l.cb, plugin: l.plugin });
+		return l;
+	};
 	// Listener storage shared by nodes and the window.
 	class Target extends g.EventTarget {
 		addEventListener(type, cb, opts) {
 			const domish = this instanceof Node || this === winTarget;
-			if (domish) touch();
+			if (domish) touch(this);
 			if (!cb) return;
 			const capture = typeof opts === "boolean" ? opts : !!opts?.capture;
 			const ls = (this._ls ??= new Map());
 			let arr = ls.get(type);
 			if (!arr) ls.set(type, (arr = []));
 			if (arr.some((l) => l.cb === cb && l.capture === capture)) return;
-			const l = { cb, capture, once: typeof opts === "object" && !!opts?.once, passive: typeof opts === "object" && !!opts?.passive, plugin: L.currentPlugin() };
+			const l = listener({ __proto__: null, cb, capture, once: typeof opts === "object" && !!opts?.once, passive: typeof opts === "object" && !!opts?.passive, plugin: L.currentPlugin() });
 			arr.push(l);
 			const signal = typeof opts === "object" ? opts?.signal : null;
 			if (signal) {
@@ -785,6 +836,14 @@
 		bumpHost();
 		contentDirty();
 	};
+	// A listener of the runtime's own (React's at its roots), which hears
+	// what reaches the node but asks the page for nothing: it makes no
+	// element clickable, and no event is sent for it.
+	const listenQuietly = (node, type, cb, capture, plugin) => {
+		const ls = (node._ls ??= new Map());
+		if (!ls.has(type)) ls.set(type, []);
+		ls.get(type).push(listener({ __proto__: null, cb, capture, once: false, passive: false, plugin, quiet: true }));
+	};
 	const winTarget = new Target();
 	// A node a slot shows goes on to the slot (then its tree, then the host).
 	const parentForEvents = (n) => (n.parentNode?._shadow ? (assignedSlotOf(n) ?? n.parentNode) : n.parentNode) ?? (n === g.document ? winTarget : n instanceof ShadowRoot ? n.host : null);
@@ -805,11 +864,12 @@
 			for (const l of [...arr]) {
 				if ((phase === 1 || only === "capture") && !l.capture) continue;
 				if ((phase === 3 || only === "bubble") && l.capture) continue;
-				if (l.removed) continue;
+				const call = calls.of(l);
+				if (l.removed || call === undefined) continue;
 				if (l.once) node.removeEventListener(ev.type, l.cb, { capture: l.capture });
 				ev._inPassive = l.passive;
 				try {
-					runAs(l.plugin, () => (typeof l.cb === "function" ? l.cb.call(self, ev) : l.cb.handleEvent(ev)));
+					runAs(call.plugin, () => (typeof call.cb === "function" ? call.cb.call(self, ev) : call.cb.handleEvent(ev)));
 				} catch (err) {
 					L.reportError(err);
 				}
@@ -835,7 +895,7 @@
 			path.push(n);
 			if (n instanceof ShadowRoot && !ev.composed) break;
 			const p = parentForEvents(n);
-			if (rel && n instanceof ShadowRoot && p === n.host && retarget(rel, p) === p) break;
+			if (rel && n instanceof ShadowRoot && p === n.host && retarget(rel, p) === p && retarget(own, p) === p) break;
 			n = p;
 		}
 		ev.target = own;
@@ -849,12 +909,16 @@
 			if (rel) ev.relatedTarget = retarget(rel, seen);
 			invoke(path[i], ev, phase, only);
 		};
+		// The host of a shadow tree the target is in is a target too: it
+		// hears an event that does not bubble (a `focus`).
+		const isTarget = (n) => n === path[0] || (shadowed && n._shadow && retarget(own, n) === n);
 		// A stop set before dispatching (cancelBubble) holds; the flags
 		// clear when the dispatch ends.
-		for (let i = path.length - 1; i > 0 && !ev._stopProp; i--) at(i, 1);
-		if (!ev._stopProp) at(0, 2, "capture");
-		if (!ev._stopProp) at(0, 2, "bubble");
-		if (ev.bubbles) for (let i = 1; i < path.length && !ev._stopProp; i++) at(i, 3);
+		for (let i = path.length - 1; i >= 0 && !ev._stopProp; i--) at(i, isTarget(path[i]) ? 2 : 1, "capture");
+		for (let i = 0; i < path.length && !ev._stopProp; i++) {
+			if (isTarget(path[i])) at(i, 2, "bubble");
+			else if (ev.bubbles) at(i, 3, "bubble");
+		}
 		// Afterwards the target is what the document sees, and none when
 		// that is still inside a shadow tree (Chromium).
 		const last = path.at(-1) === winTarget ? g.document : path.at(-1);
@@ -875,10 +939,20 @@
 		ev._stop = false;
 		return !ev.defaultPrevented;
 	};
+	// Sets a field's property as the user's own input does: past the property
+	// a library put on the element itself (React knows a script's changes from
+	// the user's by that).
+	const setRaw = (el, key, v) => {
+		for (let p = Object.getPrototypeOf(el); p; p = Object.getPrototypeOf(p)) {
+			const d = Object.getOwnPropertyDescriptor(p, key);
+			if (d) return void d.set.call(el, v);
+		}
+	};
 	// A click with the browser's activation behaviour: a checkbox or radio
 	// button changes before the listeners run (back again when one cancels)
 	// and then reports `input` and `change`; a click elsewhere in a `<label>`
-	// clicks its control (multipleplaylists' rows, a box and a title).
+	// clicks its control (multipleplaylists' rows, a box and a title), and one
+	// on a form's submit or reset button submits or resets the form.
 	const clickWith = (el, ev) => {
 		// A disabled button, input, select or text area, or something inside
 		// one, takes no clicks, from the pointer or from `.click()`
@@ -897,16 +971,16 @@
 			was = el.checked;
 			if (kind === "radio") {
 				const name = el.getAttribute("name");
-				others = name ? [...doc.querySelectorAll('input[type="radio"]')].filter((r) => r !== el && r.getAttribute("name") === name && r.checked) : [];
-				for (const r of others) r.checked = false;
+				others = name ? [...el.getRootNode().querySelectorAll('input[type="radio"]')].filter((r) => r !== el && r.getAttribute("name") === name && r.form === el.form && r.checked) : [];
+				for (const r of others) setRaw(r, "checked", false);
 			}
-			el.checked = kind === "checkbox" ? !was : true;
+			setRaw(el, "checked", kind === "checkbox" ? !was : true);
 		}
 		const ok = dispatch(el, ev);
 		if (box) {
 			if (!ok) {
-				el.checked = was;
-				for (const r of others) r.checked = true;
+				setRaw(el, "checked", was);
+				for (const r of others) setRaw(r, "checked", true);
 			} else if (el.checked !== was) {
 				dispatch(el, new InputEvent("input", { bubbles: true, composed: true }));
 				dispatch(el, new g.Event("change", { bubbles: true }));
@@ -921,16 +995,14 @@
 		// Clicking [data-test="context-menu-close-button"] closes the native menu.
 		const closeMenuBtn = el.closest('[data-test="context-menu-close-button"]');
 		if (closeMenuBtn) {
-			try {
-				L.reduxStore?.dispatch({ type: "contextMenu/CLOSE" });
-			} catch {}
+			closeMenu();
 			return ok;
 		}
 		// Native <details>/<summary> click toggle + non-bubbling "toggle" event.
 		const summary = el.closest("summary");
 		if (summary && summary.parentElement?.localName === "details") {
 			const details = summary.parentElement;
-			const firstSummary = details.children.find((c) => c.localName === "summary");
+			const firstSummary = details.childNodes.find((c) => c.localName === "summary");
 			if (firstSummary === summary) {
 				const innerCtrl = el.closest("a, button, input, select, textarea");
 				if (!innerCtrl || !summary.contains(innerCtrl)) {
@@ -995,16 +1067,33 @@
 				return ok;
 			}
 		}
+		const button = el.closest("button, input");
+		if (button?.form && button.form._hostKey === undefined) {
+			if (button.type === "submit" || button.type === "image") button.form.requestSubmit(button);
+			else if (button.type === "reset") button.form.reset();
+		}
 		const label = el.closest("label");
 		if (!label) return ok;
 		const inner = el.closest("a, button, input, select, textarea");
 		if (inner && label.contains(inner)) return ok;
 		const id = label.getAttribute("for");
 		const control = id ? doc.getElementById(id) : label.querySelector("input, select, textarea, button");
-		if (control && control !== el && !control.hasAttribute("disabled")) control.click();
+		if (control && control !== el && !control.hasAttribute("disabled")) {
+			// A click on a field's name is one in the field, which takes the keys.
+			if (!/^(button|checkbox|color|file|image|radio|range|reset|select-.*|submit)$/.test(control.type)) control.focus();
+			control.click();
+		}
 		return ok;
 	};
 	const onTypes = ["click", "dblclick", "contextmenu", "wheel", "mousedown", "mouseup", "mousemove", "mouseenter", "mouseleave", "mouseover", "mouseout", "pointerdown", "pointerup", "pointermove", "pointerenter", "pointerleave", "keydown", "keyup", "keypress", "input", "change", "focus", "blur", "scroll", "resize", "load", "error", "submit", "fullscreenchange", "animationend", "transitionend", "dragstart", "drop", "dragover", "loadstart", "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "play", "playing", "pause", "ended", "seeking", "seeked", "timeupdate", "durationchange", "ratechange", "emptied", "abort", "afterprint", "animationcancel", "animationiteration", "animationstart", "appinstalled", "auxclick", "beforecopy", "beforecut", "beforeinput", "beforeinstallprompt", "beforematch", "beforepaste", "beforeprint", "beforetoggle", "beforeunload", "beforexrselect", "cancel", "close", "command", "contentvisibilityautostatechange", "contextlost", "contextrestored", "copy", "cuechange", "cut", "devicemotion", "deviceorientation", "deviceorientationabsolute", "drag", "dragend", "dragenter", "dragleave", "encrypted", "formdata", "freeze", "fullscreenerror", "gamepadconnected", "gamepaddisconnected", "gotpointercapture", "hashchange", "invalid", "languagechange", "lostpointercapture", "message", "messageerror", "mousewheel", "offline", "online", "pagehide", "pagereveal", "pageshow", "pageswap", "paste", "pointercancel", "pointerlockchange", "pointerlockerror", "pointerout", "pointerover", "pointerrawupdate", "popstate", "prerenderingchange", "progress", "readystatechange", "rejectionhandled", "reset", "resume", "scrollend", "scrollsnapchange", "scrollsnapchanging", "search", "securitypolicyviolation", "select", "selectionchange", "selectstart", "slotchange", "stalled", "storage", "suspend", "toggle", "transitioncancel", "transitionrun", "transitionstart", "unhandledrejection", "unload", "visibilitychange", "volumechange", "waiting", "waitingforkey", "webkitanimationend", "webkitanimationiteration", "webkitanimationstart", "webkitfullscreenchange", "webkitfullscreenerror", "webkittransitionend"];
+	// `rec`, an `on...` handler's listener, calls `fn` from now on.
+	const handles = (rec, fn, plugin) =>
+		calls.set(rec, {
+			cb(ev) {
+				if (fn.call(this, ev) === false) ev.preventDefault();
+			},
+			plugin,
+		});
 	// The window keeps its own definitions of the names added later.
 	const onTypesBase = new Set(["click", "dblclick", "contextmenu", "wheel", "mousedown", "mouseup", "mousemove", "mouseenter", "mouseleave", "mouseover", "mouseout", "pointerdown", "pointerup", "pointermove", "pointerenter", "pointerleave", "keydown", "keyup", "keypress", "input", "change", "focus", "blur", "scroll", "resize", "load", "error", "submit", "fullscreenchange", "animationend", "transitionend", "dragstart", "drop", "dragover", "loadstart", "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "play", "playing", "pause", "ended", "seeking", "seeked", "timeupdate", "durationchange", "ratechange", "emptied"]);
 	const defineOn = (obj, holder, skipOwn) => {
@@ -1025,26 +1114,19 @@
 					if (by !== undefined) {
 						const rec = (h._onBy[t] ??= { base: prevFn, stack: [] });
 						pushStackEntry(rec.stack, by, fn);
+						calls.set(rec.stack.at(-1), { cb: fn, plugin: by });
 					}
 					const ls = (h._ls ??= new Map());
 					if (fn) {
 						if (!h._onRec[t]) {
-							const rec = {
-								cb(ev) {
-									const f = h._on?.[t];
-									if (typeof f === "function" && f.call(this, ev) === false) ev.preventDefault();
-								},
-								capture: false,
-								once: false,
-								passive: false,
-								plugin: by,
-							};
+							const rec = { capture: false, once: false, passive: false, plugin: by };
 							h._onRec[t] = rec;
 							if (!ls.has(t)) ls.set(t, []);
 							ls.get(t).push(rec);
 						} else {
 							h._onRec[t].plugin = by;
 						}
+						handles(h._onRec[t], fn, by);
 					} else if (h._onRec[t]) {
 						const arr = ls.get(t);
 						const i = arr ? arr.indexOf(h._onRec[t]) : -1;
@@ -1055,7 +1137,7 @@
 						}
 						delete h._onRec[t];
 					}
-					touch();
+					touch(h);
 					listensChanged();
 				},
 				configurable: true,
@@ -1069,6 +1151,8 @@
 	defineOn(g, () => winTarget, true);
 
 	// ---------------------------------------------------------------- mutation observers
+	class MutationRecord {}
+	g.MutationRecord = MutationRecord;
 	const observers = new Set();
 	let deliverQueued = false;
 	const deliver = () => {
@@ -1078,7 +1162,7 @@
 			const recs = o._queue;
 			o._queue = [];
 			try {
-				runAs(o._plugin, () => o._cb.call(o, recs, o));
+				runAs(ownerOf(o), () => o._cb.call(o, recs, o));
 			} catch (err) {
 				L.reportError(err);
 			}
@@ -1087,7 +1171,8 @@
 	const record = (type, target, extra) => {
 		treeVer++;
 		if (type !== "attributes" || extra?.attributeName !== "style") nonStyleTreeVer++;
-		if (!observers.size) return;
+		if (type === "childList") nodesVer++;
+		if (!observers.size || target._standIn) return;
 		for (const o of observers)
 			for (const r of o._regs) {
 				const opt = r.options;
@@ -1098,7 +1183,7 @@
 					if (opt.attributeFilter && !opt.attributeFilter.includes(extra.attributeName)) continue;
 				}
 				if (type === "characterData" && !opt.characterData) continue;
-				const rec = { type, target, addedNodes: [], removedNodes: [], previousSibling: null, nextSibling: null, attributeName: null, attributeNamespace: null, oldValue: null, ...extra };
+				const rec = Object.setPrototypeOf({ type, target, addedNodes: [], removedNodes: [], previousSibling: null, nextSibling: null, attributeName: null, attributeNamespace: null, oldValue: null, ...extra }, MutationRecord.prototype);
 				// Made by the host tree (TIDAL's own re-render), not a plugin.
 				if (reconciling) Object.defineProperty(rec, "_host", { value: true });
 				if (!((type === "attributes" && opt.attributeOldValue) || (type === "characterData" && opt.characterDataOldValue))) rec.oldValue = null;
@@ -1115,14 +1200,15 @@
 			this._cb = cb;
 			this._regs = [];
 			this._queue = [];
-			this._plugin = L.currentPlugin();
+			setOwner(this, L.currentPlugin());
 		}
 		observe(target, options = {}) {
-			touch();
+			touch(target);
 			if (!target) throw new TypeError("MutationObserver.observe: target is not a Node");
 			const o = { ...options };
 			if (o.attributeFilter || o.attributeOldValue) o.attributes ??= true;
 			if (o.characterDataOldValue) o.characterData ??= true;
+			if (!o.childList && !o.attributes && !o.characterData) throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
 			this._regs = this._regs.filter((r) => r.target !== target);
 			this._regs.push({ target, options: o });
 			observers.add(this);
@@ -1147,8 +1233,8 @@
 	// to them now, not when something else changes the page.
 	const stopped = (plugin) => {
 		if (plugin !== null) {
-			for (const o of [...observers]) if (o._plugin === plugin) o.disconnect();
-			for (const o of [...sizeObservers]) if (o._plugin === plugin) o.disconnect();
+			for (const o of [...observers]) if (ownerOf(o) === plugin) o.disconnect();
+			for (const o of [...sizeObservers]) if (ownerOf(o) === plugin) o.disconnect();
 		}
 		if (!deliverQueued && [...observers].some((o) => o._queue.length)) {
 			deliverQueued = true;
@@ -1162,7 +1248,7 @@
 	// shadow tree inside it.
 	const holdsSheets = (c) => {
 		if (!(c instanceof Element)) return false;
-		if (c.querySelector("style")) return true;
+		if (c.childNodes.length > 0 && c.querySelector("style")) return true;
 		if (!shadowRoots.size) return false;
 		return [c, ...descendants(c)].some((e) => e._shadow && (e._shadow._adopted.length > 0 || e._shadow.childNodes.some((k) => isStyleish(k) || holdsSheets(k))));
 	};
@@ -1173,6 +1259,16 @@
 				if (p.isConnected) cssChanged();
 				return;
 			}
+	};
+	// What `append`, `before` and the others are given: a node, or anything
+	// else as its text (`null` too).
+	const nodeOf = (c) => (c instanceof Node ? c : new Text(String(c)));
+	// The first of `n` and the ones after it that the call does not move
+	// itself: putting its nodes in front of one of them would turn their
+	// order round (`button.after(a, b)` with `a` already there).
+	const pastThem = (n, moved) => {
+		while (n && moved.includes(n)) n = n.nextSibling;
+		return n;
 	};
 	class Node extends Target {
 		constructor() {
@@ -1191,7 +1287,8 @@
 		}
 		get nextSibling() {
 			const s = this.parentNode?.childNodes;
-			return s ? (s[s.indexOf(this) + 1] ?? null) : null;
+			const i = s ? s.indexOf(this) : -1;
+			return i < 0 ? null : (s[i + 1] ?? null);
 		}
 		get previousSibling() {
 			const s = this.parentNode?.childNodes;
@@ -1235,7 +1332,7 @@
 		}
 		// Insert `c` before `ref` (null: at the end). Fragments insert their children.
 		insertBefore(c, ref) {
-			const by = touch();
+			const by = touch(this);
 			if (c === null || c === undefined) throw new TypeError("insertBefore: node is null");
 			// The plugin that first put a node of its own into the document:
 			// what it leaves behind goes when it stops (dropPlugin).
@@ -1322,14 +1419,14 @@
 		}
 		replaceChild(n, o) {
 			this.insertBefore(n, o);
-			return this.removeChild(o);
+			return n === o ? o : this.removeChild(o);
 		}
 		append(...cs) {
-			for (const c of cs) this.appendChild(typeof c === "string" || typeof c === "number" ? new Text(c) : c);
+			for (const c of cs) this.appendChild(nodeOf(c));
 		}
 		prepend(...cs) {
-			const ref = this.firstChild;
-			for (const c of cs) this.insertBefore(typeof c === "string" || typeof c === "number" ? new Text(c) : c, ref);
+			const ref = pastThem(this.firstChild, cs);
+			for (const c of cs) this.insertBefore(nodeOf(c), ref);
 		}
 		replaceChildren(...cs) {
 			for (const c of [...this.childNodes]) this._detach(c);
@@ -1340,20 +1437,24 @@
 		}
 		before(...ns) {
 			const p = this.parentNode;
-			if (p) for (const n of ns) p.insertBefore(typeof n === "string" ? new Text(n) : n, this);
+			if (!p) return;
+			let prev = this.previousSibling;
+			while (prev && ns.includes(prev)) prev = prev.previousSibling;
+			const ref = pastThem(prev ? prev.nextSibling : p.firstChild, ns);
+			for (const n of ns) p.insertBefore(nodeOf(n), ref);
 		}
 		after(...ns) {
 			const p = this.parentNode;
 			if (!p) return;
-			const ref = this.nextSibling;
-			for (const n of ns) p.insertBefore(typeof n === "string" ? new Text(n) : n, ref);
+			const ref = pastThem(this.nextSibling, ns);
+			for (const n of ns) p.insertBefore(nodeOf(n), ref);
 		}
 		replaceWith(...ns) {
 			const p = this.parentNode;
 			if (!p) return;
-			const ref = this.nextSibling;
+			const ref = pastThem(this.nextSibling, ns);
 			this.remove();
-			for (const n of ns) p.insertBefore(typeof n === "string" ? new Text(n) : n, ref);
+			for (const n of ns) p.insertBefore(nodeOf(n), ref);
 		}
 		get textContent() {
 			let s = "";
@@ -1361,7 +1462,7 @@
 			return s;
 		}
 		set textContent(v) {
-			touch();
+			touch(this);
 			// The same text again (a style tag or label a plugin rewrites on
 			// every mutation it observes) changes nothing: no mutation record,
 			// no restyle, so observers reacting to each other settle.
@@ -1384,7 +1485,7 @@
 					noteHostRemoved(c, L.currentPlugin());
 				}
 			}
-			this.childNodes = [];
+			this.childNodes.length = 0;
 			const s = v === null || v === undefined ? "" : String(v);
 			if (s !== "") {
 				const t = new Text(s);
@@ -1418,6 +1519,7 @@
 		cloneNode(deep) {
 			const c = this._cloneSelf();
 			if (deep) for (const k of this.childNodes) c.appendChild(k.cloneNode(true));
+			if (deep && this.localName === "template" && this.content) c.content.append(this.content.cloneNode(true));
 			return c;
 		}
 		isEqualNode(o) {
@@ -1441,7 +1543,20 @@
 			if (b < 0) return 1 | 32;
 			return b > a ? 4 : 2;
 		}
-		normalize() {}
+		normalize() {
+			let last = null;
+			for (const c of [...this.childNodes]) {
+				if (!(c instanceof Text)) {
+					last = null;
+					c.normalize();
+				} else if (c._data === "") this.removeChild(c);
+				else if (last === null) last = c;
+				else {
+					last.data += c._data;
+					this.removeChild(c);
+				}
+			}
+		}
 		lookupNamespaceURI() {
 			return null;
 		}
@@ -1497,7 +1612,12 @@
 			return this.nodeType === 8 ? "#comment" : "#text";
 		}
 		get wholeText() {
-			return this._data;
+			const all = this.parentNode?.childNodes ?? [this];
+			let from = all.indexOf(this);
+			while (from > 0 && all[from - 1] instanceof Text) from--;
+			let text = "";
+			for (let i = from; all[i] instanceof Text; i++) text += all[i]._data;
+			return text;
 		}
 		appendData(s) {
 			this.data = this._data + s;
@@ -1720,6 +1840,8 @@
 	};
 	D.parseDecls = parseDecls;
 	D.splitDecls = splitDecls;
+	// What the declarations `m` say of `key`, through a shorthand too.
+	const declared = (m, key) => m.get(key)?.value ?? (m.size === 0 ? undefined : L.longhand(m, key)) ?? "";
 	// A CSSStyleDeclaration: ordered property -> { value, important }. `owner`
 	// is told about changes (an element's inline style, or a CSS rule).
 	// `shared`: a map handed out to many (a computed style's), copied before
@@ -1741,7 +1863,7 @@
 		}
 		getPropertyValue(k) {
 			k = String(k);
-			return this._m.get(k.startsWith("--") ? k : canonical(k.toLowerCase()))?.value ?? "";
+			return declared(this._m, k.startsWith("--") ? k : canonical(k.toLowerCase()));
 		}
 		getPropertyPriority(k) {
 			k = String(k);
@@ -1842,7 +1964,7 @@
 			}
 			const c0 = k.charCodeAt(0);
 			if (c0 >= 48 && c0 <= 57 && /^\d+$/.test(k)) return t.item(Number(k));
-			return t._m.get(readKeyOf(k))?.value ?? "";
+			return declared(t._m, readKeyOf(k));
 		},
 		set(t, k, v) {
 			if (typeof k !== "string") return true;
@@ -1925,9 +2047,8 @@
 	// value, and for an inherited property the parent's, up to the initial
 	// value at the root. Such a property read "" (uwu-ifier tests
 	// `backgroundImage` against "none", as Chromium answers). A shorthand
-	// that holds the property without writing it out (`background`,
-	// `font`, `border-radius`) leaves it "" as before: what it says is not
-	// worked out here.
+	// that holds the property without writing it out is read for it
+	// (js/shorthand.js); one that cannot be leaves it "".
 	const tableOf = (s) =>
 		new Map(
 			s.split("|").map((x) => {
@@ -2015,13 +2136,18 @@
 		}
 		return SHORTHAND_OF.get(key)?.some((s) => hasDecl(s)) ?? false;
 	};
+	// As computed values are written: `0` with its unit, a number whole.
+	const computedLonghand = (value, initial) => (/^[+-]?0+(\.0+)?$/.test(value) && /px$/.test(initial ?? "0px") ? "0px" : /^\.\d/.test(value) ? `0${value}` : value);
 	const computedRead = (el, m, key) => {
 		const d = m.get(key);
 		if (d !== undefined) return d.value;
+		if (key.startsWith("--")) return D.tokenOf?.(el, key) ?? "";
 		const initial = INITIAL.get(key);
-		if (initial !== undefined) return coveredBy(m, key) ? "" : initial;
+		const covered = coveredBy(m, key);
+		if (covered) return computedLonghand(L.longhand(m, key) ?? "", initial);
+		if (initial !== undefined) return initial;
 		const inherited = INHERITED_INITIAL.get(key);
-		if (inherited === undefined || coveredBy(m, key)) return "";
+		if (inherited === undefined) return "";
 		const up = D.flatParent?.(el) ?? el.parentNode;
 		return up instanceof Element ? computedRead(up, quickBase(up) ?? D.computedOf(up), key) : inherited;
 	};
@@ -2092,13 +2218,13 @@
 			this._attr = attr;
 		}
 		_get() {
-			return this._attr === "class" ? elClassList(this._el).slice() : (this._el.getAttribute(this._attr) ?? "").split(/\s+/).filter(Boolean);
+			return this._attr === "class" ? elClassList(this._el).slice() : [...new Set((this._el.getAttribute(this._attr) ?? "").split(/\s+/).filter(Boolean))];
 		}
 		_set(list) {
 			this._el.setAttribute(this._attr, list.join(" "));
 		}
 		add(...cs) {
-			const by = touch();
+			const by = touch(this._el);
 			const l = this._get();
 			let changed = false;
 			for (const c of cs.map(String)) {
@@ -2177,9 +2303,19 @@
 	}
 	g.DOMTokenList = DOMTokenList;
 	const dataKey = (k) => `data-${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+	class DOMStringMap {}
+	g.DOMStringMap = DOMStringMap;
+	// `classList[0]`: no list read by index is longer.
+	for (let i = 0; i < 64; i++)
+		Object.defineProperty(DOMTokenList.prototype, i, {
+			get() {
+				return this._get()[i];
+			},
+			configurable: true,
+		});
 	const datasetOf = (el) =>
 		new Proxy(
-			{},
+			Object.create(DOMStringMap.prototype),
 			{
 				get: (_, k) => (typeof k === "string" ? (el.getAttribute(dataKey(k)) ?? undefined) : undefined),
 				set: (_, k, v) => (el.setAttribute(dataKey(String(k)), v), true),
@@ -2192,10 +2328,7 @@
 
 	// ---------------------------------------------------------------- elements
 	const VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
-	const rectObj = (r) => {
-		const [x, y, w, h] = r ?? [0, 0, 0, 0];
-		return { x, y, left: x, top: y, width: w, height: h, right: x + w, bottom: y + h, toJSON() { return { x, y, width: w, height: h, top: y, left: x, right: x + w, bottom: y + h }; } };
-	};
+	const rectObj = (r) => new g.DOMRect(...(r ?? []));
 	// The rect plugins see: an element's own (host elements), else the nearest
 	// ancestor's that has one (the UI leaves small parts such as cells
 	// without a rect; parts not on screen are not in the tree at all).
@@ -2267,6 +2400,14 @@
 	// was inserted (radiant-lyrics' backdrop, `100vw` x `100vh` inside
 	// `main`): it does not take the box of the app element round it.
 	const fixedPlugin = (n) => n.nodeType === 1 && n._hostKey === undefined && String(L.css?.cascaded(n)?.props?.get("position") ?? "").trim() === "fixed";
+	// The size a plugin's element was given in px: what is known of one the
+	// UI has not drawn. One that is not displayed has none.
+	const ownSize = (el) => {
+		if (el._hostKey !== undefined || el === html || el === body || el === wimp) return null;
+		for (let n = el; n instanceof Element && n._hostKey === undefined; n = upFlat(n)) if (String(L.css?.cascaded(n)?.props?.get("display") ?? "").trim() === "none") return [0, 0, 0, 0];
+		const [w, h] = ["width", "height"].map((k) => /^([\d.]+)px$/.exec(String(L.css?.cascaded(el)?.props?.get(k) ?? "").trim())?.[1]);
+		return w === undefined || h === undefined ? null : [0, 0, Number(w), Number(h)];
+	};
 	const rectOf = (el) => {
 		// Measured once (`_rect`), it is still placed by its style.
 		if (el._rect && el._hostKey === undefined && floatsUnsized(el)) {
@@ -2276,7 +2417,7 @@
 		for (let n = el; n; n = upFlat(n)) {
 			if (n._rect && n !== html && n !== body && n !== wimp) return n._rect;
 			if (n === html || n === body || n === wimp) {
-				return floatingRect(el) ?? n._rect ?? [0, 0, g.innerWidth, g.innerHeight];
+				return floatingRect(el) ?? n._rect ?? ownSize(el) ?? [0, 0, g.innerWidth, g.innerHeight];
 			}
 			if (fixedPlugin(n)) {
 				const r = floatingRect(el);
@@ -2286,6 +2427,11 @@
 		return null;
 	};
 	D.rectOf = rectOf;
+	// What the UI moves by a plugin's `transform` once all is laid out
+	// (`HostTree.moved`): an app element's key and `[x, y, scale]`.
+	let movedHosts = new Map();
+	const elementsIn = (node) => node.childNodes.filter((n) => n instanceof Element);
+	const childrenOf = (node) => (node._children ??= nodesList(() => elementsIn(node)));
 	class Element extends Node {
 		constructor(tag = "div", ns = HTML_NS) {
 			super();
@@ -2298,21 +2444,23 @@
 			return 1;
 		}
 		get tagName() {
-			return this.namespaceURI === HTML_NS ? this.localName.toUpperCase() : this.localName;
+			return this.namespaceURI === HTML_NS ? this.localName.toUpperCase() : this._prefix ? `${this._prefix}:${this.localName}` : this.localName;
 		}
 		get nodeName() {
 			return this.tagName;
 		}
 		get prefix() {
-			return null;
+			return this._prefix ?? null;
 		}
 		_cloneSelf() {
 			const c = createEl(this.localName, this.namespaceURI);
+			if (this._prefix) c._prefix = this._prefix;
 			for (const [k, v] of this._attrs) c._attrs.set(k, v);
 			if (this._hasUpperAttr) c._hasUpperAttr = true;
 			if (this._attrs.has("style")) (c._style = new CSSStyleDeclaration(c))._setSilently(this._attrs.get("style"));
 			if (this._attrs.has("src")) c._load?.();
 			if (this._value !== undefined) c._value = this._value;
+			if (this._checked !== undefined) c._checked = this._checked;
 			return c;
 		}
 		_name(k) {
@@ -2333,7 +2481,7 @@
 			return [...this._attrs.keys()];
 		}
 		setAttribute(k, v) {
-			const by = touch();
+			const by = touch(this);
 			k = this._name(k);
 			v = String(v);
 			let prevStyle = null;
@@ -2475,7 +2623,7 @@
 		_styleChanged() {
 			if (this._styleSync) return;
 			this._pluginStyle = true;
-			touch();
+			touch(this);
 			const old = this._attrs.get("style") ?? null;
 			const text = this._style.cssText;
 			if (text) this._attrs.set("style", text);
@@ -2502,11 +2650,10 @@
 			return (this._ds ??= datasetOf(this));
 		}
 		get children() {
-			const c = this.childNodes.filter((n) => n instanceof Element);
-			return Object.assign(c, { item: (i) => c[i] ?? null, namedItem: (n) => c.find((e) => e.id === n || e.getAttribute("name") === n) ?? null });
+			return childrenOf(this);
 		}
 		get childElementCount() {
-			return this.children.length;
+			return elementsIn(this).length;
 		}
 		get firstElementChild() {
 			return this.childNodes.find((n) => n instanceof Element) ?? null;
@@ -2529,7 +2676,7 @@
 			return this.childNodes.map(serialize).join("");
 		}
 		set innerHTML(v) {
-			const by = touch();
+			const by = touch(this);
 			const prepParsed = (node) => {
 				if (by !== undefined && node._hostKey === undefined && node._by === undefined) node._by = by;
 				if (!(node instanceof Element)) return 0;
@@ -2571,7 +2718,7 @@
 					noteHostRemoved(c, L.currentPlugin());
 				}
 			}
-			this.childNodes = [];
+			this.childNodes.length = 0;
 			for (const n of nodes) {
 				const sub = prepParsed(n);
 				this.childNodes.push(n);
@@ -2603,7 +2750,7 @@
 			return serialize(this);
 		}
 		set outerHTML(v) {
-			const by = touch();
+			const by = touch(this);
 			const p = this.parentNode;
 			if (!p) return;
 			const nodes = parseHTML(String(v ?? ""), false, p.localName);
@@ -2658,7 +2805,7 @@
 			throw new g.DOMException(`Invalid position ${pos}`, "SyntaxError");
 		}
 		insertAdjacentHTML(pos, html) {
-			touch();
+			touch(this);
 			const frag = new DocumentFragment();
 			for (const n of parseHTML(String(html ?? ""), this.namespaceURI === SVG_NS, this.localName)) frag.appendChild(n);
 			this.insertAdjacentElement(pos, frag);
@@ -2667,8 +2814,9 @@
 			this.insertAdjacentElement(pos, new Text(text));
 		}
 		// ------------------------------------------------ geometry
-		getBoundingClientRect() {
-			touch();
+		// The box the page's layout gives the element, before any `transform`.
+		_laidRect() {
+			touch(this);
 			if (L.css?._animOn && L.css._animAt !== D.genSum()) L.css.checkAnimReflow();
 			if (!this.isConnected || this._pluginRemoved) {
 				forceLayout();
@@ -2685,29 +2833,42 @@
 			if (!r) return rectObj(null);
 			return rectObj(r);
 		}
+		getBoundingClientRect() {
+			const r = this._laidRect();
+			if (!movedHosts.size || (!r.width && !r.height)) return r;
+			// Where the box is seen: moved with every element round it. A script
+			// that lifts the player bar's rows and measures them again
+			// (waveform-seekbar) lifted them farther each time, off the bar.
+			let [x, y, k] = [0, 0, 1];
+			for (let n = this; n && !fixedPlugin(n); n = upFlat(n)) {
+				const m = movedHosts.get(n._hostKey);
+				if (m) [x, y, k] = [m[0] + m[2] * x, m[1] + m[2] * y, m[2] * k];
+			}
+			return rectObj([x + k * r.x, y + k * r.y, k * r.width, k * r.height]);
+		}
 		getClientRects() {
 			const r = this.getBoundingClientRect();
 			return r.width || r.height ? [r] : [];
 		}
 		get offsetWidth() {
-			return this.getBoundingClientRect().width;
+			return this._laidRect().width;
 		}
 		get offsetHeight() {
-			return this.getBoundingClientRect().height;
+			return this._laidRect().height;
 		}
 		get clientWidth() {
-			return this.getBoundingClientRect().width;
+			return this._laidRect().width;
 		}
 		get clientHeight() {
-			return this.getBoundingClientRect().height;
+			return this._laidRect().height;
 		}
 		get offsetTop() {
 			const p = this.offsetParent;
-			return this.getBoundingClientRect().top - (p ? p.getBoundingClientRect().top : 0);
+			return this._laidRect().top - (p ? p._laidRect().top : 0);
 		}
 		get offsetLeft() {
 			const p = this.offsetParent;
-			return this.getBoundingClientRect().left - (p ? p.getBoundingClientRect().left : 0);
+			return this._laidRect().left - (p ? p._laidRect().left : 0);
 		}
 		get offsetParent() {
 			return this.parentElement;
@@ -2719,7 +2880,7 @@
 			return 0;
 		}
 		get scrollWidth() {
-			const r = this.getBoundingClientRect();
+			const r = this._laidRect();
 			if (r.width === 0 && r.height === 0) return 0;
 			let need = false;
 			for (const c of this.childNodes) {
@@ -2780,7 +2941,7 @@
 			this.scrollTo({ top: this.scrollTop + Number(dy) });
 		}
 		scrollIntoView(opts) {
-			touch();
+			touch(this);
 			D.scrollIntoView(this, opts);
 		}
 		scrollIntoViewIfNeeded(center) {
@@ -2793,7 +2954,7 @@
 			if (focused === this) moveFocus(null, false);
 		}
 		click() {
-			const ok = clickWith(this, new MouseEvent("click", { bubbles: true, cancelable: true }));
+			const ok = clickWith(this, new g.PointerEvent("click", { bubbles: true, cancelable: true, composed: true, view: g, pointerId: -1 }));
 			// A click a plugin makes on a native widget reaches the widget.
 			if (this._hostKey !== undefined && (ok || !this.hasAttribute("disabled"))) D.hostClick(this._hostKey);
 		}
@@ -2848,12 +3009,14 @@
 				dispatch(prev, new PointerEvent("lostpointercapture", { pointerId: id, bubbles: true }));
 			}
 			pointerCaptures.set(id, this);
+			listensChanged();
 			dispatch(this, new PointerEvent("gotpointercapture", { pointerId: id, bubbles: true }));
 		}
 		releasePointerCapture(pointerId) {
 			const id = Number(pointerId ?? 1);
 			if (pointerCaptures.get(id) !== this) return;
 			pointerCaptures.delete(id);
+			listensChanged();
 			dispatch(this, new PointerEvent("lostpointercapture", { pointerId: id, bubbles: true }));
 		}
 		hasPointerCapture(pointerId) {
@@ -2890,6 +3053,7 @@
 		}
 		set value(v) {
 			this._value = v === null || v === undefined ? "" : String(v);
+			this._typed = undefined;
 			// A script's value is no edit of the user's: no `change` for it.
 			this._userEdit = false;
 			this._changeBase = this._value;
@@ -2897,8 +3061,9 @@
 			else bumpHost();
 			markFormState(this);
 		}
+		// An empty field holds no number, which is not 0.
 		get valueAsNumber() {
-			return Number(this.value);
+			return this.value === "" ? NaN : Number(this.value);
 		}
 		set valueAsNumber(v) {
 			this.value = String(v);
@@ -2966,7 +3131,11 @@
 				const v = this.getAttribute(prop);
 				if (v === null) return "";
 				if (/^[a-z][\w+.-]*:/i.test(v) || v.startsWith("#")) return v;
-				return v.startsWith("/") ? `https://desktop.tidal.com${v}` : v;
+				try {
+					return new g.URL(v, "https://desktop.tidal.com/").href;
+				} catch {
+					return v;
+				}
 			},
 			set(v) {
 				this.setAttribute(prop, v);
@@ -2974,15 +3143,39 @@
 			configurable: true,
 		});
 	class HTMLElement extends Element {}
+	// The class of an SVG element as a browser gives it: an object with the
+	// text in it (plugins copy an icon's with `svg.className.baseVal`).
+	class SVGAnimatedString {
+		#el;
+		constructor(el) {
+			this.#el = el;
+		}
+		get baseVal() {
+			return this.#el.getAttribute("class") ?? "";
+		}
+		set baseVal(v) {
+			this.#el.setAttribute("class", v);
+		}
+		get animVal() {
+			return this.baseVal;
+		}
+		get [Symbol.toStringTag]() {
+			return "SVGAnimatedString";
+		}
+	}
+	g.SVGAnimatedString = SVGAnimatedString;
 	class SVGElement extends Element {
 		constructor(tag = "svg") {
 			super(tag, SVG_NS);
+		}
+		get className() {
+			return (this._className ??= new SVGAnimatedString(this));
 		}
 		get ownerSVGElement() {
 			return this.closest?.("svg") ?? null;
 		}
 		getBBox() {
-			const r = this.getBoundingClientRect();
+			const r = this._laidRect();
 			return { x: 0, y: 0, width: r.width, height: r.height };
 		}
 		getScreenCTM() {
@@ -3017,10 +3210,13 @@
 			return new DocumentFragment();
 		}
 		get children() {
-			return this.childNodes.filter((n) => n instanceof Element);
+			return childrenOf(this);
+		}
+		get childElementCount() {
+			return elementsIn(this).length;
 		}
 		get firstElementChild() {
-			return this.children[0] ?? null;
+			return elementsIn(this)[0] ?? null;
 		}
 		get innerHTML() {
 			return this.childNodes.map(serialize).join("");
@@ -3058,7 +3254,7 @@
 			return t && t.getRootNode() === this ? t : null;
 		}
 		set innerHTML(v) {
-			const by = touch();
+			const by = touch(this);
 			const nodes = parseHTML(String(v ?? ""), false, "div");
 			const markTree = (node) => {
 				if (by !== undefined && node._hostKey === undefined && node._by === undefined) node._by = by;
@@ -3156,12 +3352,28 @@
 	// What is drawn inside `n` (the flat tree): a host's shadow tree, a
 	// slot's assigned nodes (its own children while none), else the children.
 	D.flatKids = (n) => {
-		if (n._shadow) return n._shadow.childNodes;
+		if (n._shadow) return n._aside?.length ? [...n._shadow.childNodes, ...n._aside] : n._shadow.childNodes;
 		if (n.localName === "slot" && treeOf(n)) {
 			const a = assignedOf(n);
 			return a.length ? a : n.childNodes;
 		}
-		return n.childNodes;
+		return allKids(n);
+	};
+	// The app's samples of what TIDAL shows only now and then
+	// (`HostNode::stand_in`) are kept beside their parent's children, in
+	// `_aside`: their parent, and so the rules that reach them, are as ever,
+	// and no script that walks or searches the page meets them, which TIDAL
+	// does not have (`querySelector("[data-test=contextmenu]")` answered the
+	// sample, and what a plugin put in it was never seen). The cascade asks
+	// for both.
+	const NO_KIDS = [];
+	const allKids = (n) => (n._aside?.length ? [...n.childNodes, ...n._aside] : (n.childNodes ?? NO_KIDS));
+	D.allKids = allKids;
+	// Every element of the page, with the samples.
+	D.everyElement = () => {
+		const out = descendants(g.document);
+		for (const el of hosts.values()) if (el._standIn) out.push(el);
+		return out;
 	};
 	// `slotchange`, as Chromium fires it: at a slot whose assigned nodes
 	// changed, once per task, bubbling inside its tree only.
@@ -3227,7 +3439,22 @@
 		return el;
 	};
 	D.createEl = createEl;
-	Object.assign(g.HTMLMediaElement.prototype, { play: () => Promise.resolve(), pause() {}, load() {}, canPlayType: () => "", paused: true, currentTime: 0, duration: NaN, volume: 1, muted: false, readyState: 0, playbackRate: 1, ended: false });
+	Object.assign(g.HTMLMediaElement.prototype, { play: () => Promise.resolve(), pause() {}, load() {}, canPlayType: () => "" });
+	for (const [k, first] of Object.entries({ paused: true, currentTime: 0, duration: NaN, volume: 1, muted: false, readyState: 0, playbackRate: 1, ended: false }))
+		Object.defineProperty(g.HTMLMediaElement.prototype, k, {
+			get() {
+				return this._media?.[k] ?? first;
+			},
+			set: ["paused", "duration", "readyState", "ended"].includes(k)
+				? undefined
+				: function (v) {
+						(this._media ??= {})[k] = typeof first === "boolean" ? !!v : Number(v);
+					},
+			enumerable: true,
+			configurable: true,
+		});
+	for (const C of [g.HTMLImageElement, g.HTMLMediaElement, g.HTMLScriptElement, g.HTMLIFrameElement, g.HTMLSourceElement]) Object.defineProperty(C.prototype, "src", Object.getOwnPropertyDescriptor(Element.prototype, "src"));
+	for (const C of [g.HTMLAnchorElement, g.HTMLLinkElement]) Object.defineProperty(C.prototype, "href", Object.getOwnPropertyDescriptor(Element.prototype, "href"));
 	Object.assign(g.HTMLImageElement.prototype, { complete: true, naturalWidth: 0, naturalHeight: 0, decode: () => Promise.resolve(), loading: "eager" });
 	// An image's and a source's `srcset` and `sizes` reflect their attributes,
 	// as in a browser: a script that clears them (uwu-ifier, on every picture
@@ -3256,30 +3483,70 @@
 			if (h !== undefined) this.setAttribute("height", h);
 		}
 	};
+	g.Option = class Option extends g.HTMLOptionElement {
+		constructor(text = "", value = undefined, defaultSelected = false, selected = false) {
+			super("option");
+			if (text !== "") this.append(String(text));
+			if (value !== undefined) this.setAttribute("value", value);
+			if (defaultSelected) this.setAttribute("selected", "");
+			if (selected) this.selected = true;
+		}
+	};
 	Object.defineProperty(g.HTMLStyleElement.prototype, "sheet", {
 		get() {
 			return L.css?.sheetOf(this) ?? null;
 		},
 		configurable: true,
 	});
-	Object.defineProperty(g.HTMLSelectElement.prototype, "options", { get() { return this.querySelectorAll("option"); }, configurable: true });
-	Object.defineProperty(g.HTMLSelectElement.prototype, "selectedIndex", { get() { return Math.max(0, [...this.querySelectorAll("option")].findIndex((o) => o.value === this.value)); }, set(i) { const o = this.querySelectorAll("option")[i]; if (o) this.value = o.value; }, configurable: true });
 
 	// ---------------------------------------------------------------- HTML parsing / serialising
-	const ENT = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", copy: "©", reg: "®", hellip: "…", mdash: "—", ndash: "–", middot: "·", bull: "•", times: "×", rarr: "→", larr: "←", uarr: "↑", darr: "↓", laquo: "«", raquo: "»", deg: "°", trade: "™" };
+	// The character names of HTML 4 (and three of HTML 5's): the ones from
+	// U+00A0 to U+00FF in order, then the others.
+	const ENT = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+	"nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml".split(" ").forEach((k, i) => (ENT[k] = String.fromCharCode(160 + i)));
+	for (const x of "OElig:Œ oelig:œ Scaron:Š scaron:š Yuml:Ÿ fnof:ƒ circ:ˆ tilde:˜ Alpha:Α Beta:Β Gamma:Γ Delta:Δ Epsilon:Ε Zeta:Ζ Eta:Η Theta:Θ Iota:Ι Kappa:Κ Lambda:Λ Mu:Μ Nu:Ν Xi:Ξ Omicron:Ο Pi:Π Rho:Ρ Sigma:Σ Tau:Τ Upsilon:Υ Phi:Φ Chi:Χ Psi:Ψ Omega:Ω alpha:α beta:β gamma:γ delta:δ epsilon:ε zeta:ζ eta:η theta:θ iota:ι kappa:κ lambda:λ mu:μ nu:ν xi:ξ omicron:ο pi:π rho:ρ sigmaf:ς sigma:σ tau:τ upsilon:υ phi:φ chi:χ psi:ψ omega:ω thetasym:ϑ upsih:ϒ piv:ϖ ensp:\u2002 emsp:\u2003 thinsp:\u2009 zwnj:\u200c zwj:\u200d lrm:\u200e rlm:\u200f ndash:\u2013 mdash:\u2014 lsquo:‘ rsquo:’ sbquo:‚ ldquo:“ rdquo:” bdquo:„ dagger:† Dagger:‡ bull:• hellip:… permil:‰ prime:′ Prime:″ lsaquo:‹ rsaquo:› oline:‾ frasl:⁄ euro:€ image:ℑ weierp:℘ real:ℜ trade:™ alefsym:ℵ larr:← uarr:↑ rarr:→ darr:↓ harr:↔ crarr:↵ lArr:⇐ uArr:⇑ rArr:⇒ dArr:⇓ hArr:⇔ forall:∀ part:∂ exist:∃ empty:∅ nabla:∇ isin:∈ notin:∉ ni:∋ prod:∏ sum:∑ minus:− lowast:∗ radic:√ prop:∝ infin:∞ ang:∠ and:∧ or:∨ cap:∩ cup:∪ int:∫ there4:∴ sim:∼ cong:≅ asymp:≈ ne:≠ equiv:≡ le:≤ ge:≥ sub:⊂ sup:⊃ nsub:⊄ sube:⊆ supe:⊇ oplus:⊕ otimes:⊗ perp:⊥ sdot:⋅ lceil:⌈ rceil:⌉ lfloor:⌊ rfloor:⌋ lang:⟨ rang:⟩ loz:◊ spades:♠ clubs:♣ hearts:♥ diams:♦ check:✓ star:☆ starf:★".split(" ")) ENT[x.slice(0, -2)] = x.at(-1);
+	const WIN_1252 = "€,,‚,ƒ,„,…,†,‡,ˆ,‰,Š,‹,Œ,,Ž,,,‘,’,“,”,•,\u2013,\u2014,˜,™,š,›,œ,,ž,Ÿ".split(",");
 	const decode = (s) =>
-		s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+		s.replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);/gi, (m, e) => {
 			if (e[0] === "#") {
 				const n = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
-				return Number.isFinite(n) ? String.fromCodePoint(n) : m;
+				if (!Number.isFinite(n)) return m;
+				// No character has the number: a browser shows U+FFFD there. The
+				// ones from 128 to 159 are Windows' (`&#146;`, a curly quote).
+				if (n === 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) return "\ufffd";
+				return (n >= 128 && n <= 159 && WIN_1252[n - 128]) || String.fromCodePoint(n);
 			}
-			return ENT[e.toLowerCase()] ?? m;
+			return ENT[e] ?? ENT[e.toLowerCase()] ?? m;
 		});
 	const escText = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/ /g, "&nbsp;");
 	const escAttr = (s) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/ /g, "&nbsp;");
 	const RAW = new Set(["style", "script", "textarea", "title"]);
+	// End tags HTML leaves out: what an opening tag closes first (the
+	// nearest of `names` that no element of `within` comes before).
+	const words = (s) => new Set(s.split(" "));
+	const HOLDS_P = words("applet button caption html marquee object table td template th");
+	const HOLDS_LI = words("article aside blockquote body button dd details dl dt fieldset figure footer form header main menu nav ol section select summary table tbody td template tfoot th thead tr ul");
+	const HOLDS_DD = words("article aside blockquote body button details dl fieldset figure footer form header li main menu nav ol section select summary table tbody td template tfoot th thead tr ul");
+	const CLOSES = new Map([
+		..."address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr main menu nav ol p pre search section summary table ul".split(" ").map((t) => [t, [words("p"), HOLDS_P]]),
+		["li", [words("li"), HOLDS_LI]],
+		["dt", [words("dt dd"), HOLDS_DD]],
+		["dd", [words("dt dd"), HOLDS_DD]],
+		["option", [words("option"), words("select optgroup datalist template")]],
+		["optgroup", [words("option optgroup"), words("select template")]],
+		["td", [words("td th"), words("tr table template")]],
+		["th", [words("td th"), words("tr table template")]],
+		["tr", [words("tr caption colgroup"), words("table tbody thead tfoot template")]],
+		...["tbody", "thead", "tfoot"].map((t) => [t, [words("tbody thead tfoot caption colgroup"), words("table template")]]),
+		["button", [words("button"), words("table td th template")]],
+		["a", [words("a"), HOLDS_P]],
+	]);
+	// The table parts HTML adds round a row or a cell.
+	const WRAPS = { tr: { table: ["tbody"] }, td: { table: ["tbody", "tr"], tbody: ["tr"], thead: ["tr"], tfoot: ["tr"] } };
+	WRAPS.th = WRAPS.td;
 	// A forgiving HTML(+SVG) parser: tags, attributes, text, comments, raw-text
-	// elements, void elements; unclosed tags close at their parent's end.
+	// elements, void elements, implied end tags; unclosed tags close at their
+	// parent's end.
 	const parseHTML = (html, inSvg, context) => {
 		const root = new DocumentFragment();
 		const stack = [{ el: root, svg: !!inSvg }];
@@ -3355,6 +3622,25 @@
 			i += m[0].length;
 			const rawName = m[1];
 			const svg = top().svg || rawName.toLowerCase() === "svg";
+			if (!svg) {
+				const name = rawName.toLowerCase();
+				const closes = CLOSES.get(name);
+				const nameAt = (k) => stack[k].name ?? stack[k].el.localName;
+				if (closes !== undefined)
+					for (let k = stack.length - 1; k > 0 && !closes[1].has(nameAt(k)); k--)
+						if (closes[0].has(nameAt(k))) {
+							stack.length = k;
+							break;
+						}
+				const wraps = WRAPS[name]?.[stack.length > 1 ? nameAt(stack.length - 1) : context];
+				if (wraps !== undefined)
+					for (const w of wraps) {
+						const el = createEl(w);
+						top().el.childNodes.push(el);
+						el.parentNode = top().el;
+						stack.push({ el, svg: false });
+					}
+			}
 			const el = svg ? createEl(rawName, SVG_NS) : createEl(rawName.toLowerCase());
 			// attributes
 			let selfClose = false;
@@ -3430,7 +3716,7 @@
 	};
 	D.parseHTML = parseHTML;
 	const serialize = (node) => {
-		if (node instanceof Text) return node.parentNode && RAW.has(node.parentNode.localName) ? node._data : escText(node._data);
+		if (node instanceof Text) return /^(style|script)$/.test(node.parentNode?.localName) ? node._data : escText(node._data);
 		if (node instanceof Comment) return `<!--${node._data}-->`;
 		if (node instanceof DocumentFragment) return node.childNodes.map(serialize).join("");
 		if (!(node instanceof Element)) return "";
@@ -3450,7 +3736,7 @@
 	// pseudo-elements, and the four combinators. Dynamic states (:hover,
 	// :focus, ...) and pseudo-elements never match.
 	const unesc = (s) => (s.includes("\\") ? s.replace(/\\([0-9a-fA-F]{1,6}\s?|[\s\S])/g, (_, e) => (/^[0-9a-fA-F]/.test(e) ? String.fromCodePoint(parseInt(e, 16)) : e)) : s);
-	const IDENT_Y = /(?:--|-?(?:[_a-zA-Z\u00a0-\uffff]|\\[\s\S]))(?:[\w\-\u00a0-\uffff]|\\[0-9a-fA-F]{1,6}\s?|\\[\s\S])*/y;
+	const IDENT_Y = /(?:--|-?(?:[_a-zA-Z\u00a0-\uffff]|\\[0-9a-fA-F]{1,6}\s?|\\[\s\S]))(?:[\w\-\u00a0-\uffff]|\\[0-9a-fA-F]{1,6}\s?|\\[\s\S])*/y;
 	const ATTR_OP_Y = /([~|^$*]?=)/y;
 	const ATTR_FLAG_Y = /([iIsS])(?![\w-])/y;
 	class SelErr extends Error {}
@@ -3851,7 +4137,7 @@
 		let l = e._clsList;
 		if (l) return l;
 		const src = e._attrs?.get("class") ?? "";
-		return (e._clsList = src ? src.split(/\s+/).filter(Boolean) : NO_EXACT);
+		return (e._clsList = src ? src.split(/\s+/).filter((c, i, all) => c !== "" && all.indexOf(c) === i) : NO_EXACT);
 	};
 	// An element's canonical classes, kept until its class attribute changes.
 	const elClasses = (e) => {
@@ -4048,7 +4334,7 @@
 		}
 		return false;
 	};
-	const elSiblings = (e) => (e.parentNode ? e.parentNode.childNodes.filter((n) => n instanceof Element) : [e]);
+	const elSiblings = (e) => (e.parentNode ? (e._isAside ? allKids(e.parentNode) : e.parentNode.childNodes).filter((n) => n instanceof Element) : [e]);
 	const nthMatch = (pos, { a, b }) => (a === 0 ? pos === b : (pos - b) / a >= 0 && (pos - b) % a === 0);
 	// `:dir()`: an element's directionality as HTML defines it, from the
 	// nearest `dir` attribute (`ltr`, `rtl`, or `auto` and `<bdi>`: the
@@ -4449,7 +4735,7 @@
 	const plainList = (list) => (list._plain ??= list.every((x) => x.steps.every((st) => !st.c.pseudos.length && !st.c.scope && !st.c.nest && !st.c.pe)));
 	const readsStyleAttr = (list) => (list._readsStyle ??= list.some((x) => x.steps.some((st) => st.c.attrs.some((a) => a.name === "style"))));
 	const qsa = (root, sel, first) => {
-		touch();
+		touch(root);
 		const list = compileList(sel);
 		const topMask = topLayerMask(list);
 		if (topMask) return qsaTopLayer(root, topMask, first);
@@ -4645,7 +4931,7 @@
 		}
 		return out;
 	};
-	const nodeList = (arr) => Object.assign(arr, { item: (i) => arr[i] ?? null });
+	const nodeList = L.lists.nodes;
 	for (const C of [Element, DocumentFragment]) {
 		C.prototype.querySelector = function (sel) {
 			return qsa(this, sel, true)[0] ?? null;
@@ -4655,13 +4941,12 @@
 		};
 		C.prototype.getElementsByClassName = function (names) {
 			const ns = String(names).trim().split(/\s+/).filter(Boolean);
-			if (!ns.length) return nodeList([]);
-			return nodeList([...descendants(this)].filter((e) => ns.every((n) => e.classList.contains(n))));
+			return liveList(() => (ns.length === 0 ? [] : [...descendants(this)].filter((e) => ns.every((n) => elClassList(e).includes(n)))));
 		};
 		C.prototype.getElementsByTagName = function (tag) {
-			touch();
+			touch(this);
 			const t = String(tag).toLowerCase();
-			return nodeList([...descendants(this)].filter((e) => t === "*" || e.localName.toLowerCase() === t));
+			return nodesList(() => [...descendants(this)].filter((e) => t === "*" || (e._prefix ? e.tagName : e.localName).toLowerCase() === t));
 		};
 	}
 	Element.prototype.matches = function (sel) {
@@ -4767,7 +5052,10 @@
 			cancelled = send(eventFor("beforeinput", { inputType: d.inputType, data }));
 			if (!cancelled && d.inputType === "insertText" && text !== null && D.textEvent) cancelled = send(D.textEvent(text));
 		}
-		if (!cancelled && d.inputType === "insertLineBreak" && el.localName === "input") changeIfEdited(el);
+		if (!cancelled && d.inputType === "insertLineBreak" && el.localName === "input") {
+			changeIfEdited(el);
+			if (el._hostKey === undefined) D.submitByEnter?.(el);
+		}
 		return { cancelled };
 	};
 	// The element under the pointer, as the UI reports it (`hover` events),
@@ -4782,7 +5070,6 @@
 			this.readyState = "complete";
 			this.visibilityState = "visible";
 			this.hidden = false;
-			this.title = "TIDAL";
 			this.cookie = "";
 			this.characterSet = "UTF-8";
 			this.contentType = "text/html";
@@ -4798,6 +5085,14 @@
 		get documentElement() {
 			return this.childNodes.find((n) => n instanceof Element) ?? null;
 		}
+		get title() {
+			return (this.documentElement?.querySelector("title")?.textContent ?? "").replace(/[\t\n\f\r ]+/g, " ").trim();
+		}
+		set title(v) {
+			let el = this.documentElement?.querySelector("title");
+			if (!el) el = this.head?.appendChild(this.createElement("title"));
+			if (el) el.textContent = String(v);
+		}
 		get head() {
 			return this.documentElement?.childNodes.find((n) => n.localName === "head") ?? null;
 		}
@@ -4805,7 +5100,7 @@
 			return this.documentElement?.childNodes.find((n) => n.localName === "body") ?? null;
 		}
 		get children() {
-			return this.childNodes.filter((n) => n instanceof Element);
+			return childrenOf(this);
 		}
 		get firstElementChild() {
 			return this.documentElement;
@@ -4977,6 +5272,11 @@
 	wimp._attrs.set("id", "wimp");
 	wimp._attrs.set("data-version", "2026.8.3");
 	const pointerCaptures = new Map();
+	// The element that holds the pointer (`setPointerCapture`): until it lets
+	// go it hears the moves wherever they are, and the pointer counts as on it.
+	const holder = () => [...pointerCaptures.values()].find((el) => el.isConnected) ?? null;
+	// Where the pointer went meanwhile: the `hover` event that said so.
+	let wentTo = null;
 	let mirroringFullscreen = false;
 	const syncFullscreenClass = (el, oldVal, newVal) => {
 		if (mirroringFullscreen || L.page) return;
@@ -4984,7 +5284,7 @@
 		const has = /\bis-fullscreen\b/.test(newVal ?? "");
 		if (had === has) return;
 		const shell = hosts.get("shell");
-		const firstDiv = wimp.children.find((c) => c.localName === "div") ?? null;
+		const firstDiv = elementsIn(wimp).find((c) => c.localName === "div") ?? null;
 		if (el !== shell && el !== firstDiv && el !== wimp) return;
 		mirroringFullscreen = true;
 		try {
@@ -5001,9 +5301,12 @@
 	};
 	// A plugin window's page (`L.page`, src/luna/page.rs) is a plain HTML
 	// document: its body holds the page, with no app shell in it.
+	const pageTitle = createEl("title");
 	for (const [p, c] of [
 		[doc, html],
 		[html, head],
+		[head, pageTitle],
+		[pageTitle, new Text("TIDAL")],
 		[html, body],
 		...(L.page ? [] : [[body, wimp]]),
 	]) {
@@ -5027,6 +5330,10 @@
 		player__repeat: "M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z",
 		player__maximize: "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z",
 		"general__lyrics-sync": "M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z",
+		general__link: { stroke: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" },
+		general__embed: { stroke: "M16 18l6-6-6-6M8 6l-6 6 6 6" },
+		"general__arrow-right": { stroke: "M9 18l6-6-6-6" },
+		sidebar__plus: { stroke: "M5 12h14M12 5v14" },
 		player__heart: "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z",
 	};
 	// Not in a plugin window's page: that document is the page's alone.
@@ -5184,6 +5491,7 @@
 	let fsElement = null;
 	const purgeDetachedState = (root) => {
 		if (!root) return;
+		holdHover(root);
 		const visit = (n) => {
 			unhover(n);
 			unpress(n);
@@ -5370,6 +5678,7 @@
 		for (const { cb, plugin } of q.values()) {
 			const prev = L.running;
 			L.running = plugin;
+			if (L.turn !== plugin) L.turn = undefined;
 			try {
 				cb(t);
 			} catch (err) {
@@ -5424,14 +5733,38 @@
 
 	// ---------------------------------------------------------------- resize / intersection observers
 	const sizeObservers = new Set();
+	// An element's box without its borders and paddings, placed in it.
+	const contentRect = (el, { width, height }) => {
+		const style = width || height ? g.getComputedStyle(el) : null;
+		const px = (k) => (style && parseFloat(style.getPropertyValue(k))) || 0;
+		const [t, r, b, l] = ["top", "right", "bottom", "left"].map((side) => px(`padding-${side}`));
+		const line = (side) => px(`border-${side}-width`);
+		return new g.DOMRectReadOnly(l, t, Math.max(0, width - l - r - line("left") - line("right")), Math.max(0, height - t - b - line("top") - line("bottom")));
+	};
+	class ResizeObserverEntry {
+		constructor(target, rect) {
+			const size = (width, height) => Object.freeze([{ inlineSize: width, blockSize: height }]);
+			this.target = target;
+			this.contentRect = contentRect(target, rect);
+			this.borderBoxSize = size(rect.width, rect.height);
+			this.contentBoxSize = this.devicePixelContentBoxSize = size(this.contentRect.width, this.contentRect.height);
+		}
+	}
+	g.ResizeObserverEntry = ResizeObserverEntry;
+	class IntersectionObserverEntry {
+		constructor(init) {
+			Object.assign(this, init);
+		}
+	}
+	g.IntersectionObserverEntry = IntersectionObserverEntry;
 	class ResizeObserver {
 		constructor(cb) {
 			this._cb = cb;
 			this._t = new Map();
-			this._plugin = L.currentPlugin();
+			setOwner(this, L.currentPlugin());
 		}
 		observe(el) {
-			touch();
+			touch(el);
 			// Already observed: nothing new, as in a browser (tidal-genres
 			// observes every row again after each change on the page).
 			if (this._t.has(el)) return;
@@ -5450,16 +5783,15 @@
 		_check() {
 			const entries = [];
 			for (const [el, last] of this._t) {
-				const r = el.getBoundingClientRect();
+				const r = el._laidRect();
 				const sig = `${r.width}x${r.height}`;
 				if (sig === last) continue;
 				this._t.set(el, sig);
-				const box = [{ inlineSize: r.width, blockSize: r.height }];
-				entries.push({ target: el, contentRect: { x: 0, y: 0, top: 0, left: 0, width: r.width, height: r.height, right: r.width, bottom: r.height }, borderBoxSize: box, contentBoxSize: box, devicePixelContentBoxSize: box });
+				entries.push(new ResizeObserverEntry(el, r));
 			}
 			if (entries.length)
 				try {
-					runAs(this._plugin, () => this._cb.call(this, entries, this));
+					runAs(ownerOf(this), () => this._cb.call(this, entries, this));
 				} catch (err) {
 					L.reportError(err);
 				}
@@ -5488,14 +5820,14 @@
 			this._cb = cb;
 			this._t = new Map();
 			this.root = opts.root ?? null;
-			this.rootMargin = opts.rootMargin ?? "0px";
-			this._margin = parseRootMargin(this.rootMargin);
+			this._margin = parseRootMargin(opts.rootMargin);
+			this.rootMargin = this._margin.map(([n, percent]) => `${n}${percent ? "%" : "px"}`).join(" ");
 			const th = opts.threshold ?? 0;
 			this.thresholds = Array.isArray(th) ? th : [th];
-			this._plugin = L.currentPlugin();
+			setOwner(this, L.currentPlugin());
 		}
 		observe(el) {
-			touch();
+			touch(el);
 			// Already observed: nothing new, as in a browser (tidal-genres
 			// observes every row again after each change on the page).
 			if (this._t.has(el)) return;
@@ -5535,11 +5867,11 @@
 				const sig = `${inter}:${bucket}`;
 				if (sig === last) continue;
 				this._t.set(el, sig);
-				entries.push({ target: el, isIntersecting: inter, intersectionRatio: ratio, boundingClientRect: r, rootBounds: rr, intersectionRect: rectObj([Math.max(r.left, rr.left), Math.max(r.top, rr.top), ix, iy]), time: g.performance.now(), isVisible: inter });
+				entries.push(new IntersectionObserverEntry({ target: el, isIntersecting: inter, intersectionRatio: ratio, boundingClientRect: r, rootBounds: rr, intersectionRect: rectObj([Math.max(r.left, rr.left), Math.max(r.top, rr.top), ix, iy]), time: g.performance.now(), isVisible: inter }));
 			}
 			if (entries.length)
 				try {
-					runAs(this._plugin, () => this._cb.call(this, entries, this));
+					runAs(ownerOf(this), () => this._cb.call(this, entries, this));
 				} catch (err) {
 					L.reportError(err);
 				}
@@ -5616,6 +5948,7 @@
 			const el = vnodes.get(Number(id));
 			if (el && Array.isArray(r) && r.length === 4) el._rect = r.map(Number);
 		}
+		movedHosts = new Map(tree.moved);
 		const first = laterTree === null;
 		laterTree = tree;
 		if (first)
@@ -5630,39 +5963,31 @@
 	// ---------------------------------------------------------------- unload hygiene
 	// A plugin's observers, frame callbacks and listeners go with it.
 	const dropPlugin = (plugin) => {
-		for (const o of [...observers]) if (o._plugin === plugin) o.disconnect();
-		for (const o of [...sizeObservers]) if (o._plugin === plugin) o.disconnect();
+		for (const o of [...observers]) if (ownerOf(o) === plugin) o.disconnect();
+		for (const o of [...sizeObservers]) if (ownerOf(o) === plugin) o.disconnect();
 		for (const [id, r] of rafQ) if (r.plugin === plugin) rafQ.delete(id);
 		const strip = (t) => {
 			if (t._onBy) {
 				for (const type of Object.keys(t._onBy)) {
 					const rec = t._onBy[type];
 					if (!rec?.stack || !dropStackPlugin(rec.stack, plugin)) continue;
-					const top = rec.stack.length ? rec.stack[rec.stack.length - 1] : null;
-					const nextFn = top ? top.val : rec.base;
-					const nextPlugin = top ? top.plugin : undefined;
+					const top = calls.of(rec.stack.at(-1));
+					const nextFn = top ? top.cb : rec.base;
+					const nextPlugin = top?.plugin;
 					if (!rec.stack.length) delete t._onBy[type];
 					(t._on ??= {})[type] = nextFn;
 					const ls = (t._ls ??= new Map());
 					if (nextFn) {
 						if (!t._onRec?.[type]) {
 							t._onRec ??= {};
-							const entry = {
-								cb(ev) {
-									const f = t._on?.[type];
-									if (typeof f === "function" && f.call(this, ev) === false) ev.preventDefault();
-								},
-								capture: false,
-								once: false,
-								passive: false,
-								plugin: nextPlugin,
-							};
+							const entry = { capture: false, once: false, passive: false, plugin: nextPlugin };
 							t._onRec[type] = entry;
 							if (!ls.has(type)) ls.set(type, []);
 							ls.get(type).push(entry);
 						} else {
 							t._onRec[type].plugin = nextPlugin;
 						}
+						handles(t._onRec[type], nextFn, nextPlugin);
 						listensChanged();
 					} else if (t._onRec?.[type]) {
 						const arr = ls.get(type);
@@ -5707,9 +6032,12 @@
 		strip(doc);
 		const dropInTree = (root) => {
 			for (const e of descendants(root)) strip(e);
-			// Elements (and <style> sheets) it added and did not take away.
+			// Elements (and <style> sheets) and text it added and did not take away.
 			const left = [];
-			for (const e of descendants(root)) if (e._by === plugin) left.push(e);
+			for (const e of descendants(root)) {
+				if (e._by === plugin) left.push(e);
+				else for (const c of e.childNodes) if (!(c instanceof Element) && c._by === plugin) left.push(c);
+			}
 			for (const e of left) e.parentNode?._detach(e);
 		};
 		dropInTree(doc);
@@ -5953,7 +6281,7 @@
 			if (n?.same) {
 				const o = lastNodes.get(n.key);
 				if (!o) throw new Error(`host tree: ${n.key} came as before without a tree before it`);
-				n = nodes[i] = { key: o.key, parent: o.parent, tag: o.tag, attrs: o.attrs, text: o.text, value: o.value, rect: n.rect, scroll: n.scroll };
+				n = nodes[i] = { key: o.key, parent: o.parent, tag: o.tag, attrs: o.attrs, text: o.text, value: o.value, stand_in: o.stand_in, rect: n.rect, scroll: n.scroll };
 			}
 			if (n?.key !== undefined && !next.has(n.key)) next.set(n.key, n);
 		}
@@ -5966,6 +6294,23 @@
 		if (a === undefined || a.length !== b.length) return false;
 		for (let i = 0; i < a.length; i++) if (a[i]?.[0] !== b[i]?.[0] || a[i]?.[1] !== b[i]?.[1]) return false;
 		return true;
+	};
+	// A sample of the app's goes beside `parent`'s children (`allKids`).
+	const putAside = (el, parent) => {
+		if (el.parentNode === parent) return;
+		takeOut(el);
+		(parent._aside ??= []).push(el);
+		el.parentNode = parent;
+		markStructDirty(el);
+	};
+	// An element of the app's leaves the page.
+	const takeOut = (el) => {
+		if (!el._isAside) return el.remove();
+		const beside = el.parentNode?._aside;
+		if (!beside) return;
+		beside.splice(beside.indexOf(el), 1);
+		el.parentNode = null;
+		markStructDirty(null);
 	};
 	// Count of anchor trees received, so waits for TIDAL's elements can tell
 	// whether the app has drawn since they began.
@@ -6004,6 +6349,35 @@
 			}
 			if (resized || pageChanged || !synced) hostDomChanged = true;
 			synced = true;
+			// What went leaves whole, as React unmounts a subtree: only its
+			// top element is taken from its parent, the rest stays inside it
+			// (a plugin holding a row that went still finds its cells, and a
+			// badge in a cell its row; an observer hears of the top alone).
+			const letGo = (gone) => {
+				if (gone.size) hostDomChanged = true;
+				for (const [el, k] of gone) {
+					hosts.delete(k);
+					if (el.parentNode && !el._pluginMoved && !gone.has(el.parentNode)) takeOut(el);
+				}
+				for (const el of gone.keys()) {
+					el._hostKey = undefined;
+					if (el.parentNode && !(el._inInjSelf > 0) && !(el.parentNode instanceof Element && (SKIP.has(el.parentNode.localName) || el.parentNode._sprite)) && !SKIP.has(el.localName) && !el._sprite && el !== html && el !== body && el !== wimp) {
+						el._inInjSelf = 1;
+						for (let p = el.parentNode; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) + 1;
+						bumpInjVer(el);
+					}
+				}
+			};
+			// Another context menu opened: its elements are new ones, not the
+			// last one's with what plugins did to them.
+			const menu = tree.menu ?? 0;
+			if (menu !== menuOpen) {
+				menuClosed = menuOpen !== 0;
+				menuOpen = menu;
+				const old = new Map();
+				for (const [k, el] of hosts) if (k.startsWith("contextmenu")) old.set(el, k);
+				letGo(old);
+			}
 			const seen = new Set();
 			const order = new Map();
 			for (const n of tree.nodes ?? []) {
@@ -6013,9 +6387,10 @@
 				seen.add(n.key);
 				const tag = String(n.tag || "div");
 				let el = hosts.get(n.key);
-				if (el && el.localName.toLowerCase() !== tag.toLowerCase()) {
+				const aside = !!n.stand_in;
+				if (el && (el.localName.toLowerCase() !== tag.toLowerCase() || el._isAside !== aside)) {
 					hostDomChanged = true;
-					el.remove();
+					takeOut(el);
 					hosts.delete(n.key);
 					el = undefined;
 				}
@@ -6040,9 +6415,11 @@
 					el = createEl(tag, tag === "svg" ? SVG_NS : undefined);
 					el._hostKey = n.key;
 					el._hostAttrs = new Map();
+					el._isAside = aside;
 					hosts.set(n.key, el);
 				}
 				el._hostParent = parent;
+				el._standIn = aside || !!parent._standIn;
 				// attributes: apply what the host changed since last time
 				if (fresh || !same) {
 					hostDomChanged = true;
@@ -6082,28 +6459,16 @@
 					el._hostValue = value;
 					el._value = undefined;
 				}
+				if (aside) {
+					putAside(el, parent);
+					continue;
+				}
 				if (!order.has(parent)) order.set(parent, []);
 				order.get(parent).push(el);
 			}
-			// What went leaves whole, as React unmounts a subtree: only its
-			// top element is taken from its parent, the rest stays inside it
-			// (a plugin holding a row that went still finds its cells, and a
-			// badge in a cell its row; an observer hears of the top alone).
 			const gone = new Map();
 			for (const [k, el] of hosts) if (!seen.has(k)) gone.set(el, k);
-			if (gone.size) hostDomChanged = true;
-			for (const [el, k] of gone) {
-				hosts.delete(k);
-				if (el.parentNode && !el._pluginMoved && !gone.has(el.parentNode)) el.remove();
-			}
-			for (const el of gone.keys()) {
-				el._hostKey = undefined;
-				if (el.parentNode && !(el._inInjSelf > 0) && !(el.parentNode instanceof Element && (SKIP.has(el.parentNode.localName) || el.parentNode._sprite)) && !SKIP.has(el.localName) && !el._sprite && el !== html && el !== body && el !== wimp) {
-					el._inInjSelf = 1;
-					for (let p = el.parentNode; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) + 1;
-					bumpInjVer(el);
-				}
-			}
+			letGo(gone);
 			// placement: host children in tree order; plugin nodes keep their spot.
 			// The deepest parents first, as React commits a new subtree: it is
 			// put together while detached and goes in as one node, so a new
@@ -6150,6 +6515,7 @@
 			const el = vnodes.get(Number(id));
 			if (el && Array.isArray(r) && r.length === 4) el._rect = r.map(Number);
 		}
+		movedHosts = new Map(tree.moved);
 		const after = () => {
 			if (resized) dispatch(winTarget, new g.Event("resize"));
 			checkGeometry();
@@ -6160,6 +6526,12 @@
 		};
 		if (forced) Promise.resolve().then(after);
 		else after();
+		// The open context menu is gone (`contextMenu/CLOSE`, as TIDAL
+		// dispatches however it closes).
+		if (menuClosed) {
+			menuClosed = false;
+			Promise.resolve().then(() => L.contextMenuClosed?.());
+		}
 		// TIDAL announces each rendered page; DOM plugins hook their elements then.
 		if (pageChanged) {
 			pageChanged = false;
@@ -6175,13 +6547,16 @@
 	};
 	let synced = false;
 	let pageChanged = false;
+	// The open context menu's number (`HostTree::menu`), 0 with none open.
+	let menuOpen = 0;
+	let menuClosed = false;
 	D.sync = sync;
 
 	// ---------------------------------------------------------------- input from the UI
 	const eventFor = (type, data) => {
 		const d = data && typeof data === "object" ? data : {};
 		const noBubble = /^(mouseenter|mouseleave|pointerenter|pointerleave|focus|blur|scroll|resize|load|error)$/.test(type);
-		const init = { view: g, ...d, bubbles: !noBubble, cancelable: !/^(scroll|resize|focus|blur|focusin|focusout|input|change|search|select|selectionchange|mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type), composed: !/^(change|select)$/.test(type) };
+		const init = { view: g, ...d, bubbles: !noBubble, cancelable: !/^(scroll|resize|focus|blur|focusin|focusout|input|change|search|select|selectionchange|mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type), composed: !/^(change|select|scroll|scrollend|resize|load|error|toggle|mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type) };
 		if (/^key/.test(type)) {
 			init.keyCode ??= keyCodeOf(init.key);
 			init.which ??= init.keyCode;
@@ -6221,32 +6596,37 @@
 	// The pointer went from `from` to `to` (`null`: no element, outside the
 	// window): the events Chromium fires on the way, pointer events first,
 	// then mouse events. `*out` on the element left and `*over` on the one
-	// entered, which bubble and name each other as `relatedTarget`; `*leave`
-	// on each element left, innermost first, and `*enter` on each entered,
-	// outermost first, which do not bubble. A plugin's own elements get
-	// theirs from the UI where it draws them, so only TIDAL's get them here.
+	// entered, which bubble; `*leave` on each element left, innermost first,
+	// and `*enter` on each entered, outermost first, the document last and
+	// first, which do not. Each names the other end as `relatedTarget`.
+	// `gone`: `from` only held the element left, which is out of the document
+	// and hears nothing.
 	let crossListened = false;
-	const cross = (from, to, d) => {
+	const cross = (from, to, d, gone) => {
 		if (!crossListened) return;
-		const app = (n) => n instanceof Element && n._hostKey !== undefined;
 		const up = (n) => {
 			const out = [];
-			for (let e = n; e instanceof Element; e = e.parentNode) out.push(e);
+			for (let e = n; e; e = parentForEvents(e)) out.push(e);
 			return out;
 		};
 		const above = up(from);
 		const below = up(to);
 		const inTo = new Set(below);
 		const inFrom = new Set(above);
-		const left = above.filter((e) => !inTo.has(e) && app(e));
-		const entered = below.filter((e) => !inFrom.has(e) && app(e)).reverse();
-		if (!app(from) && !app(to) && !left.length && !entered.length) return;
+		const boxed = (n) => n !== winTarget && !(n instanceof ShadowRoot);
+		const left = above.filter((n) => boxed(n) && !inTo.has(n));
+		const entered = below.filter((n) => boxed(n) && !inFrom.has(n)).reverse();
+		// Most elements on the way have no listener: an event is made only
+		// where one hears it.
+		const fire = (type, n, path, bubbles, related) => {
+			const hears = (p) => p._ls?.get(type)?.some((l) => bubbles || p === n || l.capture);
+			if (path.some(hears)) dispatch(n, eventFor(type, { ...d, relatedTarget: related }));
+		};
 		for (const kind of ["pointer", "mouse"]) {
-			const init = (related) => ({ ...d, relatedTarget: related, pointerId: 1, pointerType: "mouse", isPrimary: true });
-			if (app(from)) dispatch(from, eventFor(`${kind}out`, init(to)));
-			for (const e of left) dispatch(e, eventFor(`${kind}leave`, init(to)));
-			if (app(to)) dispatch(to, eventFor(`${kind}over`, init(from)));
-			for (const e of entered) dispatch(e, eventFor(`${kind}enter`, init(from)));
+			if (from && !gone) fire(`${kind}out`, from, above, true, to);
+			for (const n of left) fire(`${kind}leave`, n, above, false, to);
+			if (to) fire(`${kind}over`, to, below, true, from);
+			for (const n of entered) fire(`${kind}enter`, n, below, false, from);
 		}
 	};
 	const handleEvent = ({ target, type, data }) => {
@@ -6262,15 +6642,26 @@
 			return;
 		}
 		if (type === "hover") {
-			// Pointer moved onto another element: only `:hover` styles change.
+			wentTo = holder() && { target, type, data };
+			if (wentTo) el = holder();
+			// Pointer moved onto another element: `:hover` styles change, and
+			// it fires the events of crossing over. The plugin elements there
+			// come with their boxes, which a listener may ask for.
+			const { boxes, ...at } = data && typeof data === "object" ? data : {};
+			for (const [id, ...rect] of boxes ?? []) {
+				const n = vnodes.get(Number(id));
+				if (n && rect.length === 4) n._rect = rect.map(Number);
+			}
 			if (hovered !== el) {
-				const was = hovered;
+				// One taken out of the document lost its hover as it went.
+				const was = hovered?.isConnected ? hovered : null;
+				const held = !was && hoverHeld?.isConnected ? hoverHeld : null;
 				hovered = el;
+				hoverHeld = null;
 				const reach = L.css?.hoverReach?.() ?? null;
 				if (reach === "all") markDirty();
-				// One taken out of the document lost its hover as it went.
-				else if (reach) hoverMoved(was?.isConnected ? was : null, el, reach);
-				cross(was?.isConnected ? was : null, el, data && typeof data === "object" ? data : {});
+				else if (reach) hoverMoved(was, el, reach);
+				cross(was ?? held, el, at, held !== null);
 			}
 			return;
 		}
@@ -6310,27 +6701,34 @@
 			return;
 		}
 		if (!el) el = /^key/.test(type) ? (focused ?? body) : body;
-		if (type === "pointermove" || type === "pointerup" || type === "pointercancel") {
+		if (type === "pointermove" || type === "mousemove" || type === "pointerup" || type === "pointercancel") {
 			const pid = Number(d.pointerId ?? 1);
 			const cap = pointerCaptures.get(pid);
 			if (cap && cap.isConnected) el = cap;
 			else if (cap) pointerCaptures.delete(pid);
 		}
 		if ((type === "input" || type === "change") && d.value !== undefined) {
-			const was = [el.checked, el.value];
+			const was = [el.checked, el.value, el._typed];
 			if (d.checked !== undefined) el._checked = !!d.checked;
 			if (el.localName === "select") el.value = String(d.value);
 			else el._value = String(d.value);
+			// On the way to a number (`-`, `1.`, `2e`) a number field shows what
+			// is typed, and its value is the number so far or nothing.
+			if (el.type === "number") {
+				el._typed = el._value;
+				el._value = el._value.replace(/\.$/, "");
+			}
 			if (el._hostKey !== undefined) el._hostValue = String(d.value);
 			else bumpInjVer(el);
 			// What the UI shows of a box, a field or a choice is the
 			// overlay's value, so a change it made goes out as one (and
 			// `:checked` styles follow it), whatever else is or is not
 			// changing the page.
-			if (el.checked !== was[0] || el.value !== was[1]) markDirty();
+			if (el.checked !== was[0] || el.value !== was[1] || el._typed !== was[2]) markDirty();
 			// The user typed in a text field: its `change` comes on Enter
 			// or when it loses focus (`changeIfEdited`), not from the UI.
 			if (type === "input" && d.inputType !== undefined) el._userEdit = true;
+			if (d.edit !== undefined) el._heard = d.edit;
 		}
 		// The user moved focus (a click in a field, Tab): Chromium's
 		// focus events. A field the user leaves reports `blur`.
@@ -6378,9 +6776,11 @@
 				const cap = pointerCaptures.get(pid);
 				if (cap) {
 					pointerCaptures.delete(pid);
+					listensChanged();
 					dispatch(cap, new PointerEvent("lostpointercapture", { pointerId: pid, bubbles: true }));
 				}
 			}
+			if (wentTo && !holder()) handleEvent(wentTo);
 			// A right-click a listener cancelled, or stopped before TIDAL's
 			// root heard it: TIDAL's own menu does not open.
 			if (type === "contextmenu") return { cancelled: ev.defaultPrevented || (wimp.contains(el) && !ev._root) };
@@ -6391,6 +6791,7 @@
 		if (type === "scroll") checkGeometry();
 	};
 	D.event = handleEvent;
+	Object.assign(D, { changeIfEdited, clickWith, dispatch, eventFor, keystroke, listenQuietly, runAs, setRaw });
 
 	// ---------------------------------------------------------------- overlay
 	let vnodes = new Map();
@@ -6401,7 +6802,7 @@
 	const listenTypes = (n) => {
 		if (!n._ls?.size && !n._on) return NO_TYPES;
 		const out = [];
-		if (n._ls) for (const k of n._ls.keys()) out.push(k);
+		if (n._ls) for (const [k, arr] of n._ls) if (arr.some((l) => !l.quiet)) out.push(k);
 		if (n._on) for (const [k, v] of Object.entries(n._on)) if (v) out.push(k);
 		return out.length ? out : NO_TYPES;
 	};
@@ -6426,6 +6827,13 @@
 	const MAX_OVERLAY_NODES = 10000;
 	let nodeBudget = MAX_OVERLAY_NODES;
 	let overBudget = false;
+	// How many boxes the overlay nests: the UI draws each inside the one
+	// around it, on the main thread's stack, and the runtime's JSON reader
+	// takes 127 levels, two for an element. What a box further in holds
+	// takes its place.
+	const MAX_NESTING = 56;
+	const WHOLE = /^(svg|select|video|canvas)$/;
+	const holdsBoxes = (el) => !WHOLE.test(el.localName) && !SKIP.has(el.localName) && D.flatKids(el).some((k) => k instanceof Element);
 	let warnedBudget = false;
 	// `var(--x)` in SVG markup takes the variables in scope at the element, so
 	// a custom property set on an ancestor (star-ratings' `--star-on` per
@@ -6438,6 +6846,17 @@
 				})
 			: m;
 	const memoStack = [];
+	// A plugin element listens for the pointer crossing into it or out of it.
+	let nodesCrossed = false;
+	const noteCrossed = () => {
+		nodesCrossed = true;
+		if (memoStack.length) memoStack.at(-1).crossed = true;
+	};
+	// Boxes in one another below the element being built, itself included.
+	const noteTall = (below) => {
+		const top = memoStack.at(-1);
+		if (top) top.tall = Math.max(top.tall, below + 1);
+	};
 	const regVNode = (id, node) => {
 		vnodes.set(id, node);
 		if (memoStack.length) memoStack.at(-1).vnodes.push([id, node]);
@@ -6481,12 +6900,15 @@
 			(!memo.hasMedia || memo.mediaVer === mediaVer) &&
 			!n._before &&
 			!slotStyled.has(n) &&
-			nodeBudget >= memo.count
+			nodeBudget >= memo.count &&
+			memoStack.length + memo.tall <= MAX_NESTING + 1
 		) {
 			nodeBudget -= memo.count;
+			noteTall(memo.tall);
 			for (let i = 0; i < memo.vnodes.length; i++) regVNode(memo.vnodes[i][0], memo.vnodes[i][1]);
 			for (let i = 0; i < memo.shown.length; i++) regShown(memo.shown[i][0], memo.shown[i][1]);
 			if (memo.hasMedia && memoStack.length) memoStack.at(-1).hasMedia = true;
+			if (memo.crossed) noteCrossed();
 			return memo.v;
 		}
 		const startBudget = nodeBudget;
@@ -6496,6 +6918,7 @@
 		const frame = {
 			vnodes: [],
 			shown: [],
+			tall: 1,
 			hasMedia: n.localName === "img",
 			ok: !n._before && !slotStyled.has(n) && !treeOf(n) && n.localName !== "canvas" && n.localName !== "video" && !(n.localName === "input" && inputType === "range"),
 		};
@@ -6523,6 +6946,7 @@
 			}
 			const ls = listensUp(n, anchor);
 			if (ls.length) v.listens = ls;
+			if (ls.some((t) => CROSSING.test(t))) noteCrossed();
 			if (n.localName === "svg") {
 				const SVG_CSS_ATTRS = ["fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "opacity"];
 				const SVG_SHAPES = new Set(["svg", "g", "rect", "circle", "ellipse", "path", "polygon", "polyline", "line", "text", "tspan"]);
@@ -6576,7 +7000,8 @@
 				if (key != null) v.markup = `video:${key}`;
 			}
 			if (isInputLike) {
-				v.value = inputType === "checkbox" || inputType === "radio" ? (n.checked ? "true" : "false") : n.value;
+				v.value = inputType === "checkbox" || inputType === "radio" ? (n.checked ? "true" : "false") : inputType === "number" ? (n._typed ?? n.value) : n.value;
+				if (n._heard) v.heard = n._heard;
 				if (inputType === "range" && L.css?.rangeParts) {
 					const parts = L.css.rangeParts(n);
 					if (parts?.track) v.track = parts.track;
@@ -6584,9 +7009,13 @@
 				}
 			}
 			const kids = [];
+			const full = memoStack.length >= MAX_NESTING;
 			const addKids = (of, inh) => {
 				for (const c of D.flatKids(of)) {
-					if (c instanceof Element && c.localName === "slot" && treeOf(c) && (comp.get(c)?.display ?? "contents") === "contents") {
+					const unboxed = full && c instanceof Element && holdsBoxes(c);
+					if (unboxed) frame.ok = false;
+					if (unboxed && String(comp.get(c)?.display ?? "").trim() === "none") continue;
+					if (unboxed || (c instanceof Element && c.localName === "slot" && treeOf(c) && (comp.get(c)?.display ?? "contents") === "contents")) {
 						const st = comp.get(c);
 						let next = inh;
 						for (const k of LIFT_INHERITED) if (st?.[k] !== undefined) next = { ...next, [k]: st[k] };
@@ -6632,14 +7061,16 @@
 		} finally {
 			memoStack.pop();
 			const parentFrame = memoStack.at(-1);
+			noteTall(frame.tall);
 			if (parentFrame) {
 				for (let i = 0; i < frame.vnodes.length; i++) parentFrame.vnodes.push(frame.vnodes[i]);
 				for (let i = 0; i < frame.shown.length; i++) parentFrame.shown.push(frame.shown[i]);
 				if (frame.hasMedia) parentFrame.hasMedia = true;
+				if (frame.crossed) parentFrame.crossed = true;
 				if (!frame.ok || overBudget) parentFrame.ok = false;
 			}
 			if (frame.ok && !overBudget && !slotStyled.has(n) && v) {
-				n._vMemo = { ver, lsVer, anchor, st: stNow, boxes: boxesNow, topLayer: topLayerNow, hasMedia: frame.hasMedia, mediaVer, count: startBudget - nodeBudget, vnodes: frame.vnodes, shown: frame.shown, v };
+				n._vMemo = { ver, lsVer, anchor, st: stNow, boxes: boxesNow, topLayer: topLayerNow, hasMedia: frame.hasMedia, crossed: frame.crossed === true, mediaVer, count: startBudget - nodeBudget, tall: frame.tall, vnodes: frame.vnodes, shown: frame.shown, v };
 			} else {
 				n._vMemo = null;
 			}
@@ -6824,6 +7255,7 @@
 		// Some element or the document listens for the pointer crossing
 		// into or out of an element (`mouseover`, `mouseleave`, ...).
 		let crossings = false;
+		nodesCrossed = false;
 		const injected = [];
 		const push = (anchor, position, node) => {
 			const last = injected.at(-1);
@@ -6961,7 +7393,7 @@
 				const [above, aboveInside] = earlyOn(up);
 				const inside = up === wimp || aboveInside;
 				const ls = n._ls?.get("click");
-				const own = !!(ls?.some((l) => l.capture || inside) || (inside && typeof n._on?.click === "function"));
+				const own = !!(ls?.some((l) => !l.quiet && (l.capture || inside)) || (inside && typeof n._on?.click === "function"));
 				v = [above || own, inside];
 				earlyCache.set(n, v);
 				return v;
@@ -7058,7 +7490,8 @@
 				el._ovMemo = { st, ps, sel, gone, up, hidden, invisible, hostClass, curClass, ls, early, animGen, keep, o };
 				if (keep) hostsOut[key] = o;
 			}
-			const docLs = [...new Set([...listenTypes(doc), ...listenTypes(winTarget), ...listenTypes(body), ...listenTypes(html)])].sort();
+			const held = holder() ? listensUp(holder()).filter((t) => /^(pointer|mouse)move$/.test(t)) : [];
+			const docLs = [...new Set([...listenTypes(doc), ...listenTypes(winTarget), ...listenTypes(body), ...listenTypes(html), ...held])].sort();
 			if (docLs.length) hostsOut[""] = { listens: docLs };
 			if (!crossings && docLs.some((t) => CROSSING.test(t))) crossings = true;
 			lastHostOut = hostsOut;
@@ -7078,14 +7511,14 @@
 		if (imageOverrides && Object.keys(imageOverrides).length) ov.image_overrides = imageOverrides;
 		// The pointer's element is wanted for `:hover` rules, and for the
 		// listeners of the events it fires crossing into another one.
-		crossListened = crossings;
-		if (css.hover || crossings) ov.hover = true;
+		crossListened = crossings || nodesCrossed;
+		if (css.hover || crossListened) ov.hover = true;
 		// A press held is wanted for `:active` rules.
 		if (css.active) ov.active = true;
 		// Any `keydown` listener on window, document, html or body (capture or
 		// bubbling) requests key-first delivery so plugins like PlayerKeyScroller
 		// and NativeFullscreen receive keys before host shortcuts consume them.
-		const keyFirst = (n, any) => !!n._ls?.get("keydown")?.some((l) => any || l.capture) || (any && typeof n._on?.keydown === "function");
+		const keyFirst = (n, any) => !!n._ls?.get("keydown")?.some((l) => !l.quiet && (any || l.capture)) || (any && typeof n._on?.keydown === "function");
 		if (keyFirst(winTarget, true) || keyFirst(doc, true) || keyFirst(html, true) || keyFirst(body, true)) ov.keys_first = true;
 		const measure = [];
 		if (askedRects) {
@@ -7355,6 +7788,7 @@
 		return domCall(kind, json);
 	};
 	const domCall = (kind, json) => {
+		L.turn = undefined;
 		const arg = json ? JSON.parse(json) : {};
 		switch (kind) {
 			case "sync":
@@ -7685,8 +8119,10 @@
 	D.evalCondExpr = evalCondExpr;
 	D.colorScheme = "dark";
 	D.reducedMotion = false;
+	class MediaQueryList extends Target {}
+	g.MediaQueryList = MediaQueryList;
 	g.matchMedia = (q) => {
-		const t = new Target();
+		const t = new MediaQueryList();
 		return Object.assign(t, { media: String(q), get matches() { return evalMedia(q); }, onchange: null, addListener() {}, removeListener() {} });
 	};
 	const SUPPORTED_PROPS = new Set([
@@ -7950,19 +8386,6 @@
 			if (!f) return 1;
 			return Number(typeof f === "function" ? f(n) : f.acceptNode(n));
 		}
-		// Every node under the root, in tree order (createNodeIterator).
-		_nodes() {
-			const out = [];
-			const walk = (n) => {
-				for (const c of n.childNodes ?? []) {
-					const r = this._accepts(c);
-					if (r === 1) out.push(c);
-					if (r !== 2) walk(c);
-				}
-			};
-			walk(this.root);
-			return out;
-		}
 		nextNode() {
 			let node = this.currentNode;
 			let r = 1;
@@ -8068,13 +8491,52 @@
 	}
 	g.TreeWalker = TreeWalker;
 	Document.prototype.createTreeWalker = (root, what, filter) => new TreeWalker(root, what, filter);
-	Document.prototype.createNodeIterator = (root, what, filter) => {
-		const w = new TreeWalker(root, what, filter);
-		let list = null;
-		const l = () => (list ??= w._nodes());
-		let i = -1;
-		return { nextNode: () => l()[++i] ?? null, previousNode: () => (i > 0 ? l()[--i] : null), detach() {}, root };
-	};
+	// The root and every node under it, in tree order. A node its filter
+	// rejects is passed over alone, unlike a tree walker's.
+	class NodeIterator {
+		constructor(root, what = 0xffffffff, filter = null) {
+			Object.assign(this, { root, whatToShow: what, filter });
+			const walker = new TreeWalker(root, what, filter);
+			const step = (n, forward) => {
+				if (forward) {
+					if (n.firstChild) return n.firstChild;
+					for (let t = n; t && t !== root; t = t.parentNode) if (t.nextSibling) return t.nextSibling;
+					return null;
+				}
+				if (n === root) return null;
+				let p = n.previousSibling;
+				if (!p) return n.parentNode;
+				while (p.lastChild) p = p.lastChild;
+				return p;
+			};
+			this.referenceNode = root;
+			this.pointerBeforeReferenceNode = true;
+			Object.defineProperty(this, "_go", {
+				value: (forward) => {
+					let n = this.referenceNode;
+					let stay = this.pointerBeforeReferenceNode === forward;
+					for (;;) {
+						if (!stay) n = step(n, forward);
+						stay = false;
+						if (!n) return null;
+						if (walker._accepts(n) !== 1) continue;
+						this.referenceNode = n;
+						this.pointerBeforeReferenceNode = !forward;
+						return n;
+					}
+				},
+			});
+		}
+		nextNode() {
+			return this._go(true);
+		}
+		previousNode() {
+			return this._go(false);
+		}
+		detach() {}
+	}
+	g.NodeIterator = NodeIterator;
+	Document.prototype.createNodeIterator = (root, what, filter) => new NodeIterator(root, what, filter);
 	// A boundary point (node, offset) as the child indices down to its node,
 	// then the offset: two points compare lexicographically, a prefix first.
 	const pointPath = (n, o) => {
@@ -8091,6 +8553,42 @@
 		if (root.nodeType === 3) out.push(root);
 		else for (const c of root.childNodes) textNodes(c, out);
 		return out;
+	};
+	// What lies between a range's points, in a fragment: copied, or taken
+	// out of the page.
+	const contentsOf = (range, take) => {
+		const [from, to] = [range._start(), range._end()];
+		// Settled for every node first: taking one moves the others.
+		const plan = (parent) => {
+			const out = [];
+			const at = pointPath(parent, 0).slice(0, -1);
+			parent.childNodes.forEach((node, i) => {
+				const [before, after] = [[...at, i], [...at, i + 1]];
+				if (cmpPath(after, from) <= 0 || cmpPath(to, before) <= 0) return;
+				if (cmpPath(from, before) <= 0 && cmpPath(after, to) <= 0) out.push({ node, whole: true });
+				else if (node instanceof CharacterData) out.push({ node, text: [node === range.startContainer ? range.startOffset : 0, node === range.endContainer ? range.endOffset : node._data.length] });
+				else out.push({ node, inner: plan(node) });
+			});
+			return out;
+		};
+		const apply = (steps, into) => {
+			for (const { node, whole, text, inner } of steps) {
+				if (whole) {
+					into.appendChild(take ? node : node.cloneNode(true));
+					continue;
+				}
+				const copy = node.cloneNode(false);
+				into.appendChild(copy);
+				if (text !== undefined) {
+					copy.data = node._data.slice(...text);
+					if (take) node.data = node._data.slice(0, text[0]) + node._data.slice(text[1]);
+				} else apply(inner, copy);
+			}
+			return into;
+		};
+		const root = range.commonAncestorContainer;
+		const steps = range.collapsed ? [] : root instanceof CharacterData ? [{ node: root, text: [range.startOffset, range.endOffset] }] : plan(root);
+		return apply(steps, new DocumentFragment());
 	};
 	class Range {
 		constructor() {
@@ -8184,13 +8682,37 @@
 			return f;
 		}
 		cloneContents() {
-			return new DocumentFragment();
+			return contentsOf(this, false);
 		}
-		deleteContents() {}
+		extractContents() {
+			const all = this.commonAncestorContainer;
+			let [node, offset] = [this.startContainer, this.startOffset];
+			if (!node.contains(this.endContainer)) {
+				while (node.parentNode !== all) node = node.parentNode;
+				[node, offset] = [all, all.childNodes.indexOf(node) + 1];
+			}
+			const out = contentsOf(this, true);
+			this.startContainer = this.endContainer = node;
+			this.startOffset = this.endOffset = offset;
+			return out;
+		}
+		deleteContents() {
+			this.extractContents();
+		}
 		insertNode(n) {
-			this.startContainer.insertBefore?.(n, this.startContainer.childNodes?.[this.startOffset] ?? null);
+			const { startContainer: at, startOffset: offset, collapsed } = this;
+			const last = n instanceof DocumentFragment ? n.lastChild : n;
+			if (at instanceof Text) at.parentNode.insertBefore(n, at.splitText(offset));
+			else at.insertBefore(n, at.childNodes[offset] ?? null);
+			if (collapsed && last) this.setEndAfter(last);
 		}
-		surroundContents() {}
+		surroundContents(parent) {
+			const inside = this.extractContents();
+			parent.replaceChildren();
+			this.insertNode(parent);
+			parent.appendChild(inside);
+			this.selectNode(parent);
+		}
 		detach() {}
 		// The text between the two points: the text nodes in between, cut at
 		// the ends.
@@ -8361,12 +8883,16 @@
 	// ---------------------------------------------------------------- fonts
 	class FontFace {
 		constructor(family, source, desc = {}) {
-			Object.assign(this, { family: String(family), source, status: "loaded", style: "normal", weight: "normal", display: "auto", ...desc });
-			this.loaded = Promise.resolve(this);
+			Object.assign(this, { family: String(family), source, status: "unloaded", style: "normal", weight: "normal", display: "auto", ...desc });
+			const { promise, resolve } = Promise.withResolvers();
+			this.loaded = promise;
+			Object.defineProperty(this, "_ready", { value: resolve });
 			this._by = L.currentPlugin?.();
 		}
 		load() {
-			return Promise.resolve(this);
+			this.status = "loaded";
+			this._ready(this);
+			return this.loaded;
 		}
 	}
 	g.FontFace = FontFace;
@@ -8389,6 +8915,7 @@
 		add: (f) => {
 			if (f && f._by === undefined) f._by = L.currentPlugin?.();
 			fontSet.add(f);
+			f?.load?.();
 			markDirty();
 			return fonts;
 		},
@@ -8653,7 +9180,7 @@
 			const local = colon >= 0 ? qname.slice(colon + 1) : qname;
 			i += m[0].length;
 			const el = createEl(local, SVG_NS);
-			if (colon >= 0) el.prefix = qname.slice(0, colon);
+			if (colon >= 0) el._prefix = qname.slice(0, colon);
 			let selfClose = false;
 			let closed = false;
 			for (;;) {
@@ -8703,6 +9230,7 @@
 		if (rootEl === null || stack.length !== 0) return fail("Incomplete XML document");
 		return d;
 	};
+	const HEAD_TAGS = words("base link meta noscript script style template title");
 	g.DOMParser = class DOMParser {
 		parseFromString(text, type) {
 			touch();
@@ -8712,28 +9240,67 @@
 			}
 			const d = new Document();
 			const svg = /svg|xml/.test(mime);
-			const h = createEl("html");
-			const b = createEl("body");
-			d.childNodes.push(h);
-			h.parentNode = d;
-			h.childNodes.push(createEl("head"), b);
-			for (const c of h.childNodes) c.parentNode = h;
+			const [h, head, b] = [createEl("html"), createEl("head"), createEl("body")];
+			const put = (parent, n) => {
+				parent.childNodes.push(n);
+				n.parentNode = parent;
+			};
+			put(d, h);
+			put(h, head);
+			put(h, b);
 			const nodes = parseHTML(String(text ?? ""), svg, "div");
 			if (svg && nodes.find((n) => n instanceof Element)) {
 				d.childNodes = [nodes.find((n) => n instanceof Element)];
 				d.childNodes[0].parentNode = d;
 				return d;
 			}
-			for (const n of nodes) {
-				b.childNodes.push(n);
-				n.parentNode = b;
-			}
+			// Its own `<html>`, `<head>` and `<body>`, or none: then what
+			// belongs in a head goes there until the first other thing.
+			let inBody = false;
+			const same = (to, from) => {
+				for (const [k, v] of from._attrs) if (!to._attrs.has(k)) to.setAttribute(k, v);
+			};
+			const place = (list) => {
+				for (const n of list) {
+					const name = n instanceof Element ? n.localName : "";
+					if (name === "html") {
+						same(h, n);
+						place([...n.childNodes]);
+					} else if (name === "head") {
+						same(head, n);
+						for (const c of n.childNodes) put(head, c);
+					} else if (name === "body") {
+						same(b, n);
+						inBody = true;
+						for (const c of n.childNodes) put(b, c);
+					} else if (!inBody && HEAD_TAGS.has(name)) put(head, n);
+					else if (inBody || !(n instanceof Text) || /\S/.test(n._data)) {
+						inBody ||= name !== "" || n instanceof Text;
+						put(b, n);
+					}
+				}
+			};
+			place(nodes);
 			return d;
 		}
 	};
+	// As XML: an empty element closes itself, and a namespace is declared
+	// where it starts (an image made from a drawn svg needs its own).
+	const serializeXML = (node, outer) => {
+		if (node instanceof Document || node instanceof DocumentFragment) return node.childNodes.map((n) => serializeXML(n, outer)).join("");
+		if (node instanceof Text) return escText(node._data);
+		if (!(node instanceof Element)) return serialize(node);
+		const ns = node.namespaceURI ?? "";
+		let s = `<${node.localName}`;
+		if (ns !== outer && !node._attrs.has("xmlns") && (ns !== "" || outer !== "")) s += ` xmlns="${ns}"`;
+		for (const k of node._attrs.keys()) s += ` ${k}="${escAttr(node.getAttribute(k) ?? "")}"`;
+		if (node._style?.length && !node._attrs.has("style")) s += ` style="${escAttr(node._style.cssText)}"`;
+		if (node.childNodes.length === 0 && (ns !== HTML_NS || VOID.has(node.localName))) return ns === HTML_NS ? `${s} />` : `${s}/>`;
+		return `${s}>${node.childNodes.map((n) => serializeXML(n, ns)).join("")}</${node.localName}>`;
+	};
 	g.XMLSerializer = class XMLSerializer {
 		serializeToString(n) {
-			return serialize(n);
+			return serializeXML(n, "");
 		}
 	};
 	g.requestIdleCallback = (cb) => setTimeout(() => cb({ didTimeout: false, timeRemaining: () => 10 }), 1);

@@ -583,7 +583,7 @@ pub fn kept_shelves(app: &mut App, ui: &mut Ui) {
                 {
                     app.actions.push(Action::Open(page));
                 }
-                egui::Popup::context_menu(&card.response)
+                widgets::context_popup(&card.response)
                     .id(widgets::menu_id(ui, "downloaded-menu", &head.uri))
                     .frame(widgets::menu_frame(&palette))
                     .show(|ui| {

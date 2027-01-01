@@ -237,6 +237,76 @@ fn is_http(uri: &str) -> bool {
     uri.starts_with("https://") || uri.starts_with("http://")
 }
 
+/// Whether `url` is a plain-HTTP loopback address without embedded credentials
+/// (used by local mock HTTP servers in tests or local dev servers).
+fn is_loopback_http(url: &str) -> bool {
+    url::Url::parse(url).ok().is_some_and(|u| {
+        u.scheme() == "http"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && matches!(
+                u.host_str(),
+                Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+            )
+    })
+}
+
+/// Whether redirecting from `initial` to `target` is safe.
+///
+/// Remote requests may only redirect to safe remote HTTPS URLs (rejecting
+/// plain HTTP, credentials, loopback, private, link-local, CGNAT, ULA, and
+/// IPv4-mapped IPv6 targets). Local loopback HTTP requests (such as mock HTTP
+/// servers in tests) may redirect within loopback or to safe remote HTTPS URLs.
+fn redirect_target_allowed(initial: &str, target: &str) -> bool {
+    if crate::luna::themes::is_safe_remote_https_url(target) {
+        return true;
+    }
+    is_loopback_http(initial) && is_loopback_http(target)
+}
+
+fn art_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let initial = attempt.previous().first().map_or("", reqwest::Url::as_str);
+        if redirect_target_allowed(initial, attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error("unsafe artwork redirect")
+        }
+    })
+}
+
+/// Builds the HTTP client used by [`ArtLoader`], enforcing `art_redirect_policy`
+/// while matching the app's proxy and timeout settings.
+pub fn build_art_client(proxy: &crate::settings::ProxyConfig) -> Result<reqwest::Client, String> {
+    let builder =
+        reqwest::Client::builder().user_agent(concat!("Tidalfast/", env!("CARGO_PKG_VERSION")));
+    let builder = match proxy {
+        crate::settings::ProxyConfig::Invalid(error) => return Err(error.clone()),
+        crate::settings::ProxyConfig::Off => builder.no_proxy(),
+        crate::settings::ProxyConfig::System => builder,
+        crate::settings::ProxyConfig::Http(manual)
+        | crate::settings::ProxyConfig::Socks(manual) => builder.proxy(
+            manual
+                .reqwest_proxy()
+                .map_err(|error| error.without_url().to_string())?,
+        ),
+    };
+    builder
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(30))
+        .redirect(art_redirect_policy())
+        .build()
+        .map_err(|error| error.without_url().to_string())
+}
+
 enum Entry {
     Pending(u64),
     Ready {
@@ -258,6 +328,16 @@ const REFUSED_RETRY: Duration = Duration::from_secs(300);
 
 /// Starts an `Err` from [`Inner::fetch`] when the server answered no.
 const REFUSED: &str = "artwork request failed";
+
+/// The `Err` from [`Inner::fetch`] for a download over [`MAX_ART_BYTES`].
+const TOO_LARGE: &str = "artwork is too large";
+
+/// How long a failed fetch is left alone when asking again would get the
+/// same answer: a refusal, or artwork too large to keep, which would be
+/// downloaded in full again.
+fn lasting(error: &str) -> bool {
+    error.starts_with(REFUSED) || error == TOO_LARGE
+}
 
 /// A copy of an artwork on the GPU: the video memory it holds, and when it
 /// was last painted.
@@ -366,6 +446,14 @@ impl ArtLoader {
         CoverScaler::new(self.inner.runtime.handle().clone())
     }
 
+    pub fn replace_http(&self, client: reqwest::Client) {
+        self.inner.http.replace(client);
+    }
+
+    pub fn block_http(&self, error: String) {
+        self.inner.http.block(error);
+    }
+
     /// Bytes for `url`, from memory, disk, or the network.
     pub async fn fetch(&self, url: &str) -> Result<Arc<[u8]>, String> {
         self.inner.fetch(url).await
@@ -455,7 +543,7 @@ impl ArtLoader {
                     // Forget failures so a later request can retry, but not
                     // at once when the server said no.
                     Entry::Failed(error, since) => {
-                        if !error.starts_with(REFUSED) || since.elapsed() >= REFUSED_RETRY {
+                        if !lasting(error) || since.elapsed() >= REFUSED_RETRY {
                             failed.push(url.clone());
                         }
                     }
@@ -797,22 +885,40 @@ impl Inner {
         let bytes: Arc<[u8]> = match cached {
             Some(bytes) if !bytes.is_empty() => Arc::from(bytes),
             _ => {
-                let response = self
-                    .http
-                    .client()?
-                    .get(url)
-                    .send()
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let mut response = self.http.client()?.get(url).send().await.map_err(|error| {
+                    if error.is_redirect() {
+                        format!("{REFUSED}: {error}")
+                    } else {
+                        error.to_string()
+                    }
+                })?;
                 if !response.status().is_success() {
                     return Err(format!("{REFUSED}: {}", response.status()));
                 }
-                let bytes = response.bytes().await.map_err(|error| error.to_string())?;
-                if bytes.len() > MAX_ART_BYTES {
-                    return Err("artwork is too large".to_string());
+                if response.url().as_str() != url
+                    && !redirect_target_allowed(url, response.url().as_str())
+                {
+                    return Err(format!("{REFUSED}: unsafe artwork redirect"));
+                }
+                if response
+                    .content_length()
+                    .is_some_and(|len| len > MAX_ART_BYTES as u64)
+                {
+                    return Err(TOO_LARGE.to_string());
+                }
+                let initial_cap = response
+                    .content_length()
+                    .and_then(|len| usize::try_from(len).ok())
+                    .map_or(0, |len| len.min(256 * 1024));
+                let mut body = Vec::with_capacity(initial_cap);
+                while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+                    if body.len().saturating_add(chunk.len()) > MAX_ART_BYTES {
+                        return Err(TOO_LARGE.to_string());
+                    }
+                    body.extend_from_slice(&chunk);
                 }
                 // The loader and file worker share one immutable payload.
-                let bytes: Arc<[u8]> = Arc::from(bytes.as_ref());
+                let bytes: Arc<[u8]> = Arc::from(body);
                 let write_path = path.clone();
                 let payload = Arc::clone(&bytes);
                 let inner_for_sweep = Arc::clone(self);
@@ -1098,11 +1204,15 @@ impl LyricsBackdrop {
                     });
                     self.pending = None;
                 }
-                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                failed @ (Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    let wait = match &failed {
+                        Ok(Err(error)) if lasting(error) => REFUSED_RETRY,
+                        _ => BACKDROP_RETRY,
+                    };
                     self.pending = None;
                     self.requested = false;
-                    self.retry_at = Some(Instant::now() + BACKDROP_RETRY);
-                    ctx.request_repaint_after(BACKDROP_RETRY);
+                    self.retry_at = Some(Instant::now() + wait);
+                    ctx.request_repaint_after(wait);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -1261,9 +1371,15 @@ impl SoftenedCovers {
             self.pending.remove(&ready_uri);
             let image = match result {
                 Ok(image) => image,
-                Err(_) => {
-                    self.record_retry(ready_uri, Instant::now());
-                    ctx.request_repaint_after(BACKDROP_RETRY);
+                Err(error) => {
+                    let now = Instant::now();
+                    let mut wait = BACKDROP_RETRY;
+                    self.record_retry(ready_uri.clone(), now);
+                    if lasting(&error) {
+                        wait = REFUSED_RETRY;
+                        self.retry_at.insert(ready_uri, now + wait);
+                    }
+                    ctx.request_repaint_after(wait);
                     continue;
                 }
             };
@@ -1719,7 +1835,7 @@ mod tests {
                     assert!(request.len() < 8192);
                 }
                 socket.write_all(header.as_bytes()).await.unwrap();
-                socket.write_all(&bytes).await.unwrap();
+                let _ = socket.write_all(&bytes).await;
             })
             .await
             .expect("the owned artwork request completes");
@@ -1739,6 +1855,7 @@ mod tests {
             reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(10))
+                .redirect(art_redirect_policy())
                 .build()
                 .unwrap(),
             runtime.handle().clone(),
@@ -1888,6 +2005,95 @@ mod tests {
         let ctx = egui::Context::default();
         for _ in 0..4 {
             // A frame asks, the answer comes, the two-second pass runs.
+            let _ = BytesLoader::load(&loader, &ctx, &url);
+            loader.wait_idle();
+            assert!(BytesLoader::load(&loader, &ctx, &url).is_err());
+            loader.evict(&ctx);
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A server that answers every request with `reply`, and counts them.
+    fn counting_server(reply: Vec<u8>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/cover", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut head = [0u8; 2048];
+                let _ = stream.read(&mut head);
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(&reply);
+            }
+        });
+        (url, requests)
+    }
+
+    /// A blurred cover (a page header's wash, the lyrics backdrop) the
+    /// server says it does not have is left alone as long as the cover
+    /// itself is, not asked for every few seconds while the page is open.
+    #[test]
+    fn a_blurred_cover_the_server_refused_waits_before_asking_again() {
+        let dir = crate::paths::unique_test_dir("art-blur-refused");
+        let (url, requests) = counting_server(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let loader = artwork_test_loader(&runtime, dir.clone());
+        let ctx = egui::Context::default();
+        let mut covers = SoftenedCovers::default();
+        let mut backdrop = LyricsBackdrop::default();
+        let wash = format!("{WASH_PREFIX}{url}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !covers.retry_at.contains_key(&wash) || backdrop.retry_at.is_none() {
+            assert!(Instant::now() < deadline, "no answer");
+            covers.wash(&ctx, &loader, &url);
+            backdrop.texture(&ctx, &loader, Some(&url));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let soon = Instant::now() + Duration::from_secs(60);
+        assert!(
+            covers.retry_at[&wash] > soon,
+            "the header asks again at once"
+        );
+        assert!(
+            backdrop.retry_at.unwrap() > soon,
+            "the backdrop asks again at once"
+        );
+        assert!(requests.load(std::sync::atomic::Ordering::SeqCst) <= 2);
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Artwork over the size limit is not kept on disk, so asking again
+    /// downloads all of it again: it is left alone like a refusal.
+    #[test]
+    fn artwork_too_large_to_keep_is_not_downloaded_again_every_eviction() {
+        let dir = crate::paths::unique_test_dir("art-too-large");
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_ART_BYTES + 1
+        )
+        .into_bytes();
+        reply.resize(reply.len() + MAX_ART_BYTES + 1, 0);
+        let (url, requests) = counting_server(reply);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let loader = artwork_test_loader(&runtime, dir.clone());
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
             let _ = BytesLoader::load(&loader, &ctx, &url);
             loader.wait_idle();
             assert!(BytesLoader::load(&loader, &ctx, &url).is_err());
@@ -3347,6 +3553,164 @@ mod tests {
             loader.prefetch(&ctx, &url),
             "in-flight fetch from before forget_all must not resurrect an entry"
         );
+        drop(loader);
+        runtime.shutdown_timeout(Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunked_oversized_response_is_aborted_at_max_art_bytes_before_buffering_all() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = crate::paths::unique_test_dir("art-stream-cap");
+        let runtime = artwork_test_runtime();
+        let loader = artwork_test_loader(&runtime, dir.clone());
+        let sent_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/huge.bin", listener.local_addr().unwrap());
+            let sent = Arc::clone(&sent_bytes);
+            let server = tokio::spawn(async move {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    let Ok(byte) = socket.read_u8().await else {
+                        return;
+                    };
+                    req.push(byte);
+                }
+                let header =
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if socket.write_all(header).await.is_err() {
+                    return;
+                }
+                // Stream up to 64 MiB in 256 KiB chunks; client must close once
+                // MAX_ART_BYTES (8 MiB) is exceeded rather than reading it all.
+                let chunk_data = vec![b'x'; 256 * 1024];
+                let chunk_head = format!("{:x}\r\n", chunk_data.len()).into_bytes();
+                for _ in 0..256 {
+                    if socket.write_all(&chunk_head).await.is_err()
+                        || socket.write_all(&chunk_data).await.is_err()
+                        || socket.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                    sent.fetch_add(chunk_data.len(), Ordering::SeqCst);
+                }
+            });
+
+            let err = loader.fetch(&url).await.unwrap_err();
+            assert_eq!(err, TOO_LARGE);
+            let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+        });
+
+        assert!(
+            sent_bytes.load(Ordering::SeqCst) < 32 * 1024 * 1024,
+            "stream must terminate shortly after MAX_ART_BYTES, sent {} bytes",
+            sent_bytes.load(Ordering::SeqCst)
+        );
+        drop(loader);
+        runtime.shutdown_timeout(Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirect_policy_blocks_ssrf_and_plain_http_while_allowing_local_mock_servers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Non-loopback initial URLs may only redirect to safe remote HTTPS URLs.
+        let remote = "https://cdn.example.com/wallpaper.png";
+        assert!(redirect_target_allowed(
+            remote,
+            "https://images.example.org/bg.webp"
+        ));
+        for unsafe_target in [
+            "http://cdn.example.com/wallpaper.png",
+            "http://127.0.0.1:8080/secret",
+            "http://localhost:8080/secret",
+            "https://127.0.0.1/secret",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://192.168.1.1/admin",
+            "https://10.0.0.1/internal",
+            "https://[::1]/secret",
+            "https://[::ffff:127.0.0.1]/secret",
+            "https://user:pass@cdn.example.com/wallpaper.png",
+        ] {
+            assert!(
+                !redirect_target_allowed(remote, unsafe_target),
+                "remote redirect to {unsafe_target} must be rejected"
+            );
+        }
+
+        // Loopback initial URLs (local tests) may redirect within loopback,
+        // but still cannot redirect to non-loopback plain HTTP or link-local IPs.
+        assert!(redirect_target_allowed(
+            "http://127.0.0.1:1234/start",
+            "http://127.0.0.1:1234/target"
+        ));
+        assert!(!redirect_target_allowed(
+            "http://127.0.0.1:1234/start",
+            "http://169.254.169.254/latest/meta-data/"
+        ));
+        assert!(!redirect_target_allowed(
+            "http://127.0.0.1:1234/start",
+            "http://example.com/plain.png"
+        ));
+
+        // End-to-end verification with build_art_client: a redirect to an unsafe
+        // link-local URL is rejected before connecting, and a loopback->loopback
+        // redirect succeeds.
+        let dir = crate::paths::unique_test_dir("art-redirect-policy");
+        let runtime = artwork_test_runtime();
+        let client = build_art_client(&crate::settings::ProxyConfig::Off).unwrap();
+        let loader = ArtLoader::new(client, runtime.handle().clone(), dir.clone());
+
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut req = Vec::new();
+                    while !req.ends_with(b"\r\n\r\n") {
+                        let Ok(byte) = socket.read_u8().await else {
+                            return;
+                        };
+                        req.push(byte);
+                    }
+                    let req_line = String::from_utf8_lossy(&req);
+                    let resp = if req_line.starts_with("GET /bad ") {
+                        "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/meta\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if req_line.starts_with("GET /ok ") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nGOOD"
+                            .to_string()
+                    };
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let bad_err = loader
+                .fetch(&format!("http://{addr}/bad"))
+                .await
+                .unwrap_err();
+            assert!(
+                bad_err.starts_with(REFUSED),
+                "blocked redirect should be a lasting refusal: {bad_err}"
+            );
+            let ok_bytes = loader.fetch(&format!("http://{addr}/ok")).await.unwrap();
+            assert_eq!(&*ok_bytes, b"GOOD");
+            server.abort();
+        });
+
         drop(loader);
         runtime.shutdown_timeout(Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&dir);

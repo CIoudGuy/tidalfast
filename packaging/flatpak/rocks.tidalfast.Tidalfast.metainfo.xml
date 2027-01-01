@@ -41,6 +41,9 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="1.6.0-beta.2" date="2027-01-01" type="development">
+      <url>https://github.com/CIoudGuy/tidalfast/releases/tag/v1.6.0-beta.2</url>
+    </release>
     <release version="1.6.0-beta.1" date="2026-12-29" type="development">
       <url>https://github.com/CIoudGuy/tidalfast/releases/tag/v1.6.0-beta.1</url>
     </release>

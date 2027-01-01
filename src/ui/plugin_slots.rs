@@ -16,10 +16,15 @@ use egui::{
 };
 use serde_json::json;
 
+use crate::luna::behind::{fixed_behind, positioned_kind, window_level, z_index};
 use crate::luna::dom::{DomTarget, Position, Style, VNode};
 
 use super::css_motion;
-use super::plugin_dom;
+use super::theme_layout::TextShadowLayer;
+use super::{plugin_dom, typing};
+
+#[path = "box_effects.rs"]
+mod box_effects;
 
 /// CSS value parsing for the native renderer.
 pub(crate) mod css {
@@ -125,41 +130,89 @@ pub(crate) mod css {
             .is_some()
     }
 
+    /// How long a value may grow while its variables are filled in: an
+    /// embedded picture takes a few megabytes, eight times one would hurt.
+    const MAX_RESOLVED: usize = 4 << 20;
+
+    /// How many variables one value (or an SVG's markup) has filled in, and
+    /// how far one may lead to the next. A value can name itself, or double
+    /// at every step.
+    const MAX_VARS: usize = 512;
+    const MAX_VAR_DEPTH: usize = 8;
+
     /// Substitute `var(--x, fallback)` from `vars` (nested, a few levels),
     /// borrowing `value` when it contains no `var(`.
     pub fn resolve_vars_cow<'a>(value: &'a str, vars: &BTreeMap<String, String>) -> Cow<'a, str> {
         if !value.contains("var(") {
             return Cow::Borrowed(value);
         }
-        let has_props = has_property_defaults(vars);
-        let mut out = value.to_string();
-        for _ in 0..8 {
-            let Some(start) = out.find("var(") else {
-                break;
-            };
-            let Some(end) = matching_paren(&out, start + 3) else {
-                break;
-            };
-            let inner = &out[start + 4..end];
-            let (name, fallback) = split_first_top(inner, ',');
-            let name = name.trim();
-            if let Some(rep) = vars.get(name) {
-                let rep = rep.clone();
-                out.replace_range(start..=end, &rep);
-                continue;
+        let mut fill = Fill {
+            vars,
+            has_props: has_property_defaults(vars),
+            left: MAX_VARS,
+            overflowed: false,
+            out: String::with_capacity(value.len().min(MAX_RESOLVED)),
+        };
+        fill.push(value, 0);
+        Cow::Owned(fill.out)
+    }
+
+    /// A value being written out with its variables filled in.
+    struct Fill<'a> {
+        vars: &'a BTreeMap<String, String>,
+        has_props: bool,
+        left: usize,
+        overflowed: bool,
+        out: String,
+    }
+
+    impl Fill<'_> {
+        fn push_limited(&mut self, s: &str) -> bool {
+            if self.overflowed {
+                return false;
             }
-            if has_props {
-                let prop_key = format!("@property {name}");
-                if let Some(rep) = vars.get(&prop_key) {
-                    let rep = rep.clone();
-                    out.replace_range(start..=end, &rep);
-                    continue;
-                }
+            if self.out.len().saturating_add(s.len()) > MAX_RESOLVED {
+                self.overflowed = true;
+                return false;
             }
-            let replacement = fallback.map(|f| f.trim().to_string()).unwrap_or_default();
-            out.replace_range(start..=end, &replacement);
+            self.out.push_str(s);
+            true
         }
-        Cow::Owned(out)
+
+        fn push(&mut self, value: &str, depth: usize) {
+            let mut rest = value;
+            while let Some(start) = rest.find("var(") {
+                if self.overflowed || self.out.len().saturating_add(start) > MAX_RESOLVED {
+                    self.overflowed = true;
+                    return;
+                }
+                if depth == MAX_VAR_DEPTH || self.left == 0 {
+                    break;
+                }
+                let Some(end) = matching_paren(rest, start + 3) else {
+                    break;
+                };
+                self.left -= 1;
+                self.out.push_str(&rest[..start]);
+                let (name, fallback) = split_first_top(&rest[start + 4..end], ',');
+                let name = name.trim();
+                let vars = self.vars;
+                let own = vars.get(name).or_else(|| {
+                    self.has_props
+                        .then(|| vars.get(&format!("@property {name}")))
+                        .flatten()
+                });
+                match own {
+                    Some(v) => self.push(v, depth + 1),
+                    None => self.push(fallback.unwrap_or_default().trim(), depth + 1),
+                }
+                if self.overflowed {
+                    return;
+                }
+                rest = &rest[end + 1..];
+            }
+            let _ = self.push_limited(rest);
+        }
     }
 
     /// Substitute `var(--x, fallback)` from `vars` (nested, a few levels).
@@ -167,13 +220,50 @@ pub(crate) mod css {
         resolve_vars_cow(value, vars).into_owned()
     }
 
+    /// How deep functions and parentheses may sit in each other. Each level
+    /// takes a piece of the stack, and a stylesheet can hold millions.
+    const MAX_NESTING: usize = 32;
+
+    /// Whether the parentheses in `s` go deeper than this module reads.
+    /// Skips CSS quoted strings and backslash escapes so `[a=")"]` or `\)`
+    /// cannot cancel real nesting depth.
+    pub(crate) fn too_deep(s: &str) -> bool {
+        let mut depth = 0usize;
+        let mut quote: Option<char> = None;
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                let _ = chars.next();
+                continue;
+            }
+            if let Some(q) = quote {
+                if c == q || c == '\n' {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '(' => {
+                    depth += 1;
+                    if depth > MAX_NESTING {
+                        return true;
+                    }
+                }
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Index of the `)` closing the `(` at `open`.
     pub(crate) fn matching_paren(s: &str, open: usize) -> Option<usize> {
         let mut depth = 0;
-        for (i, c) in s.char_indices().skip_while(|(i, _)| *i < open) {
-            match c {
-                '(' => depth += 1,
-                ')' => {
+        for (i, b) in s.bytes().enumerate().skip(open) {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
                     depth -= 1;
                     if depth == 0 {
                         return Some(i);
@@ -190,7 +280,7 @@ pub(crate) mod css {
         s: &'a str,
         sep: char,
         pos: usize,
-        depth: i32,
+        depth: usize,
         done: bool,
     }
 
@@ -206,7 +296,7 @@ pub(crate) mod css {
                 let i = start + rel;
                 match c {
                     '(' => self.depth += 1,
-                    ')' => self.depth -= 1,
+                    ')' => self.depth = self.depth.saturating_sub(1),
                     c if c == self.sep && self.depth == 0 => {
                         self.pos = i + c.len_utf8();
                         return Some(&self.s[start..i]);
@@ -254,7 +344,7 @@ pub(crate) mod css {
     pub struct Words<'a> {
         s: &'a str,
         pos: usize,
-        depth: i32,
+        depth: usize,
     }
 
     impl<'a> Iterator for Words<'a> {
@@ -272,12 +362,16 @@ pub(crate) mod css {
                         start.get_or_insert(i);
                     }
                     ')' => {
-                        self.depth -= 1;
-                        if self.depth == 0
-                            && let Some(s0) = start
-                        {
-                            self.pos = i + 1;
-                            return Some(&self.s[s0..=i]);
+                        if self.depth > 0 {
+                            self.depth -= 1;
+                            if self.depth == 0
+                                && let Some(s0) = start
+                            {
+                                self.pos = i + 1;
+                                return Some(&self.s[s0..=i]);
+                            }
+                        } else {
+                            start.get_or_insert(i);
                         }
                     }
                     c if c.is_whitespace() && self.depth == 0 => {
@@ -334,7 +428,7 @@ pub(crate) mod css {
         for f in [
             "rgba", "rgb", "hsla", "hsl", "hwba", "hwb", "oklab", "oklch", "lab", "lch", "color",
         ] {
-            if let Some(args) = func_ci(v, f)
+            if let Some(args) = whole_func_ci(v, f)
                 && starts_with_ignore_ascii_case(args.trim_start(), "from")
                 && args
                     .trim_start()
@@ -349,7 +443,7 @@ pub(crate) mod css {
                 return modern(&lower);
             }
         }
-        if let Some(args) = func_ci(v, "rgba").or_else(|| func_ci(v, "rgb")) {
+        if let Some(args) = whole_func_ci(v, "rgba").or_else(|| whole_func_ci(v, "rgb")) {
             let (n, len) = numbers_4(args, false);
             let ch = |i: usize| -> Option<f32> {
                 if i >= len {
@@ -366,7 +460,7 @@ pub(crate) mod css {
                 a,
             ));
         }
-        if let Some(args) = func_ci(v, "hsla").or_else(|| func_ci(v, "hsl")) {
+        if let Some(args) = whole_func_ci(v, "hsla").or_else(|| whole_func_ci(v, "hsl")) {
             let (n, len) = numbers_4(args, true);
             if len < 3 {
                 return None;
@@ -382,7 +476,7 @@ pub(crate) mod css {
                 alpha((len > 3).then_some(&n[3])),
             ));
         }
-        if let Some(args) = func_ci(v, "color-mix") {
+        if let Some(args) = whole_func_ci(v, "color-mix") {
             return color_mix(args);
         }
         if v.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -396,7 +490,7 @@ pub(crate) mod css {
         let function = ["hwb", "hwba", "lab", "lch", "oklab", "oklch", "color"]
             .iter()
             .chain(["rgb", "rgba", "hsl", "hsla"].iter())
-            .any(|f| func_ci(v, f).is_some());
+            .any(|f| whole_func_ci(v, f).is_some());
         if !function {
             return None;
         }
@@ -441,6 +535,17 @@ pub(crate) mod css {
             Some(end) => Some(&rest[1..end]),
             None => Some(&rest[1..]),
         }
+    }
+
+    /// Like [`func_ci`], but requires a matching closing `)` and no trailing
+    /// tokens after it (rejecting `rgb(255,0,0) junk` and unclosed `rgb(255,0,0`).
+    pub(crate) fn whole_func_ci<'a>(v: &'a str, name: &str) -> Option<&'a str> {
+        let rest = strip_prefix_ignore_ascii_case(v, name)?.trim_start();
+        if !rest.starts_with('(') {
+            return None;
+        }
+        let end = matching_paren(rest, 0)?;
+        rest[end + 1..].trim().is_empty().then_some(&rest[1..end])
     }
 
     /// Strict CSS Syntax Level 3 `<number-token>` validator:
@@ -494,8 +599,10 @@ pub(crate) mod css {
     fn numbers_4(args: &str, allow_hue_unit: bool) -> ([(f32, bool); 4], usize) {
         let resolved: Cow<'_, str> = if find_ignore_ascii_case(args, "calc(").is_some() {
             let mut buf = args.to_string();
+            let mut found = 0;
             while let Some(at) = find_ignore_ascii_case(&buf, "calc(") {
-                let Some(end) = matching_paren(&buf, at + 4) else {
+                found += 1;
+                let Some(end) = matching_paren(&buf, at + 4).filter(|_| found <= 4) else {
                     return ([(0.0, false); 4], 0);
                 };
                 let Some(n) =
@@ -613,6 +720,9 @@ pub(crate) mod css {
     /// summing to under 100% scale the result's alpha by their sum, as CSS
     /// Color 5 says (`color-mix(in srgb, red 20%, blue 20%)` is 40% opaque).
     fn color_mix(args: &str) -> Option<Color32> {
+        if too_deep(args) {
+            return None;
+        }
         let mut split = split_top_iter(args, ',');
         let p0 = split.next()?;
         let p1 = split.next()?;
@@ -845,6 +955,9 @@ pub(crate) mod css {
     /// `max()` / `clamp()` expressions.
     fn relative_color(fn_name: &str, args: &str) -> Option<Color32> {
         use csscolorparser::Color;
+        if too_deep(args) {
+            return None;
+        }
         let rest = strip_prefix_ignore_ascii_case(args.trim_start(), "from")?.trim_start();
         let mut iter = words_iter(rest);
         let origin_tok = iter.next()?;
@@ -1374,18 +1487,17 @@ pub(crate) mod css {
         }
 
         fn parse_unary(&mut self) -> Option<f32> {
-            self.skip_ws();
-            match self.peek() {
-                Some('+') => {
-                    self.pos += 1;
-                    self.parse_unary()
+            let mut minus = false;
+            loop {
+                self.skip_ws();
+                match self.peek() {
+                    Some('+') => {}
+                    Some('-') => minus = !minus,
+                    _ => break,
                 }
-                Some('-') => {
-                    self.pos += 1;
-                    self.parse_unary().map(|v| -v)
-                }
-                _ => self.parse_atom(),
+                self.pos += 1;
             }
+            self.parse_atom().map(|v| if minus { -v } else { v })
         }
 
         fn parse_atom(&mut self) -> Option<f32> {
@@ -1443,7 +1555,8 @@ pub(crate) mod css {
                         if parts.next().is_some() {
                             return None;
                         }
-                        return Some(mid.clamp(lo, hi));
+                        // As in CSS the lower end wins when the two cross.
+                        return Some(mid.min(hi).max(lo));
                     }
                     return None;
                 }
@@ -1527,6 +1640,9 @@ pub(crate) mod css {
     }
 
     fn eval_rel_expr(expr: &str, vars: &[(&str, f32)], pct_ref: f32, is_hue: bool) -> Option<f32> {
+        if too_deep(expr) {
+            return None;
+        }
         let mut p = RelExpr {
             s: expr.trim(),
             pos: 0,
@@ -1773,6 +1889,9 @@ pub(crate) mod css {
             .iter()
             .any(|f| starts_with_ignore_ascii_case(v, f))
         {
+            if too_deep(v) {
+                return None;
+            }
             let mut m = Math {
                 s: v.as_bytes(),
                 i: 0,
@@ -2125,6 +2244,12 @@ pub(crate) mod css {
                     "cursive" if !quoted => Some(Generic::Cursive),
                     "fantasy" if !quoted => Some(Generic::Fantasy),
                     "system-ui" if !quoted => Some(Generic::SystemUi),
+                    // Chromium's other names for it, on macOS only.
+                    "-apple-system" | "blinkmacsystemfont"
+                        if !quoted && cfg!(target_os = "macos") =>
+                    {
+                        Some(Generic::SystemUi)
+                    }
                     _ => None,
                 };
                 match generic {
@@ -2174,6 +2299,14 @@ pub(crate) mod css {
             assert_eq!(color("hotpink"), Some(Color32::from_rgb(255, 105, 180)));
             assert_eq!(color("nonsense"), None);
             assert_eq!(color("currentColor"), None);
+        }
+
+        #[test]
+        fn a_clamp_whose_ends_cross_gives_the_lower_one() {
+            assert_eq!(
+                color("rgb(from red clamp(200, r, 10) 0 0)"),
+                Some(Color32::from_rgb(200, 0, 0))
+            );
         }
 
         #[test]
@@ -2373,6 +2506,38 @@ pub(crate) mod css {
             assert_eq!(c, vec![Color32::BLACK, Color32::from_rgb(0x14, 0x2b, 0x44)]);
         }
 
+        /// Every colour of a value or of a drawing is filled in, however many
+        /// it names. Only the first eight were: a gradient of nine of TIDAL's
+        /// colours was not drawn, and a plugin's icon lost its ninth part.
+        #[test]
+        fn a_value_may_name_many_variables() {
+            let vars = BTreeMap::from([
+                ("--link".into(), "var(--a)".into()),
+                ("--a".into(), "#112233".into()),
+            ]);
+            let stops = |c: &str| format!("linear-gradient({})", [c; 40].join(", "));
+            assert_eq!(resolve_vars(&stops("var(--link)"), &vars), stops("#112233"));
+            assert_eq!(
+                resolve_vars("var(--no, var(--nor, var(--a))) var(--no)|", &vars),
+                "#112233 |"
+            );
+        }
+
+        /// A variable that names itself, or two that double at each step, end.
+        #[test]
+        fn variables_that_never_end_do() {
+            let doubled = |n: usize| format!("var(--v{n})").repeat(9);
+            let mut vars: BTreeMap<String, String> = (0..12)
+                .map(|n| (format!("--v{n}"), doubled(n + 1)))
+                .collect();
+            vars.insert("--self".into(), "x var(--self)".into());
+            assert!(resolve_vars("var(--self)", &vars).starts_with("x x x"));
+            assert!(resolve_vars("var(--v0)", &vars).len() < 1 << 20);
+            let large = BTreeMap::from([("--p".into(), "p".repeat(1 << 20))]);
+            let all = resolve_vars(&"var(--p)".repeat(500), &large);
+            assert!(all.len() < 6 << 20, "{}", all.len());
+        }
+
         #[test]
         fn resolve_vars_cow_borrows_without_var_and_fast_paths_allocate_zero() {
             let vars = BTreeMap::from([("--a".into(), "#112233".into())]);
@@ -2451,9 +2616,8 @@ struct Inherit {
     /// element's own font size, a length is kept. `None` is `normal` (the
     /// face's own row height).
     line_height: Option<LineHeight>,
-    /// `text-shadow` layers (inherited, as in CSS), offset and colour; the
-    /// first is painted on top.
-    shadow: [Option<(Vec2, Color32)>; 2],
+    /// `text-shadow` layers (inherited, as in CSS), the first painted on top.
+    shadow: [Option<TextShadowLayer>; 4],
     /// `filter: blur()` on the element or one round it, in points (the
     /// standard deviation): its words are drawn soft. 0 is sharp.
     blur: f32,
@@ -2467,6 +2631,9 @@ struct Inherit {
     /// an ancestor box, preventing semi-transparent sibling layers from being
     /// applied more than once down a subtree.
     seen_backs: u64,
+    /// Inherited `pointer-events: none` state (`css.js` does not inherit
+    /// `pointer-events` onto descendants).
+    inert: bool,
 }
 
 /// A list item's marker (`list-style-type`).
@@ -2590,11 +2757,12 @@ impl Inherit {
             fill: None,
             svg: SvgStyle::default(),
             line_height: None,
-            shadow: [None; 2],
+            shadow: [None; 4],
             blur: 0.0,
             ellipsis: false,
             marker: Marker::Disc,
             seen_backs: 0,
+            inert: false,
         }
     }
 
@@ -2684,59 +2852,34 @@ pub fn columns(
     }
 }
 
-/// `text-shadow` as up to two sharp layers (offset, colour), first on top.
-/// A blurred layer (a glow) is left out: drawn sharp it would be a second
-/// copy of the words, not a glow.
-fn text_shadows(value: &str, font: f32, current: Color32) -> [Option<(Vec2, Color32)>; 2] {
-    let mut out = [None; 2];
-    if value.trim().eq_ignore_ascii_case("none") {
-        return out;
-    }
-    let mut n = 0;
-    for layer in css::split_top(value, ',') {
-        let mut lengths = Vec::new();
-        let mut colour = None;
-        for w in css::words(layer) {
-            if let Some(c) = css::color(w) {
-                colour = Some(c);
-            } else if let Some(v) = css::length(w, font, 0.0, plugin_dom::viewport()) {
-                lengths.push(v);
-            }
-        }
-        let (Some(x), Some(y)) = (lengths.first(), lengths.get(1)) else {
-            continue;
-        };
-        if lengths.get(2).is_some_and(|b| *b > 1.0) {
-            continue;
-        }
-        if n < out.len() {
-            out[n] = Some((vec2(*x, *y), colour.unwrap_or(current)));
-            n += 1;
-        }
-    }
-    out
+/// The first layers of a `text-shadow`, for words in `current`.
+fn text_shadows(value: &str, font: f32, current: Color32, cx: &Cx) -> [Option<TextShadowLayer>; 4] {
+    let all = super::theme_layout::text_shadows(Some(value), cx.vars, cx.viewport, font);
+    let mut layers = all.into_iter().map(|layer| TextShadowLayer {
+        color: Some(layer.color.unwrap_or(current)),
+        ..layer
+    });
+    std::array::from_fn(|_| layers.next())
 }
 
 /// Add a text label, with the `text-shadow` it inherits painted under it:
-/// copies of its glyphs at each layer's offset in the layer's colour, the
-/// last layer lowest (custom-fonts' gold and pink Comic Sans tag).
+/// copies of its glyphs at each layer's offset in the layer's colour, spread
+/// over its blur, the last layer lowest (custom-fonts' gold and pink Comic
+/// Sans tag, the glow of the line being sung in lyrics).
 fn add_text(
     ui: &mut egui::Ui,
     text: RichText,
     wrap: Option<egui::TextWrapMode>,
     inherit: Inherit,
 ) -> egui::Response {
-    let layers: Vec<(Vec2, Color32)> = inherit.shadow.iter().flatten().copied().collect();
+    let layers: Vec<TextShadowLayer> = inherit.shadow.iter().flatten().copied().collect();
     if inherit.blur >= 0.5 {
         return add_blurred(ui, text, wrap, inherit);
     }
     if layers.is_empty() {
         return add_line(ui, text, wrap, inherit);
     }
-    let slots: Vec<egui::layers::ShapeIdx> = layers
-        .iter()
-        .map(|_| ui.painter().add(egui::Shape::Noop))
-        .collect();
+    let slot = ui.painter().add(egui::Shape::Noop);
     let layer = ui.layer_id();
     let from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
     let response = add_line(ui, text, wrap, inherit);
@@ -2750,20 +2893,12 @@ fn add_text(
                 _ => None,
             })
             .collect();
-        let clip = texts.first().map(|(c, _)| *c);
-        for (slot, (offset, colour)) in slots.iter().zip(layers.iter().rev()) {
-            let copies: Vec<egui::Shape> = texts
-                .iter()
-                .map(|(_, t)| {
-                    let mut t = t.clone();
-                    t.pos += *offset;
-                    t.override_text_color = Some(*colour);
-                    egui::Shape::Text(t)
-                })
-                .collect();
-            if let Some(clip) = clip {
-                list.set(*slot, clip, egui::Shape::Vec(copies));
-            }
+        let copies = texts
+            .iter()
+            .flat_map(|(_, t)| plugin_dom::text_shadow_shapes(t, &layers))
+            .collect();
+        if let Some((clip, _)) = texts.first() {
+            list.set(slot, *clip, egui::Shape::Vec(copies));
         }
     });
     response
@@ -3038,6 +3173,30 @@ pub fn column(ui: &mut egui::Ui, key: &str, position: Position) -> bool {
         }
     });
     drawn
+}
+
+/// [`column()`] in the open context menu, whose rows are filled with `hover`
+/// under the pointer: a plugin's copies of them too.
+pub fn menu_column(ui: &mut egui::Ui, key: &str, position: Position, hover: Color32) {
+    let outside = MENU_HOVER.with(|h| h.replace(Some(hover)));
+    column(ui, key, position);
+    MENU_HOVER.with(|h| h.set(outside));
+}
+
+/// The fill TIDAL gives a context menu's row under the pointer, for a
+/// plugin's copy of one that was drawn in `last`.
+fn menu_row_fill(ui: &egui::Ui, node: &VNode, last: egui::Id) -> Option<Color32> {
+    let hover = MENU_HOVER.with(std::cell::Cell::get)?;
+    let last: Rect = menu_row(node).then(|| ui.data(|d| d.get_temp(last)))??;
+    ui.rect_contains_pointer(last).then_some(hover)
+}
+
+/// Whether an element is a row of TIDAL's context menu that can be clicked.
+fn menu_row(node: &VNode) -> bool {
+    attr(node, "class").is_some_and(|c| {
+        c.split_whitespace().any(|c| c.starts_with("_actionItem_"))
+            && !c.contains("_actionItemDisabled_")
+    })
 }
 
 /// Whether a top-level element sits in a line with its inline-level
@@ -3354,28 +3513,127 @@ fn draw_at(ui: &mut egui::Ui, node: &VNode, key: &str, inherit: Inherit, cx: &Cx
     draw(ui, node, inherit, cx)
 }
 
+fn is_inert(style: &Style) -> bool {
+    style
+        .pointer_events
+        .as_deref()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("none"))
+}
+
+/// Whether `style` explicitly sets `pointer-events` to an interactive value
+/// (e.g. `auto`, `all`), overriding an ancestor's `pointer-events: none`.
+fn pointer_events_re_enabled(style: &Style) -> bool {
+    style.pointer_events.as_deref().is_some_and(|p| {
+        let p = p.trim();
+        !p.is_empty() && !p.eq_ignore_ascii_case("none") && !p.eq_ignore_ascii_case("inherit")
+    })
+}
+
+/// Effective `pointer-events: none` state for `style`, inheriting from
+/// `parent_inert` when `pointer-events` is omitted or `inherit`.
+fn effective_inert(style: &Style, parent_inert: bool) -> bool {
+    match style.pointer_events.as_deref().map(str::trim) {
+        Some(p) if p.eq_ignore_ascii_case("none") => true,
+        Some(p) if !p.is_empty() && !p.eq_ignore_ascii_case("inherit") => false,
+        _ => parent_inert,
+    }
+}
+
+struct InertAreaGuard {
+    prev_area: Option<egui::Order>,
+    prev_fallback: bool,
+}
+
+impl InertAreaGuard {
+    fn enter(order: egui::Order) -> Self {
+        let prev_area = INERT_AREA.replace(Some(order));
+        let prev_fallback = INERT_FALLBACK.replace(false);
+        Self {
+            prev_area,
+            prev_fallback,
+        }
+    }
+
+    fn suspend() -> Self {
+        let prev_area = INERT_AREA.replace(None);
+        let prev_fallback = INERT_FALLBACK.get();
+        Self {
+            prev_area,
+            prev_fallback,
+        }
+    }
+
+    fn finish(self) -> bool {
+        INERT_FALLBACK.get()
+    }
+}
+
+impl Drop for InertAreaGuard {
+    fn drop(&mut self) {
+        INERT_AREA.set(self.prev_area);
+        INERT_FALLBACK.set(self.prev_fallback);
+    }
+}
+
+fn inert_wrapper_interactable(
+    ctx: &egui::Context,
+    fallback_id: egui::Id,
+    node: &VNode,
+    inert: bool,
+) -> (bool, bool) {
+    if !inert {
+        return (true, false);
+    }
+    let need_fallback = ctx
+        .data(|d| d.get_temp::<bool>(fallback_id))
+        .unwrap_or(false);
+    (need_fallback && takes_pointer(node, inert), need_fallback)
+}
+
+fn finish_inert_wrapper(
+    ctx: &egui::Context,
+    fallback_id: egui::Id,
+    need_fallback: bool,
+    fell_back: bool,
+) {
+    if fell_back != need_fallback {
+        ctx.data_mut(|d| d.insert_temp(fallback_id, fell_back));
+        plugin_dom::request_frame(ctx);
+    }
+}
+
 /// A positioned element with a positive `z-index` stacks over its anchor's
 /// native content, which the view may paint after its slots
 /// (betterFullscreen's player over the now-playing view): it gets a layer
 /// of its own above the panels, clipped as its slot is.
 fn above(ui: &egui::Ui, node: &VNode, container: Rect, inherit: Inherit, cx: &Cx) {
     let clip = ui.clip_rect();
-    let inert = node
-        .style
-        .pointer_events
-        .as_deref()
-        .is_some_and(|p| p.trim() == "none");
-    let (pos, placed) = layer_origin(ui.ctx(), ("luna-above", node.id), container.min);
+    let inert = effective_inert(&node.style, inherit.inert);
+    let order = egui::Order::Middle;
+    let key = ("luna-above", ui.ctx().viewport_id(), node.id);
+    let fallback_id = egui::Id::new(("luna-inert-fallback", key));
+    let (pos, placed) = layer_origin(ui.ctx(), key, container.min);
+    let (interactive, need_fallback) =
+        inert_wrapper_interactable(ui.ctx(), fallback_id, node, inert);
     egui::Area::new(egui::Id::new(("luna-above", node.id)))
-        .order(egui::Order::Middle)
+        .order(order)
         .fixed_pos(pos)
         .constrain(false)
-        .interactable(!inert && placed)
+        .interactable(placed && interactive)
         .show(ui.ctx(), |ui| {
             ui.set_clip_rect(clip);
+            let guard = if inert {
+                InertAreaGuard::enter(order)
+            } else {
+                InertAreaGuard::suspend()
+            };
             let used = positioned(ui, node, container, inherit, cx);
+            let fell_back = guard.finish();
+            if inert {
+                finish_inert_wrapper(ui.ctx(), fallback_id, need_fallback, fell_back);
+            }
             ui.expand_to_include_rect(used);
-            place_layer(ui.ctx(), ("luna-above", node.id), used);
+            place_layer(ui.ctx(), key, used);
         });
 }
 
@@ -3385,14 +3643,52 @@ fn above(ui: &egui::Ui, node: &VNode, container: Rect, inherit: Inherit, cx: &Cx
 /// placed at the window's corner with a bar at the bottom (DownloadManager's
 /// taskbar) took every click in the window. Until the box is known (its
 /// first frame) the layer is drawn but lets input through (`false`).
-fn layer_origin(ctx: &egui::Context, key: (&'static str, u64), fallback: Pos2) -> (Pos2, bool) {
+fn layer_origin(
+    ctx: &egui::Context,
+    key: impl std::hash::Hash + std::fmt::Debug,
+    fallback: Pos2,
+) -> (Pos2, bool) {
     let at: Option<Pos2> = ctx.data(|d| d.get_temp(egui::Id::new(("luna-layer-at", key))));
     (at.unwrap_or(fallback), at.is_some())
 }
 
+/// Whether an element's layer takes the pointer: all of it, or under
+/// `pointer-events: none` where the pointer is on something in it that does
+/// (a notice in a stack of them that covers the window).
+fn takes_pointer(node: &VNode, inert: bool) -> bool {
+    fn holds(nodes: &[VNode], id: u64) -> bool {
+        nodes.iter().any(|n| n.id == id || holds(&n.children, id))
+    }
+    !inert || plugin_dom::last_under_pointer().is_some_and(|id| holds(&node.children, id))
+}
+
+/// Whether the pointer is over `r` in `layer`, with nothing over it there.
+/// A layer takes the pointer where its element's own box is, and not at all
+/// under `pointer-events: none`; what it holds may lie beside that box (a
+/// submenu at a menu's edge) or take the pointer itself (a notice's button).
+fn pointer_on(ctx: &egui::Context, layer: egui::LayerId, r: Rect) -> bool {
+    if ctx.rect_contains_pointer(layer, r) {
+        return true;
+    }
+    let pos = ctx.input(|i| i.pointer.interact_pos());
+    let Some(pos) = pos.filter(|p| r.is_positive() && r.contains(*p)) else {
+        return false;
+    };
+    // In its first frame it is not in its place yet.
+    if egui::AreaState::load(ctx, layer.id).is_none() {
+        return false;
+    }
+    let on_top = ctx.layer_id_at(pos);
+    // From the back to the front: ours is over the one that comes first.
+    ctx.memory(|m| {
+        let first = m.layer_ids().find(|l| *l == layer || Some(*l) == on_top);
+        on_top.is_none() || first == on_top
+    })
+}
+
 /// Remember where a positioned element's box starts, for [`layer_origin`];
 /// a move is drawn again at once so the layer follows.
-fn place_layer(ctx: &egui::Context, key: (&'static str, u64), used: Rect) {
+fn place_layer(ctx: &egui::Context, key: impl std::hash::Hash + std::fmt::Debug, used: Rect) {
     let id = egui::Id::new(("luna-layer-at", key));
     let at = used.min;
     if !at.is_finite() || ctx.data(|d| d.get_temp::<Pos2>(id)) == Some(at) {
@@ -3714,13 +4010,6 @@ pub fn positioned_over_on(
     }
 }
 
-/// Whether plugin elements at `anchor`/`position` sit in `body`, or
-/// directly in TIDAL's root beside its own children
-/// ([`crate::luna::dom_anchors::in_root`]): their box is the window's.
-fn window_level(anchor: &str, position: Position) -> bool {
-    anchor.is_empty() || crate::luna::dom_anchors::in_root(anchor, position)
-}
-
 /// Plugin elements appended to `body` (anchor `""`) or placed directly in
 /// TIDAL's root: positioned ones (`fixed`/`absolute`, scroll-to-playing's
 /// jump button, modals, betterFullscreen's player in the place of
@@ -3757,22 +4046,24 @@ pub fn floating(ui: &egui::Ui) {
     );
     for (z, node) in floating_nodes {
         let style = &node.style;
-        let inert = style
-            .pointer_events
-            .as_deref()
-            .is_some_and(|p| p.trim() == "none");
-        let (pos, placed) = layer_origin(ui.ctx(), ("luna-float", node.id), screen.min);
+        let inert = is_inert(style);
+        let order = if z > 0 {
+            egui::Order::Foreground
+        } else {
+            egui::Order::Middle
+        };
+        let key = ("luna-float", ui.ctx().viewport_id(), node.id);
+        let fallback_id = egui::Id::new(("luna-inert-fallback", key));
+        let (pos, placed) = layer_origin(ui.ctx(), key, screen.min);
+        let (interactive, need_fallback) =
+            inert_wrapper_interactable(ui.ctx(), fallback_id, node, inert);
         egui::Area::new(egui::Id::new(("luna-float", node.id)))
-            .order(if z > 0 {
-                egui::Order::Foreground
-            } else {
-                egui::Order::Middle
-            })
+            .order(order)
             .fixed_pos(pos)
             // Kept inside the window, the area would be moved back to the
             // corner while it still has the size it had there.
             .constrain(false)
-            .interactable(!inert && placed)
+            .interactable(placed && interactive)
             .show(ui.ctx(), |ui| {
                 // A box over most of the window (a modal's backdrop) keeps
                 // clicks from reaching the window under it (its size from
@@ -3786,14 +4077,18 @@ pub fn floating(ui: &egui::Ui) {
                         Sense::click(),
                     );
                 }
+                let guard = inert.then(|| InertAreaGuard::enter(order));
                 let used = positioned(ui, node, screen, inherit, &cx);
+                if let Some(guard) = guard {
+                    finish_inert_wrapper(ui.ctx(), fallback_id, need_fallback, guard.finish());
+                }
                 let now = (!inert && used.area() > screen.area() * 0.5).then_some(used);
                 if now != big {
                     ui.data_mut(|d| d.insert_temp(big_id, now));
                     plugin_dom::request_frame(ui.ctx());
                 }
                 ui.expand_to_include_rect(used);
-                place_layer(ui.ctx(), ("luna-float", node.id), used);
+                place_layer(ui.ctx(), key, used);
             });
     }
     // Top-layer pass (`:popover-open` and `dialog:modal`): painted strictly
@@ -3807,16 +4102,18 @@ pub fn floating(ui: &egui::Ui) {
         .collect();
     for node in top_layer_nodes {
         let style = &node.style;
-        let inert = style
-            .pointer_events
-            .as_deref()
-            .is_some_and(|p| p.trim() == "none");
-        let (pos, placed) = layer_origin(ui.ctx(), ("luna-top-layer", node.id), screen.min);
+        let inert = is_inert(style);
+        let order = egui::Order::Tooltip;
+        let key = ("luna-top-layer", ui.ctx().viewport_id(), node.id);
+        let fallback_id = egui::Id::new(("luna-inert-fallback", key));
+        let (pos, placed) = layer_origin(ui.ctx(), key, screen.min);
+        let (interactive, need_fallback) =
+            inert_wrapper_interactable(ui.ctx(), fallback_id, node, inert);
         egui::Area::new(egui::Id::new(("luna-top-layer", node.id)))
-            .order(egui::Order::Tooltip)
+            .order(order)
             .fixed_pos(pos)
             .constrain(false)
-            .interactable(!inert && placed)
+            .interactable(placed && interactive)
             .show(ui.ctx(), |ui| {
                 let big_id = egui::Id::new(("luna-top-layer-big", node.id));
                 let big: Option<Rect> = ui.data(|d| d.get_temp(big_id));
@@ -3827,7 +4124,11 @@ pub fn floating(ui: &egui::Ui) {
                         Sense::click(),
                     );
                 }
+                let guard = inert.then(|| InertAreaGuard::enter(order));
                 let used = positioned(ui, node, screen, inherit, &cx);
+                if let Some(guard) = guard {
+                    finish_inert_wrapper(ui.ctx(), fallback_id, need_fallback, guard.finish());
+                }
                 let now = (!inert && (node.tag == "dialog" || used.area() > screen.area() * 0.5))
                     .then_some(if node.tag == "dialog" { screen } else { used });
                 if now != big {
@@ -3835,7 +4136,7 @@ pub fn floating(ui: &egui::Ui) {
                     plugin_dom::request_frame(ui.ctx());
                 }
                 ui.expand_to_include_rect(used);
-                place_layer(ui.ctx(), ("luna-top-layer", node.id), used);
+                place_layer(ui.ctx(), key, used);
             });
     }
 }
@@ -4302,7 +4603,7 @@ fn moved(
         cx.color(&s.background_color)
             .unwrap_or(Color32::TRANSPARENT)
     };
-    let from = node.from.as_ref();
+    let from = node.from.as_deref();
     let anims: Vec<css_motion::Animation> = if style.animation.is_some() && !cx.keyframes.is_empty()
     {
         css_motion::animations(style)
@@ -5466,19 +5767,6 @@ fn blur_radius(filter: &str) -> Option<&str> {
     Some(filter[open + 1..close].trim())
 }
 
-/// The factor of a `filter`'s `brightness(...)` (number or percentage, balanced parens).
-fn brightness(filter: &str) -> Option<f32> {
-    let at = css::find_ignore_ascii_case(filter, "brightness(")?;
-    let open = at + 10;
-    let close = css::matching_paren(filter, open)?;
-    let v = filter[open + 1..close].trim();
-    let n = match v.strip_suffix('%') {
-        Some(p) => p.trim().parse::<f32>().ok()? / 100.0,
-        None => v.parse::<f32>().ok()?,
-    };
-    Some(n.max(0.0))
-}
-
 type BlurKey = (String, u32);
 
 const BLURRED_CAP: usize = 32;
@@ -5660,11 +5948,6 @@ fn blurred(ctx: &egui::Context, uri: &str, size: Vec2, radius: f32) -> Option<eg
         // Until then the sharp image stands in.
         None
     })
-}
-
-fn positioned_kind(style: &Style) -> Option<&str> {
-    let p = style.position.as_deref()?.trim();
-    matches!(p, "absolute" | "fixed").then_some(p)
 }
 
 /// Set on the id of the copy of an element drawn only to measure it: events,
@@ -5925,7 +6208,7 @@ pub fn backdrop(ui: &egui::Ui) {
     let Some(overlay) = plugin_dom::overlay() else {
         return;
     };
-    if behind(&overlay).next().is_none() {
+    if overlay.behind().next().is_none() {
         return;
     }
     let vars = plugin_dom::vars();
@@ -5941,40 +6224,37 @@ pub fn backdrop(ui: &egui::Ui) {
         egui::Id::new("luna-backdrop"),
         UiBuilder::new().layer_id(ui.layer_id()).max_rect(screen),
     );
-    for node in behind(&overlay) {
+    for node in overlay.behind() {
         positioned(&mut layer, node, screen, inherit, &cx);
     }
 }
 
-fn z_index(style: &Style) -> i64 {
-    style
-        .z_index
-        .as_deref()
-        .and_then(|z| z.trim().parse::<i64>().ok())
-        .unwrap_or(0)
-}
-
-/// Elements drawn by [`backdrop`]: positioned body elements behind the page
-/// (negative `z-index`), and `position: fixed` ones behind it wherever they
-/// were inserted, as fixed boxes leave their parent for the viewport
-/// (radiant-lyrics' WebGL background inside `main`).
-fn behind(overlay: &crate::luna::dom::DomOverlay) -> impl Iterator<Item = &VNode> {
-    overlay
-        .injected
-        .iter()
-        .flat_map(|i| {
-            let body = window_level(&i.anchor, i.position);
-            i.nodes.iter().map(move |n| (body, n))
-        })
-        .filter(|(body, n)| {
-            let placed = if *body {
-                positioned_kind(&n.style).is_some()
-            } else {
-                fixed_behind(n)
-            };
-            placed && !n.top_layer && z_index(&n.style) < 0 && !n.style.hidden()
-        })
-        .map(|(_, n)| n)
+/// Whether a positioned box of the window covers all of it.
+pub(crate) fn covers_window(
+    style: &Style,
+    vars: &BTreeMap<String, String>,
+    window: [f32; 2],
+) -> bool {
+    let along = |start: &Option<String>, end: &Option<String>, size: &Option<String>, full: f32| {
+        let len = |v: &Option<String>| {
+            css::length(
+                &css::resolve_vars_cow(v.as_deref()?, vars),
+                14.0,
+                full,
+                window,
+            )
+        };
+        let (start, end) = (len(start), len(end));
+        let size = len(size).or_else(|| Some(full - start? - end?));
+        let from = match (start, end) {
+            (Some(start), _) => start,
+            (None, Some(end)) => full - end - size.unwrap_or(0.0),
+            (None, None) => 0.0,
+        };
+        from <= 0.5 && from + size.unwrap_or(0.0) >= full - 0.5
+    };
+    along(&style.left, &style.right, &style.width, window[0])
+        && along(&style.top, &style.bottom, &style.height, window[1])
 }
 
 /// Whether an element forms a stacking context (CSS 2.1 9.9.1, CSS
@@ -6002,15 +6282,9 @@ fn stacking_context(style: &Style) -> bool {
         || set(&style.backdrop_filter)
 }
 
-/// A `position: fixed` element behind the page: drawn by [`backdrop`], not
-/// in its slot.
-fn fixed_behind(node: &VNode) -> bool {
-    positioned_kind(&node.style) == Some("fixed") && z_index(&node.style) < 0
-}
-
 /// Some body element is drawn under the panels.
 pub fn has_backdrop() -> bool {
-    plugin_dom::overlay().is_some_and(|o| behind(&o).next().is_some())
+    plugin_dom::overlay().is_some_and(|o| o.behind().next().is_some())
 }
 
 /// Whether anything is injected at `key` in `position`.
@@ -6071,10 +6345,10 @@ fn bolder(weight: u16) -> u16 {
 fn scroll_box<R>(
     ui: &mut egui::Ui,
     id: u64,
-    scroll_x: Option<(f32, bool)>,
-    scroll_y: Option<(f32, bool)>,
+    [scroll_x, scroll_y]: [Option<(f32, bool)>; 2],
     style: &Style,
     offset: Option<f32>,
+    cx: &Cx,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     if scroll_x.is_none() && scroll_y.is_none() {
@@ -6125,7 +6399,16 @@ fn scroll_box<R>(
     {
         area = area.vertical_scroll_offset(top.max(0.0));
     }
-    let out = area.show(ui, add);
+    let plain = box_effects::bar_colours(ui, style, cx);
+    let out = area.show(ui, |ui| {
+        if let Some(plain) = &plain {
+            ui.set_style(std::sync::Arc::clone(plain));
+        }
+        add(ui)
+    });
+    if let Some(plain) = plain {
+        ui.set_style(plain);
+    }
     // The page reads where the box is (`scrollTop`, `scrollHeight`,
     // `scrollLeft`, `scrollWidth`) and hears `scroll` when moved.
     let top = out.state.offset.y;
@@ -7399,6 +7682,23 @@ fn flex_basis(style: &Style, font: f32, room: f32, cx: &Cx) -> Option<f32> {
     }
 }
 
+thread_local! {
+    /// Where what is drawn now in a layer is shown, inside an element that a
+    /// transform or a `position: relative` offset moves: the drawing alone
+    /// moves there, and the pointer has to be looked for where it went.
+    static SHOWN_AT: std::cell::Cell<Option<(egui::LayerId, egui::emath::TSTransform)>> =
+        const { std::cell::Cell::new(None) };
+    /// Active while painting inside a `pointer-events: none` floating/above
+    /// `Area` so the first non-inert descendant gets its own bounded
+    /// interactive `Area` at the same `Order` instead of making the
+    /// full-window wrapper interactable.
+    static INERT_AREA: std::cell::Cell<Option<egui::Order>> = const { std::cell::Cell::new(None) };
+    /// Set if a non-inert descendant inside an inert `Area` could not be
+    /// detached (e.g. under an active `SHOWN_AT` transform), signalling the
+    /// wrapper to fall back to [`takes_pointer`].
+    static INERT_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Draw one element and its children; `true` when something showed.
 fn draw(ui: &mut egui::Ui, node: &VNode, parent: Inherit, cx: &Cx) -> bool {
     let animated = moved(ui.ctx(), node, &node.style, parent.color, cx);
@@ -7413,7 +7713,62 @@ fn draw_styled(ui: &mut egui::Ui, node: &VNode, style: &Style, parent: Inherit, 
         .as_deref()
         .map(|t| Xf::parse(t, parent.size))
         .unwrap_or_default();
+    if !xf.scale.is_finite() || xf.scale <= 1e-4 {
+        return false;
+    }
     let stretch = style.transform.as_deref().map_or(Vec2::ONE, axis_scale);
+    // Inside a `pointer-events: none` floating/above layer, only detach when
+    // a descendant explicitly re-enables `pointer-events` (e.g. `auto`), since
+    // `css.js` does not inherit `pointer-events` onto children.
+    if node.id & MEASURE_ID == 0
+        && (ui.is_visible() || ui.is_sizing_pass())
+        && !node.tag.starts_with('#')
+        && pointer_events_re_enabled(style)
+        && let Some(order) = INERT_AREA.get()
+    {
+        if SHOWN_AT.get().is_some_and(|(l, _)| l == ui.layer_id()) {
+            INERT_FALLBACK.set(true);
+        } else {
+            let avail = ui.available_rect_before_wrap();
+            let layout = *ui.layout();
+            let spacing = ui.spacing().clone();
+            let clip = ui.clip_rect();
+            let opacity = ui.opacity();
+            let key = ("luna-auto", ui.ctx().viewport_id(), node.id);
+            let (pos, placed) = layer_origin(ui.ctx(), key, avail.min);
+            let mut shown = false;
+            let mut used = Rect::NOTHING;
+            let suspend = InertAreaGuard::suspend();
+            egui::Area::new(egui::Id::new(key))
+                .order(order)
+                .fixed_pos(pos)
+                .constrain(false)
+                .interactable(placed)
+                .show(ui.ctx(), |area_ui| {
+                    area_ui.set_clip_rect(clip);
+                    area_ui.multiply_opacity(opacity);
+                    let mut child = area_ui.new_child(
+                        UiBuilder::new()
+                            .id_salt(("luna-auto-inner", node.id))
+                            .max_rect(avail)
+                            .layout(layout),
+                    );
+                    *child.spacing_mut() = spacing;
+                    shown = draw_styled(&mut child, node, style, parent, cx);
+                    used = child.min_rect();
+                    let visible = used.intersect(clip);
+                    if visible.is_positive() {
+                        area_ui.expand_to_include_rect(visible);
+                        place_layer(ui.ctx(), key, visible);
+                    }
+                });
+            drop(suspend);
+            if used.is_positive() {
+                ui.allocate_rect(used, Sense::hover());
+            }
+            return shown;
+        }
+    }
     // `position: relative` offsets and the transform's translation/scale
     // move the drawing, not the layout.
     let mut shift = Vec2::ZERO;
@@ -7447,6 +7802,10 @@ fn draw_styled(ui: &mut egui::Ui, node: &VNode, style: &Style, parent: Inherit, 
         // cut CatJam's cat, lifted 52 points from under the cover, to the
         // strip that had been inside the window before the move.
         let clip = t.inverse().mul_rect(ui.clip_rect());
+        let layer = ui.layer_id();
+        let outer = SHOWN_AT.get();
+        let at = outer.filter(|(l, _)| *l == layer).map_or(t, |(_, o)| o * t);
+        SHOWN_AT.set(Some((layer, at)));
         let r = ui
             .with_visual_transform(t, |ui| {
                 ui.set_clip_rect(clip);
@@ -7463,6 +7822,7 @@ fn draw_styled(ui: &mut egui::Ui, node: &VNode, style: &Style, parent: Inherit, 
             })
             .response
             .rect;
+        SHOWN_AT.set(outer);
         if (last.min - r.min).length() > 0.5 || (last.size() - r.size()).length() > 0.5 {
             ui.data_mut(|d| d.insert_temp(size_id, r));
             plugin_dom::request_frame(ui.ctx());
@@ -7571,31 +7931,58 @@ fn draw_clipped_to_text(
     plain.background_clip = None;
     // The words are painted, whatever colour hides them otherwise.
     plain.color = Some("#ffffff".into());
+    // The words' own colour lies over the background they show: only where
+    // it lets it through (`transparent`) is the background seen. One this
+    // box has from a box around it that is clipped too was hidden there.
+    let around = CLIPPED.get();
+    let own = cx.color(&style.color).unwrap_or(match around {
+        Some(own) if parent.color == Color32::WHITE => own,
+        _ => parent.color,
+    });
     let layer = ui.layer_id();
     let from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
+    let before = STRIPS.with_borrow(Vec::len);
+    CLIPPED.set(Some(own));
     let r = ui.scope(|ui| draw_box(ui, node, &plain, 0.0, stretch, parent, cx));
+    CLIPPED.set(around);
     let to = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
     let rect = r.response.rect;
     let font = cx
         .len(&style.font_size, parent.size, parent.size)
         .unwrap_or(parent.size);
     let layers = clip_layers(style, rect, font, cx);
-    // The words' own colour lies over the background they show: only where
-    // it lets it through (`transparent`) is the background seen.
-    let own = cx.color(&style.color).unwrap_or(parent.color);
+    let mut inside = STRIPS.with_borrow_mut(|all| all.split_off(before));
+    inside.retain(|(l, _)| *l == layer);
+    let mut strips_in = inside.iter().map(|(_, r)| r).peekable();
+    let opacity = ui.opacity();
     let mut words = Vec::new();
     ui.ctx().graphics_mut(|g| {
         let list = g.entry(layer);
         for i in from..to {
+            while strips_in.next_if(|r| r.end <= i).is_some() {}
+            let strip = strips_in.peek().is_some_and(|r| r.contains(&i));
             list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
-                if let egui::Shape::Text(t) = &c.shape {
+                let egui::Shape::Text(t) = &mut c.shape else {
+                    return;
+                };
+                if strip {
+                    // Painted by a box inside: this box's background shows
+                    // where that one's lets it through.
+                    let at = c.clip_rect.center().x - rect.left();
+                    let over = t.override_text_color.unwrap_or(Color32::TRANSPARENT);
+                    let colour = over_faded(over, clip_colour(&layers, at), opacity);
+                    t.override_text_color = Some(colour);
+                    if colour.a() == 0 && around.is_none() {
+                        c.shape = egui::Shape::Noop;
+                    }
+                } else {
                     words.push((c.clip_rect, t.clone()));
                     c.shape = egui::Shape::Noop;
                 }
             });
         }
     });
-    if words.is_empty() || rect.width() <= 0.0 {
+    if rect.width() <= 0.0 {
         return r.inner;
     }
     // Strips of about two points, at most 128 across the box.
@@ -7603,11 +7990,14 @@ fn draw_clipped_to_text(
     let step = rect.width() / strips as f32;
     let paint = ui.painter().clone();
     for (clip, text) in words {
-        for k in 0..strips {
+        let seen = text.visual_bounding_rect().intersect(clip);
+        let strip_at = |x: f32| ((x - rect.left()) / step).clamp(0.0, strips as f32);
+        let across = strip_at(seen.left()).floor() as usize..strip_at(seen.right()).ceil() as usize;
+        for k in across {
             let x0 = rect.left() + step * k as f32;
             let colour =
                 over_premultiplied(own, clip_colour(&layers, x0 + step / 2.0 - rect.left()));
-            if colour.a() == 0 {
+            if colour.a() == 0 && around.is_none() {
                 continue;
             }
             // A hair wider than the strip, so no seam shows between two.
@@ -7619,7 +8009,26 @@ fn draw_clipped_to_text(
                 .add(egui::Shape::Text(t));
         }
     }
+    if around.is_some() {
+        // Every strip of these words, for the box around: this box's own and
+        // those of the boxes in it.
+        let end = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
+        STRIPS.with_borrow_mut(|all| {
+            all.append(&mut inside);
+            all.push((layer, to..end));
+        });
+    }
     r.inner
+}
+
+thread_local! {
+    /// The words' own colour in the box around the one being drawn, when
+    /// that box is clipped to its words ([`draw_clipped_to_text`]).
+    static CLIPPED: std::cell::Cell<Option<Color32>> = const { std::cell::Cell::new(None) };
+    /// The shapes such boxes painted words as strips with, in the order
+    /// painted, while a box around them is still being drawn.
+    static STRIPS: std::cell::RefCell<Vec<(egui::LayerId, std::ops::Range<usize>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A `mask-image` this renderer can apply: one `linear-gradient()` running
@@ -7926,7 +8335,13 @@ fn clip_colour(layers: &[ClipLayer], x: f32) -> Color32 {
 
 /// `top` over `under`, keeping what shows through (premultiplied colours).
 fn over_premultiplied(top: Color32, under: Color32) -> Color32 {
-    let keep = 1.0 - f32::from(top.a()) / 255.0;
+    over_faded(top, under, 1.0)
+}
+
+/// [`over_premultiplied`], the two faded by `opacity` as one: `top` was
+/// painted with it, `under` is as the style has it.
+fn over_faded(top: Color32, under: Color32, opacity: f32) -> Color32 {
+    let keep = (opacity - f32::from(top.a()) / 255.0).max(0.0);
     let mix = |t: u8, u: u8| (f32::from(t) + f32::from(u) * keep).round().min(255.0) as u8;
     Color32::from_rgba_premultiplied(
         mix(top.r(), under.r()),
@@ -8155,6 +8570,9 @@ thread_local! {
     /// `width: max-content` descendant measures at its unconstrained natural
     /// width without stretching the clipped container past its bound.
     static CLIPPED_FLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// While what plugins put in the open context menu is drawn: the fill of
+    /// a row under the pointer ([`menu_column`]).
+    static MENU_HOVER: std::cell::Cell<Option<Color32>> = const { std::cell::Cell::new(None) };
     /// Non-transparent backgrounds painted by `under` or `between` positioned
     /// siblings of the current container, so transparent flow children above
     /// them (such as an active segmented-control button over an absolute white
@@ -8354,6 +8772,7 @@ fn draw_box(
     parent: Inherit,
     cx: &Cx,
 ) -> bool {
+    let under_pointer = plugin_dom::under_pointer();
     let shrink = SHRINK.with(|s| s.replace(false));
     let fit_item = FIT_ITEM.with(|s| s.replace(false));
     // What a `%` height or max-height is a share of.
@@ -8559,7 +8978,7 @@ fn draw_box(
     }
     if let Some(t) = &style.text_shadow {
         let t = css::resolve_vars_cow(t, cx.vars);
-        inherit.shadow = text_shadows(&t, inherit.size, inherit.color);
+        inherit.shadow = text_shadows(&t, inherit.size, inherit.color, cx);
     }
     // A blur applies to everything inside the element, whatever their own
     // `filter` says (radiant-lyrics blurs lines away from the sung one by
@@ -8615,6 +9034,7 @@ fn draw_box(
     } else {
         cx.color(&style.background_color)
             .or_else(|| bg_resolved.as_deref().and_then(css::first_color_in))
+            .or_else(|| menu_row_fill(ui, node, egui::Id::new(("luna-box", node.id))))
     };
     let recording_backs = RECORDING_BACKS.with(|r| r.get());
     let mut under_lit = false;
@@ -8859,6 +9279,7 @@ fn draw_box(
         || deferred_pct_radius;
     let is_link = node.tag == "a";
     let is_summary = node.tag == "summary";
+    let is_label = names_control(node);
     let is_details = node.tag == "details";
     let details_open = is_details && attr(node, "open").is_some();
     let summary_disclosure = if is_summary {
@@ -8870,19 +9291,23 @@ fn draw_box(
         None
     };
     let listens = |kind: &str| node.listens.iter().any(|l| l == kind);
-    let inert = style
-        .pointer_events
-        .as_deref()
-        .is_some_and(|p| p.trim() == "none");
+    let inert = effective_inert(style, inherit.inert);
+    inherit.inert = inert;
     let disabled_control = is_disabled_control(node);
     let clickable = !inert
         && !disabled_control
         && (is_button
             || is_link
             || is_summary
+            || is_label
             || listens("click")
             || listens("dblclick")
             || listens("contextmenu"));
+    let clicks = [
+        clickable && (is_button || is_link || is_summary || is_label || listens("click")),
+        clickable && listens("dblclick"),
+        clickable && listens("contextmenu"),
+    ];
     let min_width = cx.len(&style.min_width, font, ui.available_width());
     let max_width = cx.len(&style.max_width, font, ui.available_width());
     let max_content_w = width.is_none()
@@ -8916,6 +9341,9 @@ fn draw_box(
         style.text_align.as_deref().map(str::trim),
         Some("center" | "right" | "end")
     );
+    // A row of the context menu is as wide as the menu: it is lit and
+    // clicked beside its words too.
+    let lights = MENU_HOVER.with(std::cell::Cell::get).is_some() && menu_row(node);
     // In a plugin window's page every block fills its container, as in
     // CSS; in the app a plugin's block shrinks to what it holds unless it
     // shows a box, so it sits beside the app's own widgets.
@@ -8926,6 +9354,7 @@ fn draw_box(
                 || border.is_some()
                 || spreads
                 || aligns
+                || lights
                 || plugin_dom::drawing_page())
             && (block(&node.tag) || flex_item)
             && !display.contains("inline"))
@@ -9061,12 +9490,12 @@ fn draw_box(
             if by_hand { Color32::TRANSPARENT } else { c },
         ));
     }
-    // The first outer `box-shadow` layer (lyrics-everywhere's bubble, the
-    // audio-visualizer's panels, colorama's colour dialog), painted under
-    // the box once it is placed: outside it only, as a browser draws one
-    // (egui's frame shadow also lies under the box's inside, which a
-    // see-through box showed darkened).
-    let shadow = super::theme_layout::shadow(style.box_shadow.as_deref(), cx.vars, cx.viewport);
+    // The `box-shadow` (lyrics-everywhere's bubble, the audio-visualizer's
+    // panels, colorama's colour dialog), painted once the box is placed:
+    // round it only, as a browser draws one (egui's frame shadow also lies
+    // under the box's inside, which a see-through box showed darkened), and
+    // its `inset` layers in it, over its fill.
+    let shadows = box_effects::Shadows::of(style, font, inherit.color, cx);
     frame = frame.corner_radius(corners_u8(init_radii));
 
     let row = if display.contains("flex") {
@@ -9379,11 +9808,12 @@ fn draw_box(
             };
             let record = inside || fill.is_none_or(|f| f.a() < 255);
             let prev_rec = RECORDING_BACKS.with(|rec| rec.replace(record));
+            let under_inherit = Inherit { inert, ..parent };
             for child in under.iter().filter(|c| !c.style.hidden()) {
                 if inside {
-                    positioned(ui, child, padding_box(r), parent, cx);
+                    positioned(ui, child, padding_box(r), under_inherit, cx);
                 } else {
-                    place(ui, child, r, parent);
+                    place(ui, child, r, under_inherit);
                 }
                 drawn = true;
             }
@@ -9400,6 +9830,7 @@ fn draw_box(
     let prev_details_summary = is_details.then(|| {
         DETAILS_SUMMARY.with(|s| s.replace(details_summary_id.map(|id| (id, details_open))))
     });
+    let filter = box_effects::Filter::begin(ui, style, font, cx);
     if !own_context {
         drawn |= paint_under(ui, false);
     }
@@ -9432,7 +9863,10 @@ fn draw_box(
         if let Some(o) = opacity {
             ui.multiply_opacity(o);
         }
-        let shadow_slot = shadow.map(|_| ui.painter().add(egui::Shape::Noop));
+        let shadow_slot = shadows
+            .any(false)
+            .then(|| ui.painter().add(egui::Shape::Noop));
+        let mut inset_slot = None;
         let backdrop_slot = backdrop
             .as_ref()
             .map(|_| ui.painter().add(egui::Shape::Noop));
@@ -9453,6 +9887,9 @@ fn draw_box(
         let mut flow_clip_range: Option<(egui::LayerId, usize, usize)> = None;
         let shown = frame
             .show(ui, |ui| {
+                inset_slot = shadows
+                    .any(true)
+                    .then(|| ui.painter().add(egui::Shape::Noop));
                 let prev_clipped = CLIPPED_FLOW.with(|c| {
                     c.replace(
                         clips_self && !scrolls_any && (width.is_some() || max_width.is_some()),
@@ -9479,8 +9916,9 @@ fn draw_box(
                         None
                     };
                     let prev_rec = RECORDING_BACKS.with(|rec| rec.replace(true));
+                    let between_inherit = Inherit { inert, ..parent };
                     for child in between.iter().filter(|c| !c.style.hidden()) {
-                        positioned(ui, child, padding_box(r), parent, cx);
+                        positioned(ui, child, padding_box(r), between_inherit, cx);
                         drawn = true;
                     }
                     RECORDING_BACKS.with(|rec| rec.set(prev_rec));
@@ -9654,7 +10092,7 @@ fn draw_box(
                     ui.available_size()
                 };
                 let offset = asked.as_ref().and_then(|a| a.top);
-                scroll_box(ui, node.id, scroll_x, scroll, style, offset, |ui| {
+                scroll_box(ui, node.id, [scroll_x, scroll], style, offset, cx, |ui| {
                     if scroll_pad_y > 0.0 {
                         ui.spacing_mut().item_spacing.y = 0.0;
                     }
@@ -10577,11 +11015,18 @@ fn draw_box(
             parse_corners_f32(v, r_box.width(), r_box.height(), font, cx.viewport)
         });
         let eff_corners = corners_u8(eff_radii);
-        if let (Some(idx), Some(shadow)) = (shadow_slot, shadow) {
-            ui.painter().set(
-                idx,
-                plugin_dom::outer_shadow_shape_f32(r_box, eff_radii, shadow),
-            );
+        if let Some(idx) = shadow_slot {
+            let shape = shadows.outside(r_box, eff_radii, ui.opacity());
+            ui.painter().set(idx, shape);
+        }
+        if let Some(idx) = inset_slot {
+            let sides = [[0, 3], [0, 1], [2, 1], [2, 3]];
+            let radii = std::array::from_fn(|i| {
+                let [a, b] = sides[i];
+                (eff_radii[i] - bw[a].max(bw[b])).max(0.0)
+            });
+            let shape = shadows.inside(padding_box(r_box), radii, ui.opacity());
+            ui.painter().set(idx, shape);
         }
         if let (Some(idx), Some(backdrop)) = (backdrop_slot, &backdrop)
             && let Some(shape) = super::backdrop::shape(r_box, eff_corners, backdrop, ui.opacity())
@@ -10739,21 +11184,6 @@ fn draw_box(
                 ui.painter().set(idx, egui::Shape::Vec(meshes));
             }
         }
-        // `filter: brightness(<1)`: the box and what it holds, dimmed (as
-        // black over opaque pixels is).
-        if let Some(b) = style
-            .filter
-            .as_deref()
-            .map(|f| css::resolve_vars_cow(f, cx.vars))
-            .and_then(|f| brightness(&f))
-            && b < 1.0
-        {
-            ui.painter().rect_filled(
-                r_box,
-                eff_corners,
-                Color32::from_black_alpha(((1.0 - b) * 255.0).round() as u8),
-            );
-        }
         shown
     };
     let rect = if max_content_w {
@@ -10863,7 +11293,7 @@ fn draw_box(
         }
     }
     let border_box = rect - margin.map_or(Margin::ZERO, margin_of);
-    if !under.is_empty() || !between.is_empty() || has_sibling_backs {
+    if !under.is_empty() || !between.is_empty() || has_sibling_backs || lights {
         let last: Option<Rect> = ui.data(|d| d.get_temp(box_id));
         if last.is_none_or(|l| {
             (l.min - border_box.min).length() > 0.5 || (l.size() - border_box.size()).length() > 0.5
@@ -10872,10 +11302,15 @@ fn draw_box(
             plugin_dom::request_frame(ui.ctx());
         }
     }
+    let layer_shown_at = SHOWN_AT
+        .get()
+        .filter(|(l, _)| *l == ui.layer_id())
+        .map(|(_, t)| t);
+    let shown_border_box = layer_shown_at.map_or(border_box, |t| t * border_box);
     if node.id & MEASURE_ID == 0 {
         // Scripts read the border box (`getBoundingClientRect`), and a drag
         // region is the border box too: the margins are outside both.
-        plugin_dom::node_drawn(node.id, border_box);
+        plugin_dom::node_drawn(node.id, shown_border_box);
         if let Some(block) = asked.as_ref().and_then(|a| a.block.as_deref()) {
             let align = match block {
                 "center" => Some(Align::Center),
@@ -10891,7 +11326,7 @@ fn draw_box(
             ui.scroll_to_rect_animation(border_box, align, animation);
         }
         if let Some(region) = style.app_region.as_deref() {
-            plugin_dom::app_region(border_box, region.trim() == "drag");
+            plugin_dom::app_region(shown_border_box, region.trim() == "drag");
         }
     }
     // Absolutely positioned children sit in this element's padding box (inside
@@ -10900,6 +11335,22 @@ fn draw_box(
         if !child.style.hidden() {
             place(ui, child, border_box, inherit);
             drawn = true;
+        }
+    }
+    if style.outline.is_some() || filter.is_some() {
+        let (w, h) = (border_box.width(), border_box.height());
+        let radii = radius_resolved.as_deref().map_or(init_radii, |v| {
+            parse_corners_f32(v, w, h, font, cx.viewport)
+        });
+        if let Some(ring) =
+            box_effects::outline(style, border_box, radii, rot, font, inherit.color, cx)
+        {
+            let mut painter = ui.painter().clone();
+            painter.multiply_opacity(opacity.unwrap_or(1.0));
+            painter.add(ring);
+        }
+        if let Some(filter) = filter {
+            filter.end(ui, radii);
         }
     }
     SIBLING_BACKS.with(|b| b.borrow_mut().truncate(backs_before));
@@ -10924,21 +11375,50 @@ fn draw_box(
     }
     // `pointer-events: none` (radiant-lyrics' full-window background canvas)
     // lets the pointer through to what is under it.
+    // The margins are outside it for the pointer too.
+    let rect = border_box;
     let hit_rect = leaf_response.as_ref().map_or(rect, |r| r.rect);
-    if !inert && (ui.rect_contains_pointer(rect) || ui.rect_contains_pointer(hit_rect)) {
-        let moves = node
-            .listens
-            .iter()
-            .any(|l| l == "mousemove" || l == "pointermove");
-        let pointer_press = node
-            .listens
-            .iter()
-            .any(|l| l == "pointerdown" || l == "pointerup");
-        let mouse_press = node
-            .listens
-            .iter()
-            .any(|l| l == "mousedown" || l == "mouseup");
-        plugin_dom::pointer_over_node_flags(node.id, hit_rect, moves, pointer_press, mouse_press);
+    // The app's own field or slider takes the pointer where it is laid out.
+    let shown_at = SHOWN_AT
+        .get()
+        .filter(|(l, _)| *l == ui.layer_id() && leaf_response.is_none())
+        .map(|(_, t)| t);
+    let clip = ui.clip_rect();
+    let over = |r: Rect| {
+        let seen = clip.intersect(r);
+        let seen = shown_at.map_or(seen, |t| t * seen);
+        pointer_on(ui.ctx(), ui.layer_id(), seen)
+    };
+    let shown_hit_rect = shown_at.map_or(hit_rect, |t| t * hit_rect);
+    let (mut taken, mut titled) = (false, false);
+    if !inert && (over(rect) || over(hit_rect)) {
+        let listens = |a: &str, b: &str| node.listens.iter().any(|l| l == a || l == b);
+        plugin_dom::pointer_over_node(
+            under_pointer,
+            plugin_dom::Hit {
+                id: node.id,
+                rect: shown_hit_rect,
+                moves: listens("mousemove", "pointermove"),
+                pointer_press: listens("pointerdown", "pointerup"),
+                mouse_press: listens("mousedown", "mouseup"),
+                clicks,
+                control: match &leaf_response {
+                    Some(r) => r.enabled() && r.sense.senses_click(),
+                    None => {
+                        clickable
+                            && (is_button
+                                || is_link
+                                || is_summary
+                                || is_label
+                                || style.cursor.as_deref() == Some("pointer")
+                                || attr(node, "title").is_some())
+                    }
+                },
+                titled: attr(node, "title").is_some(),
+            },
+        );
+        taken = plugin_dom::pointer_inside(under_pointer, |h| h.control);
+        titled = plugin_dom::pointer_inside(under_pointer, |h| h.titled);
     }
     drawn |= fill.is_some() || width.is_some() || height.is_some() || has_url;
     if !drawn {
@@ -10951,12 +11431,29 @@ fn draw_box(
     let response = match leaf_response {
         Some(r) => r,
         None => {
-            let sense = if clickable {
+            let id = egui::Id::new(("luna-node", node.id));
+            // egui gives the pointer to the box laid last, the outer one. It
+            // leaves it to what does something of its own there (a list that
+            // opens, a field that keeps the focus, a button with its hand),
+            // but for a press it took before the pointer was seen there.
+            let pressed = || {
+                let last = ui.ctx().read_response(id);
+                last.is_some_and(|r| r.interact_pointer_pos().is_some())
+            };
+            let sense = if clickable && (!taken || pressed()) {
                 Sense::click()
             } else {
                 Sense::hover()
             };
-            ui.interact(rect, egui::Id::new(("luna-node", node.id)), sense)
+            match shown_at {
+                Some(t) => {
+                    ui.set_clip_rect(t * clip.intersect(rect));
+                    let response = ui.interact(t * rect, id, sense);
+                    ui.set_clip_rect(clip);
+                    response
+                }
+                None => ui.interact(rect, id, sense),
+            }
         }
     };
     let pointer = !disabled_control
@@ -10971,7 +11468,8 @@ fn draw_box(
             .then(|| attr(node, "aria-label").filter(|t| !t.is_empty()))
             .flatten()
     });
-    if let Some(title) = tooltip {
+    // One inside with a title shows its own.
+    if let Some(title) = tooltip.filter(|_| !titled) {
         response.clone().on_hover_text(title);
     }
     events(ui, node, &response);
@@ -10984,6 +11482,17 @@ fn is_disabled_control(node: &VNode) -> bool {
             node.tag.as_str(),
             "button" | "input" | "select" | "textarea"
         )
+}
+
+/// A label for a control: a click on its words is one on the control.
+fn names_control(node: &VNode) -> bool {
+    fn holds_one(nodes: &[VNode]) -> bool {
+        nodes.iter().any(|n| {
+            matches!(n.tag.as_str(), "button" | "input" | "select" | "textarea")
+                || holds_one(&n.children)
+        })
+    }
+    node.tag == "label" && (attr(node, "for").is_some() || holds_one(&node.children))
 }
 
 /// Send the listened-for events of an element's response.
@@ -11005,16 +11514,18 @@ fn events(ui: &egui::Ui, node: &VNode, response: &egui::Response) {
     // drew). A browser aims clicks at the deepest element under the pointer
     // and lets them bubble, so they go there (star-ratings tells its five
     // star SVGs apart by `event.target`).
-    let deepest = plugin_dom::pointer_node()
-        .filter(|(_, r, _)| response.rect.contains_rect(*r) && *r != response.rect);
-    let target = DomTarget::Node(deepest.map_or(node.id, |(id, _, _)| id));
+    let deepest = plugin_dom::pointer_in(node.id);
+    let target = DomTarget::Node(deepest.map_or(node.id, |h| h.id));
+    // It is heard there, if not here (a button in a row that hears right
+    // clicks only).
+    let heard = |click: usize| deepest.is_some_and(|h| h.clicks[click]);
     let data = |ui: &egui::Ui| {
         let pos = response
             .interact_pointer_pos()
             .or(response.hover_pos())
             .unwrap_or_default();
         let m = ui.input(|i| i.modifiers);
-        let r = deepest.map_or(response.rect, |(_, r, _)| r);
+        let r = deepest.map_or(response.rect, |h| h.rect);
         // The element's drawn box goes along, so `getBoundingClientRect()`
         // in the handler is the element's own, not its anchor's (star-ratings
         // reads which half of a star was clicked).
@@ -11027,58 +11538,28 @@ fn events(ui: &egui::Ui, node: &VNode, response: &egui::Response) {
     if !disabled
         && !is_check_or_radio
         && response.clicked()
-        && (listens("click")
+        && (heard(0)
+            || listens("click")
             || node.tag == "button"
             || node.tag == "a"
             || node.tag == "summary"
+            || names_control(node)
             || is_clickable_input)
     {
         plugin_dom::send(target.clone(), "click", data(ui));
     }
-    if !disabled && response.double_clicked() && listens("dblclick") {
+    if !disabled && response.double_clicked() && (heard(1) || listens("dblclick")) {
         plugin_dom::send(target.clone(), "dblclick", data(ui));
     }
     // Unless it went with the press (`plugin_dom::filter_raw_input`).
     if !disabled
         && response.secondary_clicked()
-        && listens("contextmenu")
+        && (heard(2) || listens("contextmenu"))
         && !plugin_dom::contextmenu_sent()
     {
         let mut d = data(ui);
         d["button"] = json!(2);
         plugin_dom::send(target.clone(), "contextmenu", d);
-    }
-    let hover_kinds = ["mouseenter", "mouseleave", "mouseover", "mouseout"];
-    if hover_kinds.iter().any(|k| listens(k)) {
-        // The pointer is over an element whatever lies inside or around it
-        // on the same layer: egui counts as hovered only the last widget
-        // laid there, which is the outermost box when that box listens too
-        // (element-hider's menu item under its menu), so `mouseenter` never
-        // reached the item.
-        let over = response.contains_pointer();
-        match plugin_dom::hover_change(plugin_dom::HoverKey::Node(node.id), over) {
-            Some(true) => {
-                for kind in ["mouseenter", "mouseover"] {
-                    if listens(kind) {
-                        let mut d = data(ui);
-                        let r = response.rect;
-                        d["rect"] = json!([r.min.x, r.min.y, r.width(), r.height()]);
-                        plugin_dom::send(DomTarget::Node(node.id), kind, d);
-                    }
-                }
-            }
-            Some(false) => {
-                for kind in ["mouseleave", "mouseout"] {
-                    if listens(kind) {
-                        let mut d = data(ui);
-                        let r = response.rect;
-                        d["rect"] = json!([r.min.x, r.min.y, r.width(), r.height()]);
-                        plugin_dom::send(DomTarget::Node(node.id), kind, d);
-                    }
-                }
-            }
-            None => {}
-        }
     }
     if listens("wheel") && response.hovered() {
         let delta = plugin_dom::wheel_delta(ui.ctx());
@@ -12380,8 +12861,8 @@ fn styled_range(
     let (rect, mut response) = ui.allocate_exact_size(size, sense);
     let font = 14.0;
     let empty = Style::default();
-    let track = node.track.as_ref().unwrap_or(&empty);
-    let thumb = node.thumb.as_ref();
+    let track = node.track.as_deref().unwrap_or(&empty);
+    let thumb = node.thumb.as_deref();
     let track_h = cx.len(&track.height, font, rect.height()).unwrap_or(4.0);
     let (thumb_w, thumb_h) = match thumb {
         Some(t) => (
@@ -12538,6 +13019,15 @@ fn field_keys(
     }
     let target = DomTarget::Node(node.id);
     let search = !multiline && attr(node, "type").is_some_and(|t| t.eq_ignore_ascii_case("search"));
+    // Of what is typed or pasted a number field takes a number's characters
+    // only, as in Chromium: another one, slipped in, would leave the script
+    // with no number at all.
+    let number = !multiline && attr(node, "type").is_some_and(|t| t.eq_ignore_ascii_case("number"));
+    let taken = |t: &str| -> String {
+        t.chars()
+            .filter(|c| !number || "0123456789.eE+-".contains(*c))
+            .collect()
+    };
     let listened = KEY_CANCELLERS
         .iter()
         .any(|k| node.listens.iter().any(|l| l == k) || plugin_dom::listens("", k));
@@ -12656,7 +13146,7 @@ fn field_keys(
                             keep.push(event.clone());
                         }
                         if let Some(t) = &text {
-                            keep.push(Event::Text(t.clone()));
+                            keep.push(Event::Text(taken(t)));
                         }
                         if let Some(t) = input_type {
                             edited = Some((t, text.clone()));
@@ -12681,7 +13171,7 @@ fn field_keys(
             Event::Text(t) => {
                 // Text without a key (an input method's): no key events.
                 if !readonly && !stroke(json!({ "text": t, "inputType": "insertText" })) {
-                    keep.push(event.clone());
+                    keep.push(Event::Text(taken(t)));
                     edited = Some(("insertText", Some(t.clone())));
                 }
                 i += 1;
@@ -12709,7 +13199,10 @@ fn field_keys(
                     data["inputType"] = json!(t);
                 }
                 if !stroke(data) && (!readonly || is_copy) {
-                    keep.push(event.clone());
+                    keep.push(match event {
+                        Event::Paste(t) => Event::Paste(taken(t)),
+                        _ => event.clone(),
+                    });
                     if let Some(t) = input_type {
                         edited = Some((t, text));
                     }
@@ -12743,7 +13236,6 @@ fn text_input(
     width: Option<f32>,
     multiline: bool,
 ) -> (bool, Option<egui::Response>) {
-    let id = egui::Id::new(("luna-text", node.id));
     let field = egui::Id::new(("luna-field", node.id));
     let disabled = attr(node, "disabled").is_some();
     let readonly = !disabled && attr(node, "readonly").is_some();
@@ -12768,8 +13260,8 @@ fn text_input(
         ui.data_mut(|d| {
             d.remove::<bool>(marked);
             d.remove::<bool>(told);
-            d.remove::<String>(id);
         });
+        typing::forget(ui, field);
     } else {
         let stale = ui
             .data(|d| d.get_temp::<(f64, bool)>(by_user))
@@ -12794,11 +13286,11 @@ fn text_input(
     } else {
         (None, Vec::new())
     };
+    let value = node.value.as_deref().unwrap_or_default();
     let mut text = if disabled {
-        node.value.clone().unwrap_or_default()
+        value.to_owned()
     } else {
-        ui.data(|d| d.get_temp::<String>(id))
-            .unwrap_or_else(|| node.value.clone().unwrap_or_default())
+        typing::shown(ui, field, value, node.heard)
     };
     // Escape in a search field with text clears it (Chromium sends `input`
     // and `search`).
@@ -12866,6 +13358,14 @@ fn text_input(
         _ => {}
     }
     let response = ui.add_enabled(!disabled, edit.desired_width(width.unwrap_or(120.0)));
+    // A click that ends in the field leaves the focus there, whichever box
+    // round it egui gave the click to (a touch presses before it is known
+    // what lies under it).
+    let kept =
+        response.lost_focus() && response.contains_pointer() && ui.input(|i| i.pointer.any_click());
+    if kept {
+        response.request_focus();
+    }
     if readonly && text != original_text {
         text = original_text;
     }
@@ -12877,33 +13377,38 @@ fn text_input(
     // Once each way: egui can report the loss again on the next frame.
     if !disabled {
         if response.gained_focus() {
-            ui.data_mut(|d| {
+            let already_told = ui.data_mut(|d| {
+                let prev = d.get_temp::<bool>(told) == Some(true);
                 d.insert_temp(told, true);
                 if d.remove_temp::<bool>(by_script) != Some(true) {
                     d.insert_temp(by_user, (now, true));
                 }
+                prev
             });
-            plugin_dom::send(target.clone(), "focus", json!({}));
+            if !already_told {
+                plugin_dom::send(target.clone(), "focus", json!({}));
+            }
         }
-        if !readonly && cleared {
-            plugin_dom::send(
-                target.clone(),
-                "input",
-                json!({ "value": "", "inputType": "", "data": null }),
-            );
-            plugin_dom::send(target.clone(), "search", json!({}));
-        } else if !readonly && response.changed() {
+        let changed = !readonly && (cleared || response.changed());
+        let edit = typing::drawn(ui, field, &text, changed);
+        if changed {
             let (input_type, data) = edited.unwrap_or(("insertText", None));
             plugin_dom::send(
                 target.clone(),
                 "input",
-                json!({ "value": text, "inputType": input_type, "data": data }),
+                json!({ "value": text, "inputType": input_type, "data": data, "edit": edit }),
             );
+        }
+        if !readonly && cleared {
+            plugin_dom::send(target.clone(), "search", json!({}));
         }
         for up in ups {
             plugin_dom::send(target.clone(), "keyup", up);
         }
-        if response.lost_focus() && ui.data_mut(|d| d.remove_temp::<bool>(told)) == Some(true) {
+        if response.lost_focus()
+            && !kept
+            && ui.data_mut(|d| d.remove_temp::<bool>(told)) == Some(true)
+        {
             ui.data_mut(|d| {
                 if d.remove_temp::<bool>(by_script) != Some(false) {
                     d.insert_temp(by_user, (now, false));
@@ -12913,11 +13418,6 @@ fn text_input(
             ui.data_mut(|d| {
                 d.remove::<egui::Modifiers>(egui::Id::new(("luna-keys-mods", node.id)))
             });
-        }
-        if response.has_focus() {
-            ui.data_mut(|d| d.insert_temp(id, text));
-        } else {
-            ui.data_mut(|d| d.remove::<String>(id));
         }
     }
     (true, Some(response))
@@ -13363,7 +13863,7 @@ mod tests {
             }],
             ..DomOverlay::default()
         };
-        let ids: Vec<u64> = behind(&overlay).map(|n| n.id).collect();
+        let ids: Vec<u64> = overlay.behind().map(|n| n.id).collect();
         assert_eq!(ids, vec![7]);
         assert!(fixed_behind(&fixed));
         assert!(!fixed_behind(&front));
@@ -13449,9 +13949,6 @@ mod tests {
         assert_eq!(blur_radius("blur(10px)"), Some("10px"));
         assert_eq!(blur_radius("brightness(0.5) blur( 2em )"), Some("2em"));
         assert_eq!(blur_radius("saturate(2)"), None);
-        assert_eq!(brightness("contrast(125%) brightness(0.652)"), Some(0.652));
-        assert_eq!(brightness("brightness(50%)"), Some(0.5));
-        assert_eq!(brightness("blur(2px)"), None);
     }
 
     #[test]
@@ -13988,10 +14485,10 @@ mod tests {
                 ..Style::default()
             },
         );
-        overlay.injected[0].nodes[0].from = Some(Style {
+        overlay.injected[0].nodes[0].from = Some(Box::new(Style {
             opacity: Some("0".into()),
             ..Style::default()
-        });
+        }));
         let ctx = egui::Context::default();
         let shown = frames_at(&ctx, &overlay, &[5.0, 5.5]);
         assert_eq!(red_alpha(&shown[0]), None);
@@ -14561,9 +15058,8 @@ mod tests {
         );
     }
 
-    /// The shapes a floating overlay of `nodes` paints in an 800 by 600
-    /// window, nested lists flattened.
-    fn floating_shapes(nodes: Vec<VNode>) -> Vec<egui::Shape> {
+    /// What a floating overlay of `nodes` paints in an 800 by 600 window.
+    fn floating_clipped(nodes: Vec<VNode>) -> Vec<egui::epaint::ClippedShape> {
         plugin_dom::test_overlay(Some(DomOverlay {
             version: 1,
             injected: vec![Injected {
@@ -14588,6 +15084,12 @@ mod tests {
             shapes = out.shapes;
         }
         plugin_dom::test_overlay(None);
+        shapes
+    }
+
+    /// The shapes of [`floating_clipped`], nested lists flattened.
+    fn floating_shapes(nodes: Vec<VNode>) -> Vec<egui::Shape> {
+        let shapes = floating_clipped(nodes);
         fn flat(s: egui::Shape, out: &mut Vec<egui::Shape>) {
             match s {
                 egui::Shape::Vec(v) => v.into_iter().for_each(|s| flat(s, out)),
@@ -15047,6 +15549,128 @@ mod tests {
             _ => false,
         });
         assert!(!filled, "no box is filled");
+    }
+
+    /// A box at `position: fixed` with `inside` in it.
+    fn floating_box(style: Style, inside: Vec<VNode>) -> VNode {
+        VNode {
+            id: 900,
+            tag: "div".into(),
+            style: Style {
+                position: Some("fixed".into()),
+                top: Some("10px".into()),
+                left: Some("10px".into()),
+                ..style
+            },
+            children: inside,
+            ..VNode::default()
+        }
+    }
+
+    /// The strips `nodes` paint of the words `text`: what each covers and its
+    /// colour, and the words' box.
+    fn strips_of(nodes: Vec<VNode>, text: &str) -> (Vec<(Rect, Color32)>, Rect) {
+        let mut whole = Rect::NOTHING;
+        let strips = floating_clipped(nodes)
+            .into_iter()
+            .filter_map(|c| match c.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    whole = t.galley.rect.translate(t.pos.to_vec2());
+                    Some((c.clip_rect, t.override_text_color?))
+                }
+                _ => None,
+            })
+            .collect();
+        (strips, whole)
+    }
+
+    /// A box clipped to its words in another one that is: a browser paints
+    /// the inner background over the outer one, in the same letters. Each
+    /// strip of the inner box was painted once for every strip of the outer
+    /// one, in the outer one's colour alone, and a few more boxes in one
+    /// another took all the memory there is.
+    #[test]
+    fn backgrounds_clipped_to_the_same_words_lie_over_one_another() {
+        let clipped = |id: u64, image: &str, color: Option<&str>, inside: VNode| VNode {
+            id,
+            tag: "span".into(),
+            style: Style {
+                display: Some("inline-block".into()),
+                color: color.map(Into::into),
+                font_size: Some("40px".into()),
+                background_clip: Some("text".into()),
+                background_image: Some(image.into()),
+                ..Style::default()
+            },
+            children: vec![inside],
+            ..VNode::default()
+        };
+        let half = "linear-gradient(90deg, #ff0000 50%, transparent 50%)";
+        let blue = "linear-gradient(90deg, #0000ff, #0000ff)";
+        let inner = clipped(1, half, None, text_node(2, "Nested"));
+        let two = clipped(3, blue, Some("transparent"), inner);
+        let mut many = two.clone();
+        for id in 10..18 {
+            many = clipped(id, "none", None, many);
+        }
+        for (boxes, what) in [(two, "two boxes"), (many, "ten boxes")] {
+            let held = floating_box(Style::default(), vec![boxes]);
+            let (strips, whole) = strips_of(vec![held], "Nested");
+            assert!(
+                (4..=whole.width() as usize).contains(&strips.len()),
+                "{what}: {} strips in {whole:?}",
+                strips.len()
+            );
+            let mid = whole.center().x;
+            for (clip, colour) in strips {
+                if clip.max.x < mid - 1.0 {
+                    let red = Color32::from_rgb(0xff, 0, 0);
+                    assert!(same_hue(colour, red), "{what}, left: {colour:?}");
+                } else if clip.min.x > mid + 1.0 {
+                    let blue = Color32::from_rgb(0, 0, 0xff);
+                    assert!(same_hue(colour, blue), "{what}, right: {colour:?}");
+                }
+            }
+        }
+    }
+
+    /// Ten words side by side in one box clipped to them: each is painted in
+    /// the strips it lies in, not in all 128 of the row.
+    #[test]
+    fn a_word_is_painted_in_the_strips_it_lies_in() {
+        let words = (0..10).map(|i| VNode {
+            id: 10 + i,
+            tag: "span".into(),
+            style: Style {
+                display: Some("inline-block".into()),
+                margin: Some("0 4px".into()),
+                ..Style::default()
+            },
+            children: vec![text_node(100 + i, &format!("word{i}"))],
+            ..VNode::default()
+        });
+        let row = Style {
+            color: Some("transparent".into()),
+            font_size: Some("20px".into()),
+            background_clip: Some("text".into()),
+            background_image: Some("linear-gradient(90deg, #ff0000 50%, #0000ff 50%)".into()),
+            ..Style::default()
+        };
+        let row = floating_box(row, words.collect());
+        let mut painted = 0;
+        for i in 0..10 {
+            let (strips, whole) = strips_of(vec![row.clone()], &format!("word{i}"));
+            let covered = strips
+                .iter()
+                .fold(Rect::NOTHING, |all, (r, _)| all.union(*r));
+            assert!(
+                covered.x_range().contains(whole.left() + 1.0)
+                    && covered.x_range().contains(whole.right() - 1.0),
+                "word{i} at {whole:?} painted in {covered:?}"
+            );
+            painted += strips.len();
+        }
+        assert!((60..300).contains(&painted), "{painted} strips");
     }
 
     #[test]
@@ -15798,6 +16422,139 @@ mod tests {
             "{events:?}"
         );
     }
+    /// What a plugin's script makes of a field while the user types in it
+    /// shows at once: a hex colour in capitals, a box emptied by Enter to
+    /// take the next name. The field kept what was typed until it was left.
+    /// Text the script has not heard of yet is not lost to what it had before.
+    #[test]
+    fn a_field_shows_what_its_script_makes_of_the_text_typed() {
+        let version = std::cell::Cell::new(0);
+        let overlay = |value: &str, heard: u64| {
+            version.set(version.get() + 1);
+            plugin_dom::test_overlay(Some(DomOverlay {
+                version: version.get(),
+                injected: vec![Injected {
+                    anchor: "x".into(),
+                    position: Position::Append,
+                    nodes: vec![VNode {
+                        id: 7,
+                        tag: "input".into(),
+                        attrs: vec![("type".into(), "text".into())],
+                        value: Some(value.into()),
+                        heard,
+                        focused: version.get() > 1,
+                        ..VNode::default()
+                    }],
+                }],
+                ..DomOverlay::default()
+            }));
+        };
+        let ctx = egui::Context::default();
+        // The text drawn, and the edits said of it: the text and the number.
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..egui::RawInput::default()
+            };
+            plugin_dom::take_test_events();
+            let mut out = ctx.run_ui(input, |ui| {
+                inline(ui, "x", Position::Append);
+                plugin_dom::end_frame(ui.ctx());
+            });
+            out.textures_delta.clear();
+            let shown = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            });
+            let edits: Vec<_> = plugin_dom::take_test_events()
+                .into_iter()
+                .filter(|e| e.kind == "input")
+                .map(|e| {
+                    let text = e.data["value"].as_str().unwrap().to_owned();
+                    (text, e.data["edit"].as_u64().unwrap())
+                })
+                .collect();
+            (shown.unwrap_or_default(), edits)
+        };
+        let text = |t: &str| vec![egui::Event::Text(t.into())];
+        overlay("", 0);
+        frame(Vec::new());
+        overlay("", 0);
+        frame(Vec::new());
+        plugin_dom::test_key_verdict(Some(false));
+        let (_, edits) = frame(text("f"));
+        let [(typed, first)] = &edits[..] else {
+            panic!("one edit: {edits:?}");
+        };
+        assert_eq!(typed, "f");
+        assert_eq!(frame(Vec::new()).0, "f", "the script has not heard yet");
+        overlay("#F", *first);
+        assert_eq!(frame(Vec::new()).0, "#F");
+        // The next letter goes after what the script put there.
+        let (_, edits) = frame(text("a"));
+        let [(typed, second)] = &edits[..] else {
+            panic!("one edit: {edits:?}");
+        };
+        assert_eq!(typed, "#Fa");
+        overlay("#F", *first);
+        assert_eq!(frame(Vec::new()).0, "#Fa", "an overlay from before");
+        overlay("", *second);
+        assert_eq!(frame(Vec::new()).0, "");
+        plugin_dom::test_key_verdict(None);
+        plugin_dom::test_overlay(None);
+    }
+
+    /// A letter slipped into a number field, or pasted with the number, is
+    /// left out, as in a browser. The field took it, and the script read no
+    /// number at all.
+    #[test]
+    fn a_number_field_takes_a_numbers_characters_only() {
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            injected: vec![Injected {
+                anchor: "x".into(),
+                position: Position::Append,
+                nodes: vec![VNode {
+                    id: 7,
+                    tag: "input".into(),
+                    attrs: vec![("type".into(), "number".into())],
+                    focused: true,
+                    ..VNode::default()
+                }],
+            }],
+            ..DomOverlay::default()
+        }));
+        let ctx = egui::Context::default();
+        let mut said = Vec::new();
+        let typed = |t: &str| egui::Event::Text(t.into());
+        for event in [
+            None,
+            None,
+            Some(typed("1")),
+            Some(typed("x")),
+            Some(typed("2")),
+            Some(egui::Event::Paste("3a4".into())),
+        ] {
+            let input = egui::RawInput {
+                events: event.into_iter().collect(),
+                ..egui::RawInput::default()
+            };
+            plugin_dom::take_test_events();
+            let mut out = ctx.run_ui(input, |ui| {
+                inline(ui, "x", Position::Append);
+                plugin_dom::end_frame(ui.ctx());
+            });
+            out.textures_delta.clear();
+            for e in plugin_dom::take_test_events() {
+                if e.kind == "input" {
+                    said.push(e.data["value"].as_str().unwrap().to_owned());
+                }
+            }
+        }
+        plugin_dom::test_overlay(None);
+        assert_eq!(said, ["1", "12", "1234"]);
+    }
+
     /// A click on one plugin field, then Tab to the next before the page
     /// answered: the overlay built before the page heard of the Tab still
     /// marks the first field focused, and that stale mark must not pull
@@ -17153,11 +17910,11 @@ mod tests {
 
     /// element-hider's own menu listens for clicks (its document listener
     /// reaches it) and its "Hide This Element" item for `mouseenter`, which
-    /// rings the element it would hide. The item gets `mouseenter` when the
-    /// pointer comes over it, though the menu round it is the widget egui
-    /// counts as hovered.
+    /// rings the element it would hide. The plugins hear that the pointer is
+    /// over the item, though the menu round it is the widget egui counts as
+    /// hovered, with the boxes of both.
     #[test]
-    fn mouseenter_reaches_an_item_inside_a_box_that_listens_too() {
+    fn the_pointer_is_over_an_item_inside_a_box_that_listens_too() {
         let item = VNode {
             id: 2,
             tag: "button".into(),
@@ -17196,6 +17953,7 @@ mod tests {
                 position: Position::Append,
                 nodes: vec![menu],
             }],
+            hover: true,
             ..DomOverlay::default()
         }));
         let ctx = app_fonts_ctx();
@@ -17210,13 +17968,526 @@ mod tests {
             out.textures_delta.clear();
             plugin_dom::end_frame(&ctx);
         }
-        let entered: Vec<_> = plugin_dom::take_test_events()
-            .into_iter()
-            .filter(|e| e.kind == "mouseenter")
-            .map(|e| e.target)
-            .collect();
+        let mut over = plugin_dom::take_test_events();
+        over.retain(|e| e.kind == "hover");
         plugin_dom::test_overlay(None);
-        assert_eq!(entered, vec![DomTarget::Node(2)]);
+        let last = over.pop().expect("the pointer is over the item");
+        assert_eq!(last.target, DomTarget::Node(102), "the item's text");
+        assert!(over.iter().all(|e| e.target != last.target), "{over:?}");
+        assert_eq!(last.data["clientX"], json!(340.0));
+        let boxes = last.data["boxes"].as_array().unwrap();
+        let ids: Vec<_> = boxes.iter().map(|b| b[0].as_u64().unwrap()).collect();
+        assert_eq!(ids, [102, 2, 1]);
+        assert_eq!((&boxes[2][1], &boxes[2][2]), (&json!(300.0), &json!(100.0)));
+    }
+
+    /// A card that opens on a click, with a picture and a button laid over
+    /// it: a click on the button is the button's, as what is drawn last is
+    /// on top. It went to the picture under it.
+    #[test]
+    fn a_click_goes_to_the_button_laid_over_a_picture_in_a_card() {
+        let over = |id, tag: &str, at: &str, size: &str, color: &str| VNode {
+            id,
+            tag: tag.into(),
+            listens: vec!["click".into()],
+            style: Style {
+                position: Some("absolute".into()),
+                left: Some(at.into()),
+                top: Some(at.into()),
+                width: Some(size.into()),
+                height: Some(size.into()),
+                background_color: Some(color.into()),
+                ..Style::default()
+            },
+            ..VNode::default()
+        };
+        let card = VNode {
+            children: vec![
+                over(2, "div", "0px", "200px", "#336699"),
+                over(3, "button", "80px", "40px", "#ffffff"),
+            ],
+            ..over(1, "div", "100px", "200px", "#222222")
+        };
+        plugin_dom::test_viewport([1400.0, 900.0]);
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            injected: vec![Injected {
+                anchor: String::new(),
+                position: Position::Append,
+                nodes: vec![card],
+            }],
+            ..DomOverlay::default()
+        }));
+        let ctx = app_fonts_ctx();
+        let _ = plugin_dom::take_test_events();
+        let clicked = |at: Pos2| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for events in [
+                vec![],
+                vec![egui::Event::PointerMoved(at)],
+                vec![press(true)],
+                vec![press(false)],
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))),
+                    events,
+                    ..egui::RawInput::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| floating(ui));
+                out.textures_delta.clear();
+                plugin_dom::end_frame(&ctx);
+            }
+            let mut events = plugin_dom::take_test_events();
+            events.retain(|e| e.kind == "click");
+            events.into_iter().map(|e| e.target).collect::<Vec<_>>()
+        };
+        let button = clicked(egui::pos2(200.0, 200.0));
+        let picture = clicked(egui::pos2(120.0, 120.0));
+        plugin_dom::test_overlay(None);
+        assert_eq!(button, [DomTarget::Node(3)]);
+        assert_eq!(picture, [DomTarget::Node(2)]);
+    }
+
+    /// What came of input over a page of plugin elements ([`played`]).
+    struct Played {
+        ctx: egui::Context,
+        /// What the last frame showed.
+        out: egui::FullOutput,
+        /// The element the pointer is on.
+        over: Option<DomTarget>,
+        /// What plugins were sent.
+        events: Vec<crate::luna::dom::DomEvent>,
+    }
+
+    /// `nodes` in the window's body, a frame for each of `frames`.
+    fn played(nodes: serde_json::Value, frames: Vec<Vec<egui::Event>>) -> Played {
+        plugin_dom::test_viewport([1400.0, 900.0]);
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            hover: true,
+            injected: vec![Injected {
+                anchor: String::new(),
+                position: Position::Append,
+                nodes: serde_json::from_value(nodes).unwrap(),
+            }],
+            ..DomOverlay::default()
+        }));
+        let ctx = app_fonts_ctx();
+        let _ = plugin_dom::take_test_events();
+        let mut out = egui::FullOutput::default();
+        for (i, events) in frames.into_iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))),
+                time: Some(i as f64 * 0.1),
+                events,
+                ..egui::RawInput::default()
+            };
+            out = ctx.run_ui(input, |ui| floating(ui));
+            out.textures_delta.clear();
+            plugin_dom::end_frame(&ctx);
+        }
+        let over = plugin_dom::test_hover();
+        plugin_dom::test_overlay(None);
+        Played {
+            ctx,
+            out,
+            over,
+            events: plugin_dom::take_test_events(),
+        }
+    }
+
+    const LEFT: egui::PointerButton = egui::PointerButton::Primary;
+
+    /// The frames of a click at `at` with `button`, by a pointer that comes
+    /// there first, or by a `touch`.
+    fn click_at(at: Pos2, button: egui::PointerButton, touch: bool) -> Vec<Vec<egui::Event>> {
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let there = egui::Event::PointerMoved(at);
+        if touch {
+            return vec![vec![], vec![], vec![there, press(true)], vec![press(false)]];
+        }
+        vec![
+            vec![],
+            vec![],
+            vec![there],
+            vec![],
+            vec![press(true)],
+            vec![press(false)],
+        ]
+    }
+
+    /// `nodes` in the window's body, clicked at `at`: the element under the
+    /// pointer, and the clicks plugins were sent.
+    fn pointed_at(
+        nodes: serde_json::Value,
+        at: Pos2,
+    ) -> (Option<DomTarget>, Vec<crate::luna::dom::DomEvent>) {
+        let mut done = played(nodes, click_at(at, LEFT, false));
+        done.events.retain(|e| e.kind == "click");
+        (done.over, done.events)
+    }
+
+    /// A panel at 100, 100 that hears `kinds`, with `held` in it.
+    fn panel(kinds: &[&str], held: serde_json::Value) -> serde_json::Value {
+        json!([{
+            "id": 1, "tag": "div", "listens": kinds, "attrs": [["title", "The panel"]],
+            "style": {
+                "position": "fixed", "left": "100px", "top": "100px",
+                "width": "300px", "height": "200px",
+            },
+            "children": [held],
+        }])
+    }
+
+    /// A click in a field of a panel that hears clicks (a dialog's card that
+    /// stops them, any panel once a script listens on the document) leaves
+    /// the focus there, a touch too, and what is typed next is the field's.
+    /// The focus went to the panel with the release.
+    #[test]
+    fn a_field_in_a_panel_that_hears_clicks_keeps_the_focus() {
+        let at = egui::pos2(150.0, 115.0);
+        let mut typed = Vec::new();
+        for kind in ["click", "dblclick", "contextmenu"] {
+            for touch in [false, true] {
+                let field = json!({
+                    "id": 2, "tag": "input", "listens": [kind],
+                    "style": { "width": "200px", "height": "30px" },
+                });
+                let mut frames = click_at(at, LEFT, touch);
+                frames.push(vec![egui::Event::Text("z".into())]);
+                let done = played(panel(&[kind], field), frames);
+                let input = done.events.iter().find(|e| e.kind == "input");
+                typed.push(input.map(|e| e.data["value"].clone()));
+            }
+        }
+        assert_eq!(typed, vec![Some(json!("z")); 6]);
+    }
+
+    /// A list and a colour box in such a panel open under a click. They
+    /// could not be opened.
+    #[test]
+    fn a_list_in_a_panel_that_hears_clicks_opens() {
+        let list = json!({
+            "id": 2, "tag": "select", "value": "a", "listens": ["click"],
+            "style": { "width": "120px", "height": "30px" },
+            "children": [
+                { "id": 3, "tag": "option", "attrs": [["value", "a"]], "text": "First" },
+                { "id": 4, "tag": "option", "attrs": [["value", "b"]], "text": "Second" },
+            ],
+        });
+        let colour = json!({
+            "id": 2, "tag": "input", "value": "#ff0000", "listens": ["click"],
+            "attrs": [["type", "color"]],
+            "style": { "width": "60px", "height": "30px" },
+        });
+        let open = [list, colour].map(|control| {
+            let click = click_at(egui::pos2(115.0, 112.0), LEFT, false);
+            let done = played(panel(&["click"], control), click);
+            egui::Popup::is_any_open(&done.ctx)
+        });
+        assert_eq!(open, [true, true]);
+    }
+
+    /// A row that hears one kind of click does not keep the others from what
+    /// is in it: a button in a row with a menu of its own (`contextmenu`) is
+    /// clicked, and a right-click on something in a row that is clicked goes
+    /// there. Both were lost.
+    #[test]
+    fn a_click_reaches_what_hears_it_in_a_row_that_hears_another() {
+        let heard = [
+            ("contextmenu", "click", LEFT),
+            ("click", "contextmenu", egui::PointerButton::Secondary),
+        ]
+        .map(|(row, own, button)| {
+            [false, true].map(|touch| {
+                let held = json!({
+                    "id": 2, "tag": "div", "listens": [own, row],
+                    "style": { "width": "80px", "height": "30px" },
+                });
+                let frames = click_at(egui::pos2(120.0, 115.0), button, touch);
+                let mut done = played(panel(&[row], held), frames);
+                done.events.retain(|e| e.kind == own);
+                let to = done.events.into_iter().map(|e| e.target);
+                to.collect::<Vec<_>>()
+            })
+        });
+        let there = || vec![DomTarget::Node(2)];
+        assert_eq!(heard, [[there(), there()], [there(), there()]]);
+    }
+
+    /// A button in a panel that hears clicks shows its hand and its title,
+    /// and only its own: the page shows the title of the innermost element
+    /// that has one. The panel's was shown, or both, and no hand.
+    #[test]
+    fn a_button_in_a_panel_shows_its_own_hand_and_title() {
+        fn words(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(all) => all.iter().for_each(|s| words(s, out)),
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                _ => {}
+            }
+        }
+        let shown = [&["click"][..], &[]].map(|kinds| {
+            let button = json!({
+                "id": 2, "tag": "button", "listens": ["click"],
+                "attrs": [["title", "The button"]],
+                "style": { "width": "80px", "height": "30px" },
+            });
+            let mut frames = vec![Vec::new(); 14];
+            frames[2] = vec![egui::Event::PointerMoved(egui::pos2(120.0, 115.0))];
+            let done = played(panel(kinds, button), frames);
+            let mut titles = Vec::new();
+            for s in &done.out.shapes {
+                words(&s.shape, &mut titles);
+            }
+            (done.out.platform_output.cursor_icon, titles)
+        });
+        let own = || {
+            (
+                egui::CursorIcon::PointingHand,
+                vec!["The button".to_string()],
+            )
+        };
+        assert_eq!(shown, [own(), own()]);
+    }
+
+    /// A click on the words of a label goes to the plugins, whether or not
+    /// one listens for it: the page ticks the box in the label (or the one
+    /// it names) for it, as a browser does. A label with neither is just
+    /// words.
+    #[test]
+    fn a_click_on_a_labels_words_is_one_on_its_box() {
+        let ticked = json!([{ "id": 3, "tag": "input", "attrs": [["type", "checkbox"]] }]);
+        let clicked = [
+            json!({ "children": ticked }),
+            json!({ "attrs": [["for", "box"]] }),
+            json!({}),
+        ]
+        .map(|mut label| {
+            label["id"] = json!(2);
+            label["tag"] = json!("label");
+            label["style"] = json!({ "display": "block", "width": "200px", "height": "30px" });
+            let (_, events) = pointed_at(panel(&[], label), egui::pos2(250.0, 115.0));
+            events.into_iter().map(|e| e.target).collect::<Vec<_>>()
+        });
+        let label = || vec![DomTarget::Node(2)];
+        assert_eq!(clicked, [label(), label(), vec![]]);
+    }
+
+    /// A stack of notices over the whole window lets the pointer through
+    /// (`pointer-events: none`), its notices take it (`auto`): a button in
+    /// one is clicked, and beside them the window is.
+    #[test]
+    fn a_button_in_a_layer_that_lets_the_pointer_through_is_clicked() {
+        let page = json!([{
+            "id": 1, "tag": "div",
+            "style": {
+                "position": "fixed", "left": "0px", "top": "0px", "right": "0px",
+                "bottom": "0px", "pointer-events": "none",
+            },
+            "children": [{
+                "id": 2, "tag": "div",
+                "style": {
+                    "position": "absolute", "left": "500px", "top": "100px",
+                    "width": "200px", "height": "50px", "pointer-events": "auto",
+                },
+                "children": [{
+                    "id": 3, "tag": "button", "listens": ["click"],
+                    "style": { "width": "80px", "height": "30px" },
+                }],
+            }],
+        }]);
+        let mut frames = click_at(egui::pos2(520.0, 115.0), LEFT, false);
+        frames.push(vec![egui::Event::PointerMoved(egui::pos2(300.0, 300.0))]);
+        frames.extend([vec![], vec![]]);
+        let mut done = played(page, frames);
+        done.events.retain(|e| e.kind == "click");
+        let clicked: Vec<_> = done.events.into_iter().map(|e| e.target).collect();
+        assert_eq!(clicked, [DomTarget::Node(3)]);
+        let on_top = done.ctx.layer_id_at(egui::pos2(300.0, 300.0));
+        assert_eq!(on_top, Some(egui::LayerId::background()));
+    }
+
+    /// The pointer that comes onto an element in the middle of a drag says
+    /// which button is held: a list marks the rows a drag goes over. It said
+    /// none.
+    #[test]
+    fn coming_onto_an_element_in_a_drag_tells_the_button_held() {
+        let row = json!({
+            "id": 2, "tag": "div", "listens": ["mouseenter"],
+            "style": { "width": "80px", "height": "30px" },
+        });
+        let mut frames = click_at(egui::pos2(700.0, 400.0), LEFT, false);
+        let there = egui::pos2(120.0, 115.0);
+        frames.insert(5, vec![egui::Event::PointerMoved(there)]);
+        let done = played(panel(&[], row), frames);
+        let mut held = done.events;
+        held.retain(|e| e.kind == "hover" && e.target == DomTarget::Node(2));
+        let held: Vec<_> = held.iter().map(|e| e.data["buttons"].clone()).collect();
+        assert_eq!(held, [json!(1)]);
+    }
+
+    /// The `pointerup` and `mouseup` of a release come before its click, as
+    /// in a browser: a script that ends a drag there knows at the click
+    /// whether there was one. They came after it.
+    #[test]
+    fn a_click_comes_after_the_end_of_its_press() {
+        let kinds = [
+            "pointerdown",
+            "mousedown",
+            "pointerup",
+            "mouseup",
+            "click",
+            "dblclick",
+        ];
+        let held = json!({
+            "id": 2, "tag": "div", "listens": kinds,
+            "style": { "width": "80px", "height": "30px" },
+        });
+        let mut frames = click_at(egui::pos2(120.0, 115.0), LEFT, false);
+        frames.extend(frames[4..].to_vec());
+        let done = played(panel(&[], held), frames);
+        let mut heard: Vec<_> = done.events.iter().map(|e| e.kind.as_str()).collect();
+        heard.retain(|k| kinds.contains(k));
+        let mut twice = [&kinds[..5], &kinds[..5]].concat();
+        twice.push("dblclick");
+        assert_eq!(heard, twice);
+    }
+
+    /// Lines in a box that a `transform` scrolls (a karaoke view's, each
+    /// seeking on a click): a click is the line's that is shown there. It
+    /// was looked for where the lines were before they moved.
+    #[test]
+    fn a_click_goes_to_the_line_a_transform_moved_there() {
+        let line = |id: u64| {
+            json!({
+                "id": id, "tag": "div", "listens": ["click"],
+                "style": { "width": "200px", "height": "30px" },
+            })
+        };
+        let view = json!([{
+            "id": 1, "tag": "div",
+            "style": {
+                "position": "fixed", "left": "100px", "top": "100px",
+                "width": "200px", "height": "60px", "overflow": "hidden",
+            },
+            "children": [{
+                "id": 2, "tag": "div",
+                "style": { "transform": "translateY(-60px)" },
+                "children": [line(3), line(4), line(5), line(6)],
+            }],
+        }]);
+        let clicked = [115.0, 145.0, 175.0].map(|y| {
+            let (_, events) = pointed_at(view.clone(), egui::pos2(150.0, y));
+            events.into_iter().map(|e| e.target).collect::<Vec<_>>()
+        });
+        assert_eq!(
+            clicked,
+            [vec![DomTarget::Node(5)], vec![DomTarget::Node(6)], vec![]]
+        );
+    }
+
+    /// The pointer finds what an element holds beside its own box (a submenu
+    /// at a menu's edge, which its script closes once the pointer is on
+    /// neither) and in a layer that lets it through (a notice), unless
+    /// something lies over it there.
+    #[test]
+    fn the_pointer_finds_what_lies_beside_a_panels_box() {
+        let page = json!([{
+            "id": 1, "tag": "div",
+            "style": {
+                "position": "fixed", "left": "100px", "top": "100px",
+                "width": "120px", "height": "90px",
+            },
+            "children": [{
+                "id": 2, "tag": "div",
+                "style": { "position": "relative", "width": "120px", "height": "30px" },
+                "children": [{
+                    "id": 3, "tag": "div",
+                    "style": {
+                        "position": "absolute", "left": "100%", "top": "0px",
+                        "width": "100px", "height": "60px",
+                    },
+                }],
+            }],
+        }, {
+            "id": 4, "tag": "div",
+            "style": {
+                "position": "fixed", "left": "280px", "top": "100px",
+                "width": "100px", "height": "30px",
+            },
+        }, {
+            "id": 5, "tag": "div",
+            "style": {
+                "position": "fixed", "left": "0px", "top": "0px", "right": "0px",
+                "bottom": "0px", "pointer-events": "none",
+            },
+            "children": [{
+                "id": 6, "tag": "div",
+                "style": {
+                    "position": "absolute", "left": "500px", "top": "100px",
+                    "width": "100px", "height": "50px", "pointer-events": "auto",
+                },
+            }],
+        }]);
+        let over = [
+            (250.0, 145.0),
+            (300.0, 115.0),
+            (550.0, 120.0),
+            (700.0, 700.0),
+        ]
+        .map(|(x, y)| pointed_at(page.clone(), egui::pos2(x, y)).0);
+        assert_eq!(
+            over,
+            [
+                Some(DomTarget::Node(3)),
+                Some(DomTarget::Node(4)),
+                Some(DomTarget::Node(6)),
+                Some(DomTarget::Host(String::new())),
+            ]
+        );
+    }
+
+    /// The margins round an element are not it: a click there is the box's
+    /// round it (an overlay that closes under one), and an event on the
+    /// element says where it is itself.
+    #[test]
+    fn a_click_in_the_margin_is_not_the_elements() {
+        let page = json!([{
+            "id": 1, "tag": "div", "listens": ["click"],
+            "style": {
+                "position": "fixed", "left": "0px", "top": "0px",
+                "width": "400px", "height": "300px",
+            },
+            "children": [{
+                "id": 2, "tag": "div", "listens": ["click"],
+                "style": { "margin": "40px", "width": "100px", "height": "50px" },
+            }],
+        }]);
+        let clicked = [(20.0, 65.0), (90.0, 65.0)].map(|(x, y)| {
+            let (_, events) = pointed_at(page.clone(), egui::pos2(x, y));
+            events
+                .into_iter()
+                .map(|e| (e.target, e.data["rect"].clone()))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            clicked,
+            [
+                vec![(DomTarget::Node(1), json!([0.0, 0.0, 400.0, 300.0]))],
+                vec![(DomTarget::Node(2), json!([40.0, 40.0, 100.0, 50.0]))],
+            ]
+        );
     }
 
     /// element-hider appends a 1-point divider and two `display: flex`,
@@ -18362,22 +19633,22 @@ mod tests {
                 height: Some("24px".into()),
                 ..Style::default()
             },
-            track: Some(Style {
+            track: Some(Box::new(Style {
                 height: Some("4px".into()),
                 border_radius: Some("2px".into()),
                 background_image: Some(
                     "linear-gradient(to right, white 50%, rgba(255,255,255,0.3) 50%)".into(),
                 ),
                 ..Style::default()
-            }),
-            thumb: Some(Style {
+            })),
+            thumb: Some(Box::new(Style {
                 width: Some("3px".into()),
                 height: Some("12px".into()),
                 background_color: Some("white".into()),
                 border_radius: Some("1px".into()),
                 margin_top: Some("-4px".into()),
                 ..Style::default()
-            }),
+            })),
             ..VNode::default()
         };
         let shapes = shapes_of(vec![range]);
@@ -18454,19 +19725,19 @@ mod tests {
                 height: Some("24px".into()),
                 ..Style::default()
             },
-            track: Some(Style {
+            track: Some(Box::new(Style {
                 height: Some("4px".into()),
                 background_image: Some(
                     "linear-gradient(to right, white 50%, rgba(255,255,255,0.3) 50%)".into(),
                 ),
                 ..Style::default()
-            }),
-            thumb: Some(Style {
+            })),
+            thumb: Some(Box::new(Style {
                 width: Some("3px".into()),
                 height: Some("12px".into()),
                 background_color: Some("white".into()),
                 ..Style::default()
-            }),
+            })),
             ..VNode::default()
         };
         let shapes = shapes_in(vec![range], true);
@@ -19814,6 +21085,7 @@ mod tests {
                 rect: Some([240.0, 40.0, 1040.0, 680.0]),
                 scroll: None,
                 value: None,
+                stand_in: false,
             }],
             ..crate::luna::dom::HostTree::default()
         });
@@ -20274,8 +21546,7 @@ unloads.add(() => input.remove());
             copy_out.platform_output.commands
         );
         assert_eq!(
-            ctx.data(|d| d.get_temp::<String>(egui::Id::new(("luna-text", 105u64))))
-                .as_deref(),
+            typing::kept(&ctx, egui::Id::new(("luna-field", 105u64))).as_deref(),
             Some("copyme"),
             "readonly text input buffer must remain unchanged"
         );
@@ -20418,6 +21689,7 @@ unloads.add(() => input.remove());
                 position: Position::Append,
                 nodes: vec![container],
             }],
+            hover: true,
             ..DomOverlay::default()
         }));
 
@@ -20506,8 +21778,8 @@ unloads.add(() => input.remove());
         assert!(
             events
                 .iter()
-                .any(|e| e.target == DomTarget::Node(201) && e.kind == "mouseenter"),
-            "checkbox must emit mouseenter: {events:?}"
+                .any(|e| e.target == DomTarget::Node(201) && e.kind == "hover"),
+            "the pointer over the checkbox must be said: {events:?}"
         );
         assert!(
             events
@@ -20528,8 +21800,8 @@ unloads.add(() => input.remove());
         assert!(
             events
                 .iter()
-                .any(|e| e.target == DomTarget::Node(203) && e.kind == "mouseenter"),
-            "select must emit mouseenter: {events:?}"
+                .any(|e| e.target == DomTarget::Node(203) && e.kind == "hover"),
+            "the pointer over the select must be said: {events:?}"
         );
         assert!(
             events
@@ -20924,7 +22196,6 @@ unloads.add(() => {
         );
         assert!((xf.ty - 10.0).abs() < 1e-3, "{xf:?}");
         assert_eq!(blur_radius("blur(calc(4px * 2))"), Some("calc(4px * 2)"));
-        assert_eq!(brightness("BRIGHTNESS(50%)"), Some(0.5));
         assert_eq!(
             background_url(r#"URL("https://example.com/a(1).png")"#),
             Some("https://example.com/a(1).png")
@@ -21080,11 +22351,11 @@ unloads.add(() => {
                 ("max".into(), "100".into()),
                 ("value".into(), "50".into()),
             ],
-            track: Some(Style {
+            track: Some(Box::new(Style {
                 height: Some("4px".into()),
                 background_color: Some("#cccccc".into()),
                 ..Style::default()
-            }),
+            })),
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -21810,5 +23081,314 @@ unloads.add(() => {
         )
         .expect("nested color-mix(...)35% glued percent");
         assert!(nested.a() > 0);
+    }
+
+    #[test]
+    fn css_too_deep_skips_quoted_strings_and_escapes() {
+        let quoted = format!("{}{}", r#":is([a=")"]"#.repeat(40), ")".repeat(40));
+        assert!(
+            css::too_deep(&quoted),
+            "quoted closing parens must not cancel nesting depth"
+        );
+        let single_quoted = format!("{}{}", ":is([a=')']".repeat(40), ")".repeat(40));
+        assert!(css::too_deep(&single_quoted));
+        let escaped = format!("{}{}", r":is(.a\)".repeat(40), ")".repeat(40));
+        assert!(
+            css::too_deep(&escaped),
+            "escaped closing parens must not cancel nesting depth"
+        );
+        let depth_32 = format!("{}{}", "(".repeat(32), ")".repeat(32));
+        let depth_33 = format!("{}{}", "(".repeat(33), ")".repeat(33));
+        assert!(!css::too_deep(&depth_32));
+        assert!(css::too_deep(&depth_33));
+    }
+
+    #[test]
+    fn resolve_vars_cow_aborts_cleanly_on_overflow_without_oversized_tail() {
+        let mut vars = BTreeMap::new();
+        vars.insert("--s".into(), "a".repeat(16_000));
+        vars.insert("--m".into(), "var(--s)".repeat(300));
+        let resolved = css::resolve_vars_cow("var(--m)", &vars);
+        assert!(
+            resolved.len() <= 4 << 20,
+            "resolved length exceeded MAX_RESOLVED: {}",
+            resolved.len()
+        );
+        assert!(
+            !resolved.contains("var("),
+            "overflow must abort cleanly without appending unexpanded var() tails"
+        );
+
+        let oversized_prefix = format!("{}var(--s)", "x".repeat((4 << 20) + 128));
+        let aborted = css::resolve_vars_cow(&oversized_prefix, &vars);
+        assert!(aborted.len() <= 4 << 20);
+        assert!(!aborted.contains("var("));
+    }
+
+    #[test]
+    fn css_color_rejects_trailing_garbage_and_unclosed_parens() {
+        for bad in [
+            "rgb(255, 0, 0) junk",
+            "rgba(255, 0, 0, 0.5) extra",
+            "rgb(255, 0, 0",
+            "hsl(120, 100%, 50%) trailing",
+            "hsl(120, 100%, 50%",
+            "color-mix(in srgb, red, blue) junk",
+            "color-mix(in srgb, red, blue",
+            "oklch(0.7 0.2 120) trailing",
+            "rgb(from red r g b) trailing",
+        ] {
+            assert_eq!(css::color(bad), None, "must reject {bad:?}");
+        }
+        assert_eq!(
+            css::color("rgb(255, 0, 0)"),
+            Some(Color32::from_rgb(255, 0, 0))
+        );
+        assert_eq!(
+            css::color("rgb(255, 0, 0) !important"),
+            Some(Color32::from_rgb(255, 0, 0))
+        );
+    }
+
+    #[test]
+    fn transformed_element_reports_transformed_hit_rect_node_drawn_and_app_region() {
+        let line = |id: u64| {
+            json!({
+                "id": id, "tag": "div", "listens": ["click"],
+                "style": { "width": "200px", "height": "30px", "app-region": "drag" },
+            })
+        };
+        let view = json!([{
+            "id": 1, "tag": "div",
+            "style": {
+                "position": "fixed", "left": "100px", "top": "100px",
+                "width": "200px", "height": "60px", "overflow": "hidden",
+            },
+            "children": [{
+                "id": 2, "tag": "div",
+                "style": { "transform": "translateY(-60px)" },
+                "children": [line(3), line(4), line(5), line(6)],
+            }],
+        }]);
+        let nodes: Vec<VNode> = serde_json::from_value(view).unwrap();
+        let overlay = std::sync::Arc::new(DomOverlay {
+            version: 1,
+            hover: true,
+            measure: vec![5],
+            injected: vec![Injected {
+                anchor: String::new(),
+                position: Position::Append,
+                nodes,
+            }],
+            ..DomOverlay::default()
+        });
+        let ctx = app_fonts_ctx();
+        let at = egui::pos2(150.0, 115.0);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: LEFT,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut last_scope = plugin_dom::PageScope::default();
+        let mut clicks = Vec::new();
+        for (i, events) in [
+            vec![],
+            vec![],
+            vec![egui::Event::PointerMoved(at)],
+            vec![],
+            vec![press(true)],
+            vec![press(false)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))),
+                time: Some(i as f64 * 0.1),
+                events,
+                ..egui::RawInput::default()
+            };
+            let prev_under = last_scope.under_pointer.top().map(|h| h.id);
+            let mut out = ctx.run_ui(input, |ui| {
+                let scope = plugin_dom::PageScope {
+                    overlay: overlay.clone(),
+                    viewport: [1400.0, 900.0],
+                    last_under_pointer: prev_under,
+                    ..plugin_dom::PageScope::default()
+                };
+                let ((), finished) = plugin_dom::with_page(scope, || floating(ui));
+                clicks.extend(
+                    finished
+                        .events
+                        .iter()
+                        .filter(|e| e.kind == "click")
+                        .cloned(),
+                );
+                last_scope = finished;
+            });
+            out.textures_delta.clear();
+        }
+
+        let measured = last_scope
+            .node_rects
+            .iter()
+            .find(|(id, _)| *id == 5)
+            .map(|(_, r)| *r)
+            .expect("node 5 measured");
+        assert!(
+            (measured[1] - 100.0).abs() < 1.5,
+            "node_drawn must apply transform: {measured:?}"
+        );
+        assert!(
+            last_scope
+                .regions
+                .iter()
+                .any(|(r, drag)| *drag && (r.min.y - 100.0).abs() < 1.5 && r.contains(at)),
+            "app_region drag rect must apply transform: {:?}",
+            last_scope.regions
+        );
+        let hit = last_scope.under_pointer.top().expect("hit under pointer");
+        assert_eq!(hit.id, 5);
+        assert!(
+            hit.rect.contains(at) && (hit.rect.min.y - 100.0).abs() < 1.5,
+            "Hit.rect must be transformed: {:?}",
+            hit.rect
+        );
+        let click = clicks.first().expect("click delivered");
+        assert_eq!(click.target, DomTarget::Node(5));
+        let rect_y = click.data["rect"][1].as_f64().unwrap();
+        assert!(
+            (rect_y - 100.0).abs() < 1.5,
+            "click data[rect] must be transformed: {:?}",
+            click.data["rect"]
+        );
+    }
+
+    #[test]
+    fn text_input_click_inside_clickable_panel_emits_no_spurious_blur_or_refocus() {
+        let at = egui::pos2(150.0, 115.0);
+        for touch in [false, true] {
+            let field = json!({
+                "id": 2, "tag": "input", "listens": ["click", "focus", "blur"],
+                "style": { "width": "200px", "height": "30px" },
+            });
+            let mut frames = click_at(at, LEFT, touch);
+            frames.extend(click_at(at, LEFT, touch));
+            frames.push(vec![]);
+            let done = played(panel(&["click"], field), frames);
+            let focus_count = done
+                .events
+                .iter()
+                .filter(|e| e.target == DomTarget::Node(2) && e.kind == "focus")
+                .count();
+            let blur_count = done
+                .events
+                .iter()
+                .filter(|e| e.target == DomTarget::Node(2) && e.kind == "blur")
+                .count();
+            assert_eq!(focus_count, 1, "touch={touch}: {:?}", done.events);
+            assert_eq!(blur_count, 0, "touch={touch}: {:?}", done.events);
+        }
+    }
+
+    #[test]
+    fn inert_wrapper_touch_tap_and_immediate_passthrough_have_no_lag() {
+        let page = json!([{
+            "id": 1, "tag": "div",
+            "style": {
+                "position": "fixed", "left": "0px", "top": "0px", "right": "0px",
+                "bottom": "0px", "pointer-events": "none", "z-index": "10",
+            },
+            "children": [{
+                "id": 6, "tag": "div", "listens": ["click"],
+                "style": {
+                    "position": "absolute", "left": "0px", "top": "0px",
+                    "width": "1400px", "height": "900px", "z-index": "-1",
+                },
+            }, {
+                "id": 4, "tag": "div", "listens": ["click"],
+                "style": {
+                    "position": "absolute", "left": "0px", "top": "0px",
+                    "width": "1400px", "height": "900px", "z-index": "1",
+                },
+            }, {
+                "id": 5, "tag": "div", "listens": ["click"],
+                "style": { "width": "100%", "height": "100%" },
+                "children": [{
+                    "id": 2, "tag": "div",
+                    "style": {
+                        "position": "absolute", "left": "500px", "top": "100px",
+                        "width": "200px", "height": "50px", "pointer-events": "auto",
+                    },
+                    "children": [{
+                        "id": 3, "tag": "button", "listens": ["click"],
+                        "style": { "width": "80px", "height": "30px" },
+                    }],
+                }],
+            }],
+        }]);
+        // Single-frame touch tap (PointerMoved + Press in the same frame) with
+        // no prior hover frames on the button.
+        let mut frames = click_at(egui::pos2(520.0, 115.0), LEFT, true);
+        // Move off the button onto the inherited-inert canvas/wrapper with ZERO
+        // settle frames and click there: must pass through to native background.
+        let outside = egui::pos2(300.0, 300.0);
+        frames.push(vec![
+            egui::Event::PointerMoved(outside),
+            egui::Event::PointerButton {
+                pos: outside,
+                button: LEFT,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        frames.push(vec![egui::Event::PointerButton {
+            pos: outside,
+            button: LEFT,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let mut done = played(page, frames);
+        done.events.retain(|e| e.kind == "click");
+        let clicked: Vec<_> = done.events.into_iter().map(|e| e.target).collect();
+        assert_eq!(clicked, [DomTarget::Node(3)]);
+        assert_eq!(
+            done.over,
+            Some(DomTarget::Host(String::new())),
+            "children inheriting pointer-events: none must stay inert"
+        );
+        assert_eq!(
+            done.ctx.layer_id_at(outside),
+            Some(egui::LayerId::background()),
+            "pointer outside interactive child must hit native background immediately"
+        );
+    }
+
+    #[test]
+    fn transform_scale_zero_skips_drawing_without_non_finite_rects() {
+        let view = json!([{
+            "id": 1, "tag": "div",
+            "style": {
+                "position": "fixed", "left": "100px", "top": "100px",
+                "width": "200px", "height": "60px", "transform": "scale(0)",
+            },
+            "children": [{
+                "id": 2, "tag": "button", "listens": ["click"],
+                "style": { "width": "80px", "height": "30px", "background-color": "#ff0000" },
+            }],
+        }]);
+        let done = played(view, vec![vec![], vec![]]);
+        assert!(
+            SHOWN_AT.get().is_none(),
+            "SHOWN_AT must not retain a zero-scale transform"
+        );
+        for shape in &done.out.shapes {
+            assert!(
+                shape.clip_rect.min.is_finite() && shape.clip_rect.max.is_finite(),
+                "clip rect must remain finite: {:?}",
+                shape.clip_rect
+            );
+        }
     }
 }

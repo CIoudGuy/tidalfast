@@ -16,7 +16,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::convert::{self, RawAlbum, RawMix};
+use super::convert::{self, RawAlbum, RawMix, RawPlaylist};
 use crate::api::models::{Feed, FeedEntry, FeedItem, ReleaseKind};
 
 #[derive(Default, Deserialize)]
@@ -26,6 +26,7 @@ struct RawActivity {
     occurred_at: Option<String>,
     album: Option<Value>,
     history_mix: Option<Value>,
+    playlist: Option<Value>,
 }
 
 /// The Feed from its JSON answer.
@@ -58,8 +59,8 @@ pub(crate) fn unseen(value: &Value) -> u32 {
 fn entry(value: &Value) -> Option<FeedEntry> {
     let activity: RawActivity =
         serde_json::from_value(value.get("followableActivity")?.clone()).ok()?;
-    let item = match (activity.album, activity.history_mix) {
-        (Some(album), _) => {
+    let item = match (activity.album, activity.history_mix, activity.playlist) {
+        (Some(album), _, _) => {
             let raw: RawAlbum = serde_json::from_value(album).ok()?;
             if raw.id.is_empty() {
                 return None;
@@ -76,14 +77,21 @@ fn entry(value: &Value) -> Option<FeedEntry> {
                 explicit,
             }
         }
-        (None, Some(mix)) => {
+        (None, Some(mix), _) => {
             let raw: RawMix = serde_json::from_value(mix).ok()?;
             if raw.id.is_empty() {
                 return None;
             }
             FeedItem::Mix(convert::mix(raw))
         }
-        (None, None) => {
+        (None, None, Some(playlist)) => {
+            let raw: RawPlaylist = serde_json::from_value(playlist).ok()?;
+            if raw.uuid.is_empty() {
+                return None;
+            }
+            FeedItem::Playlist(convert::playlist(raw))
+        }
+        (None, None, None) => {
             log::debug!(
                 "TIDAL feed: skipped a {} activity",
                 activity.activity_type.as_deref().unwrap_or("?")
@@ -220,5 +228,19 @@ mod tests {
         assert_eq!(month_group("2026-08-28", "2026-10-14"), 2);
         assert_eq!(month_group("2025-12-31", "2026-01-02"), 1);
         assert_eq!(month_group("", "2026-01-02"), 2);
+    }
+
+    #[test]
+    fn a_new_playlist_is_listed() {
+        let feed = parse(&json!({
+            "activities": [{ "followableActivity": {
+                "activityType": "NEW_PLAYLIST",
+                "occurredAt": "2026-12-01T10:00:00.000Z",
+                "playlist": { "uuid": "1a2b", "title": "Fresh", "creator": {} } },
+              "seen": false }],
+            "stats": { "totalNotSeenActivities": 1 }
+        }));
+        assert_eq!(feed.entries.len(), 1);
+        assert_eq!(feed.entries[0].date, "2026-12-01");
     }
 }

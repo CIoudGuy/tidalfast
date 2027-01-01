@@ -175,15 +175,46 @@ pub(super) fn unique_part_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+fn is_transient_rename_error(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(5 | 32)) {
+        return true;
+    }
+    false
+}
+
 /// Writes `bytes` to `path` through a unique temporary file, so a reader never
 /// sees half of it and concurrent writers never clobber each other's temp file.
 pub(super) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    const BACKOFF_MS: [u64; 5] = [5, 10, 25, 50, 100];
+
     let temporary = unique_part_path(path);
-    fs::write(&temporary, bytes)
-        .and_then(|()| fs::rename(&temporary, path))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&temporary);
-        })
+    let result = (|| -> io::Result<()> {
+        {
+            let mut file = fs::File::create(&temporary)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        let mut attempt = 0;
+        loop {
+            match fs::rename(&temporary, path) {
+                Ok(()) => return Ok(()),
+                Err(error) if attempt < BACKOFF_MS.len() && is_transient_rename_error(&error) => {
+                    thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// A failed write as the error to report: a full disk gets its own words.
@@ -248,6 +279,13 @@ impl Shelf {
     /// in a single pass, returning an in-memory `(size, modified)` index of
     /// every valid cached stream and its total byte count.
     fn sweep_and_index(&self) -> (HashMap<String, (u64, SystemTime)>, u64) {
+        self.sweep_and_index_with(|path| fs::metadata(path))
+    }
+
+    fn sweep_and_index_with(
+        &self,
+        metadata_of: impl Fn(&Path) -> io::Result<fs::Metadata>,
+    ) -> (HashMap<String, (u64, SystemTime)>, u64) {
         let mut entries = HashMap::new();
         let mut total = 0u64;
         let Ok(read) = fs::read_dir(&self.dir) else {
@@ -264,14 +302,31 @@ impl Shelf {
                 let Some(key) = path.file_stem().and_then(|stem| stem.to_str()) else {
                     continue;
                 };
-                let valid = self.entry(key).and_then(|entry| {
-                    let meta = fs::metadata(&path).ok()?;
-                    (meta.len() == entry.size).then_some((
-                        meta.len(),
-                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                    ))
-                });
-                if let Some((size, used)) = valid {
+                let details = match fs::read(self.meta(key)) {
+                    Ok(text) => serde_json::from_slice::<Entry>(&text).ok(),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    // Another program holds it for a moment: not damaged.
+                    Err(_) => continue,
+                };
+                let Some(entry) = details else {
+                    let _ = fs::remove_file(&path);
+                    let _ = fs::remove_file(self.meta(key));
+                    continue;
+                };
+                let meta = match metadata_of(&path) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        let _ = fs::remove_file(&path);
+                        let _ = fs::remove_file(self.meta(key));
+                        continue;
+                    }
+                    // Transient OS error reading the audio file's metadata:
+                    // keep both files instead of mistaking it for corruption.
+                    Err(_) => continue,
+                };
+                if meta.len() == entry.size {
+                    let size = meta.len();
+                    let used = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                     total = total.saturating_add(size);
                     entries.insert(key.to_string(), (size, used));
                 } else {
@@ -679,6 +734,21 @@ impl OfflineStore {
     pub(crate) fn with_hook(mut self, hook: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.hook = Some(TestHook(Arc::new(hook)));
         self
+    }
+
+    /// Tests: keeps every download job waiting until the sender is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_meta(&self) -> std::sync::mpsc::Sender<()> {
+        let meta_lock = Arc::clone(&self.meta_lock);
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (held, ready) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _meta = meta_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = held.send(());
+            let _ = wait.recv();
+        });
+        let _ = ready.recv();
+        release
     }
 
     pub fn open(dir: PathBuf) -> Self {
@@ -1099,6 +1169,30 @@ impl OfflineStore {
 mod tests {
     use super::*;
 
+    /// A download another program holds open (a virus scanner, a backup)
+    /// cannot be read for a moment: that is not a damaged file, and it stays.
+    #[cfg(windows)]
+    #[test]
+    fn a_download_that_cannot_be_read_just_now_is_not_removed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("locked");
+        let shelf = Shelf { dir: dir.clone() };
+        let key = OfflineStore::key("tidal:track:1");
+        shelf
+            .put(&key, entry("tidal:track:1"), &finished(&[1; 100]))
+            .unwrap();
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(shelf.meta(&key))
+            .unwrap();
+        let store = OfflineStore::open(dir.clone());
+        drop(held);
+        assert!(shelf.audio(&key).exists(), "the song's sound was removed");
+        assert!(store.is_available("tidal:track:1"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// A finished stream of `bytes`, as a download hands it over.
     fn finished(bytes: &[u8]) -> Finished<'static> {
         Finished::of(Box::leak(Box::new(super::super::buffer::Body::from(
@@ -1504,6 +1598,84 @@ mod tests {
         assert!(cache.get("tidal:track:a", Quality::Lossless).is_none());
         assert_eq!(cache.size(), 0);
         assert_eq!(ContentCache::peek(dir.clone(), Some(250)).size(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sweep_and_index_preserves_entry_on_transient_metadata_error_and_drops_on_not_found() {
+        let dir = scratch("sweep-meta-err");
+        let store = OfflineStore::open(dir.clone());
+        let kept_key = OfflineStore::key("tidal:track:locked");
+        let gone_key = OfflineStore::key("tidal:track:gone");
+        store
+            .shelf
+            .put(&kept_key, entry("tidal:track:locked"), &finished(&[1; 32]))
+            .unwrap();
+        store
+            .shelf
+            .put(&gone_key, entry("tidal:track:gone"), &finished(&[2; 32]))
+            .unwrap();
+
+        let kept_audio = store.shelf.audio(&kept_key);
+        let gone_audio = store.shelf.audio(&gone_key);
+        let (indexed, total) = store.shelf.sweep_and_index_with(|path| {
+            if path == kept_audio {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+            } else if path == gone_audio {
+                Err(io::Error::new(io::ErrorKind::NotFound, "gone"))
+            } else {
+                fs::metadata(path)
+            }
+        });
+        assert!(indexed.is_empty());
+        assert_eq!(total, 0);
+        assert!(
+            kept_audio.exists() && store.shelf.meta(&kept_key).exists(),
+            "transient metadata error must not delete offline audio or metadata"
+        );
+        assert!(
+            !store.shelf.meta(&gone_key).exists(),
+            "NotFound on audio file must still clean up orphaned metadata"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_atomically_replaces_existing_file_cleanly_and_retries_windows_locks() {
+        let dir = scratch("write-atomically");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("meta.json");
+        write_atomically(&target, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&target)
+                .unwrap();
+            let release = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(30));
+                drop(locked);
+            });
+            write_atomically(&target, b"second").unwrap();
+            release.join().unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            write_atomically(&target, b"second").unwrap();
+        }
+
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        assert!(
+            !fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|item| item.path().extension().is_some_and(|ext| ext == PART)),
+            "no leftover .part files after atomic write"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

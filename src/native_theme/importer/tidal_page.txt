@@ -1,0 +1,130 @@
+# TIDAL's own rules on the parts of its page a theme's colours and shapes are
+# read from (TIDAL 2.49), so a theme's rule is weighed against the one it has to
+# beat and a token a theme sets is followed to the parts that use it.
+# Tokens:  @name|value (the rest are in luna/tidal_tokens.json)
+# Rules:   part|own, own:hover, before or after|specificity|property|value
+@--artwork-inner-stroke-color|var(--market-core-fill-30-color)
+@--img|url(tidal:cover)
+body|own|0,0,1|color|var(--wave-color-solid-contrast-fill)
+body|own|0,0,1|background|var(--wave-color-solid-base-fill)
+market-theme|own|0,1,1|font-family|var(--market-core-type-font-family)
+sidebar|own|0,1,0|background|var(--market-core-fill-black-color)
+sidebar|own|0,1,0|position|relative
+sidebar|after|0,1,1|background|var(--market-core-divider-20-dark-mode-color)
+sidebar|after|0,1,1|content|""
+sidebar|after|0,1,1|position|absolute
+sidebar|after|0,1,1|width|1px
+sidebar|after|0,1,1|height|100%
+sidebar|after|0,1,1|top|0
+sidebar|after|0,1,1|right|0
+sidebar-nav|own|0,1,0|background-color|var(--market-core-fill-black-color)
+sidebar:sidebar-music|own|0,1,0|border-radius|var(--market-core-radius-200)
+sidebar:sidebar-music|own|0,1,0|color|var(--market-core-text-20-color)
+sidebar:sidebar-music|own:hover|0,2,0|background-color|var(--market-core-surface-10-color)
+sidebar:sidebar-music|own:hover|0,2,0|color|var(--market-core-text-10-color)
+sidebar:sidebar-music|own|0,2,0|background-color|var(--market-core-fill-30-color)
+sidebar:sidebar-music|own|0,2,0|color|var(--market-core-fill-white-color)
+sidebar:sidebar-music:label|own|0,2,0|color|inherit
+sidebar:sidebar-explore|own|0,1,0|border-radius|var(--market-core-radius-200)
+sidebar:sidebar-explore|own|0,1,0|color|var(--market-core-text-20-color)
+sidebar:sidebar-explore|own:hover|0,2,0|background-color|var(--market-core-surface-10-color)
+sidebar:sidebar-explore|own:hover|0,2,0|color|var(--market-core-text-10-color)
+sidebar:sidebar-explore:label|own|0,2,0|color|inherit
+main-header|own|0,1,0|background-color|#0000
+main-header|own|0,1,0|position|fixed
+main-header|before|0,1,1|content|""
+main-header|before|0,1,1|opacity|0
+main-header|before|0,1,1|background-color|#00000059
+main-header|before|0,1,1|position|absolute
+main-header|before|0,1,1|inset|0
+search-field|own|0,1,0|background-color|var(--market-core-surface-20-color)
+search-field|own|0,1,0|border-radius|36px
+search-field|own|0,1,0|box-shadow|0 4px 8px #0000001a,0 2px 16px #0000001a
+search-field|own|0,3,0|backdrop-filter|var(--frosted-glass-nav-blur)
+search-field|own|0,3,0|background|var(--frosted-glass-floating-surface)
+search-field|own|0,3,0|box-shadow|none
+main|own|0,1,0|background-color|var(--profile-page-background,var(--market-core-fill-black-color))
+main|own|0,1,0|position|relative
+page-data|before|0,1,1|content|""
+page-data|before|0,1,1|background-image|linear-gradient(var(--wave-color-opacity-base-fill-thick) 0,var(--wave-color-solid-base-fill) 100%),var(--img)
+page-data|before|0,1,1|height|450px
+page-play-button|own|0,0,1|background|0 0
+page-play-button|own|0,0,1|border|none
+page-play-button|own|0,0,1|color|var(--wave-color-solid-contrast-fill)
+page-play-button|own|0,1,0|border-radius|var(--market-button-border-radius)
+page-play-button|own|0,1,0|background|0 0
+page-play-button|own|0,1,0|border|none
+page-play-button|own|0,1,0|outline|none
+page-play-button|own|0,1,0|background-color|var(--market-button-normal-variant-primary-rank-normal-state-background-color)
+page-play-button|own|0,1,0|color|var(--market-button-normal-variant-primary-rank-normal-state-label-color)
+row:album:55:1:artist:0|own|0,0,1|background|0 0
+row:album:55:1:artist:0|own|0,0,1|color|inherit
+card:0|own|0,1,0|outline|none
+card-cover-wrapper:0|own|0,1,0|border-radius|var(--market-core-radius-33)
+card-cover-wrapper:0|after|0,1,1|border-radius|inherit
+card-cover-wrapper:0|after|0,1,1|box-shadow|inset 0 0 0 var(--artwork-inner-stroke-width) var(--artwork-inner-stroke-color)
+card-cover-wrapper:0|after|0,1,1|content|""
+card-cover-img:0|own|0,0,1|border|0
+card-cover-img:0|own|0,1,0|background-color|var(--wave-color-solid-base-brighter)
+card-cover-img:0|own|0,1,0|border|0
+card-title-text:0|own|0,1,0|color|var(--market-core-text-10-color)
+card-subtitle:0|own|0,1,0|color|var(--market-core-text-10-color)
+card-subtitle:0|own|0,2,0|color|var(--market-core-text-20-color)
+tile:0|own|0,0,1|background|0 0
+tile:0|own|0,0,1|color|inherit
+tile-text:0:title|own|0,1,0|color|var(--market-core-text-10-color)
+tile-text:0:subtitle|own|0,1,0|color|var(--market-core-text-10-color)
+tile-text:0:subtitle|own|0,2,0|color|var(--market-core-text-20-color)
+theme-roles:text|own|0,1,0|color|var(--wave-color-text-main)
+theme-roles:secondary|own|0,1,0|color|var(--wave-color-text-secondary)
+queue-panel|own|0,1,0|backdrop-filter|blur(26px)
+queue-panel|own|0,1,0|border-radius|var(--floating-panel-border-radius)
+queue-panel|own|0,1,0|background|linear-gradient(#3c3c3c59 0%,#46464659 100%)
+queue-panel|own|0,1,0|border|.5px solid #ffffff1a
+queue-panel|own|0,1,0|box-shadow|0 10px 12px #00000026,inset 0 0 2px #ffffff14
+footer-player|own|0,1,0|background|0 0
+footer-player|own|0,1,0|border|none
+footer-player|own|0,1,0|position|fixed
+footer-player|own|0,1,0|bottom|0
+footer-player|own|0,1,0|left|0
+footer-player|own|0,1,0|right|0
+footer-player|before|0,1,1|content|""
+footer-player|before|0,1,1|opacity|1
+footer-player|before|0,1,1|background|linear-gradient(#0000 0%,#00000026 100%)
+footer-player|before|0,1,1|position|absolute
+footer-player|before|0,1,1|inset|-80px -12px -12px
+footer-player|after|0,1,1|backdrop-filter|var(--frosted-glass-nav-blur)
+footer-player|after|0,1,1|background|var(--frosted-glass-floating-surface)
+footer-player|after|0,1,1|box-shadow|0 -1px 0 var(--market-core-divider-20-dark-mode-color)
+footer-player|after|0,1,1|content|""
+footer-player|after|0,1,1|opacity|1
+footer-player|after|0,1,1|border-radius|0
+footer-player|after|0,1,1|position|absolute
+footer-player|after|0,1,1|inset|0
+progress-bar|own|0,1,0|color|var(--wave-color-solid-contrast-fill)
+progress-range|own|0,1,0|background-color|#fcfcfc26
+progress-range|own|0,1,0|border-radius|4px
+progress-indicator|own|0,1,0|background-color|currentColor
+contextmenu-box|own|0,1,0|opacity|0
+contextmenu-box|own|0,2,0|opacity|1
+contextmenu|own|0,1,0|background-color|#2d2d2d
+contextmenu|own|0,1,0|border-radius|12px
+contextmenu|own|0,1,0|box-shadow|0 4px 20px #0000004d
+confirm-modal|own|0,1,0|background-color|var(--wave-color-solid-base-bright)
+np/now-playing-background|own|0,1,0|background-color|var(--market-core-fill-black-color)
+np/now-playing-background:scrim|own|0,1,0|background|radial-gradient(120% 100% at 50% 38%,#0000 0%,#0000001f 62%,#00000047 100%),linear-gradient(#00000057 0%,#0000006b 24%,#00000080 45%,#0000009e 72%,#000000c2 100%)
+lib-row:0:title|own|0,1,0|color|var(--market-core-text-10-color)
+lib-row:0:subtitle|own|0,1,0|color|var(--market-core-text-10-color)
+lib-row:0:subtitle|own|0,2,0|color|var(--market-core-text-20-color)
+lib-row:1:title|own|0,1,0|color|var(--market-core-text-10-color)
+lib-row:1:title|own|0,3,0|color|var(--market-core-teal-text-dark-mode-color)
+footer-track-link:span|own|0,1,0|color|var(--market-core-text-10-color)
+footer-artist-name|own|0,1,0|color|var(--market-core-text-10-color)
+footer-artist-name|own|0,1,0|color|var(--wave-color-text-primary)
+footer-artist-name|own|0,2,0|color|var(--market-core-text-20-color)
+queue-item:next:0:title|own|0,1,0|color|var(--market-core-text-10-color)
+queue-item:next:0:artists|own|0,1,0|color|var(--market-core-text-10-color)
+queue-item:next:0:artists|own|0,2,0|color|var(--market-core-text-20-color)
+queue-roles:playing|own|0,1,0|color|var(--market-core-text-10-color)
+queue-roles:playing|own|0,1,0|color|var(--wave-color-solid-accent-fill)
+contextmenu:0:label|own|0,1,0|color|var(--wave-color-solid-contrast-fill)

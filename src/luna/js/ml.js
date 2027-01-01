@@ -113,7 +113,7 @@
 			if (g.Blob && x instanceof g.Blob) {
 				const id = nextRef++;
 				seen.set(x, id);
-				const raw = x._bytes;
+				const raw = L.blobBytes(x);
 				const idx = bufs.length;
 				if (raw instanceof Uint8Array) {
 					bufs.push(raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength ? raw.buffer : raw.slice().buffer);
@@ -644,10 +644,10 @@
 	}
 
 	// ---------------------------------------------------------------- main thread Worker proxy
-	const workersByHandle = new Map();
+	const workersByHandle = new L.Lasting((w) => w.terminate());
 	L.sweepWorkers = (plugin) => {
 		for (const w of [...workersByHandle.values()]) {
-			if (w._owner === plugin) w.terminate();
+			if (L.ownerOf(w) === plugin) w.terminate();
 		}
 	};
 
@@ -657,7 +657,7 @@
 			this.onmessage = null;
 			this.onmessageerror = null;
 			this.onerror = null;
-			this._owner = L.pluginFromStack() ?? L.running ?? null;
+			L.setOwner(this, L.currentPlugin());
 			this._dead = false;
 			this._handle = 0;
 			const href = String(url instanceof g.URL ? url.href : url);
@@ -666,23 +666,25 @@
 				this._dead = true;
 				const ev = new g.ErrorEvent("error", { message: msg, error: err ?? new Error(msg) });
 				this.dispatchEvent(ev);
-				L.callOp("log", { plugin: this._owner ?? L.pluginFromStack(), level: "warn", msg: `Worker ${href}: ${msg}` });
+				L.callOp("log", { plugin: L.ownerOf(this), level: "warn", msg: `Worker ${href}: ${msg}` });
 			};
 			// Snapshot the blob source synchronously before spawning so immediate
 			// `URL.revokeObjectURL(url)` right after `new Worker(url)` still loads.
-			const snap = L.blobModules.get(href);
-			if (!snap) {
+			// A module has to be a blob of JavaScript, any other script may be one
+			// of whatever type.
+			const blob = options?.type === "module" ? undefined : L.blobUrls.get(href);
+			const bytes = L.blobModules.get(href)?.bytes ?? (blob instanceof g.Blob ? L.blobBytes(blob) : undefined);
+			if (!bytes) {
 				L.internalTimeout(() => fail("Tidalfast runs workers from blob: URLs of JavaScript the plugin made"), 0);
 				return;
 			}
-			const bytes = snap.bytes;
 			try {
 				const handle = W.spawn(
 					JSON.stringify({
 						url: href,
 						name: String(options?.name ?? ""),
 						isModule: options?.type === "module",
-						owner: this._owner,
+						owner: L.ownerOf(this) ?? null,
 					}),
 					bytes.buffer,
 					bytes.byteOffset,
@@ -714,7 +716,7 @@
 	g.Worker ??= Worker;
 
 	g.__luna_worker = (handle, kind, meta, bufs) => {
-		const w = workersByHandle.get(handle);
+		const w = workersByHandle.tells(handle);
 		if (!w || w._dead) return;
 		if (kind === "closed") {
 			w._dead = true;
@@ -723,7 +725,7 @@
 			return;
 		}
 		const prev = L.running;
-		L.running = w._owner ?? undefined;
+		L.running = L.ownerOf(w);
 		try {
 			if (kind === "message") {
 				const data = unpackMessage(meta, bufs);
@@ -731,7 +733,7 @@
 			} else if (kind === "error") {
 				const err = new Error(meta);
 				w.dispatchEvent(new g.ErrorEvent("error", { message: meta, error: err }));
-				L.callOp("log", { plugin: w._owner, level: "warn", msg: `Worker error: ${meta}` });
+				L.callOp("log", { plugin: L.ownerOf(w), level: "warn", msg: `Worker error: ${meta}` });
 			}
 		} catch (err) {
 			L.reportError(err);

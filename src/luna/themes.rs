@@ -2,7 +2,7 @@
 //! one theme applied at a time, and a readable name for themes whose CSS
 //! does not name itself.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -34,6 +34,7 @@ pub struct CachedThemeCss {
     pub css: String,
     pub name: Option<String>,
     pub author: Option<String>,
+    /// Off for one that is only reloaded: which theme is in use stays.
     pub enabled: bool,
     /// `true` when triggered by an explicit user install/apply action,
     /// `false` when produced by a startup background fetch.
@@ -43,7 +44,9 @@ pub struct CachedThemeCss {
 #[derive(Default)]
 struct ThemeCssCache {
     entries: Vec<CachedThemeCss>,
-    pending_import: Option<CachedThemeCss>,
+    pending_import: VecDeque<CachedThemeCss>,
+    /// Themes the user asked for that could not be loaded, and why.
+    failed: Vec<(String, String)>,
     user_initiated: HashSet<String>,
     synced: bool,
 }
@@ -103,16 +106,34 @@ pub(crate) fn take_user_initiated_theme(url: &str) -> bool {
 /// `NativeTheme` by `App::plugins_tick`.
 pub(crate) fn queue_pending_native_import(entry: CachedThemeCss) {
     if let Ok(mut cache) = theme_css_cache().lock() {
-        cache.pending_import = Some(entry);
+        cache
+            .pending_import
+            .retain(|e| e.identity != entry.identity);
+        cache.pending_import.push_back(entry);
     }
 }
 
-/// Take the latest pending TidaLuna CSS theme awaiting Native Theme import.
+/// Take the next pending TidaLuna CSS theme awaiting Native Theme import.
 pub fn take_pending_native_import() -> Option<CachedThemeCss> {
     theme_css_cache()
         .lock()
         .ok()
-        .and_then(|mut c| c.pending_import.take())
+        .and_then(|mut c| c.pending_import.pop_front())
+}
+
+/// Tells the app that a theme the user asked for could not be loaded.
+pub(crate) fn queue_failed_theme(url: &str, error: &str) {
+    if let Ok(mut cache) = theme_css_cache().lock() {
+        cache.failed.push((url.to_string(), error.to_string()));
+    }
+}
+
+/// The themes that could not be loaded since the last call, and why.
+pub fn take_failed_themes() -> Vec<(String, String)> {
+    theme_css_cache()
+        .lock()
+        .map(|mut c| std::mem::take(&mut c.failed))
+        .unwrap_or_default()
 }
 
 /// Look up the full applied CSS (base + colourway + `@import`s) for an
@@ -127,6 +148,20 @@ pub fn cached_applied_css(url: &str) -> Option<String> {
         .map(|e| e.css.clone())
 }
 
+/// The installed themes as the plugin runtime in `luna_dir` saved them last.
+pub fn saved(luna_dir: &std::path::Path) -> Map<String, Value> {
+    let mut storage = super::storage::Storage::new(luna_dir.into());
+    match storage.get("@luna/storage", "themes") {
+        Some(Value::Object(themes)) => themes,
+        _ => Map::new(),
+    }
+}
+
+/// The full applied CSS of the one of `themes` that is the theme at `url`.
+pub fn installed_css(themes: &Map<String, Value>, url: &str) -> Option<String> {
+    applied_css(&themes[find_installed(themes, url)?])
+}
+
 /// Return the first legacy-enabled installed theme that has cached CSS, used
 /// for one-time startup migration into `NativeTheme`.
 pub fn first_enabled_cached_theme() -> Option<CachedThemeCss> {
@@ -138,19 +173,40 @@ pub fn first_enabled_cached_theme() -> Option<CachedThemeCss> {
 pub fn clear_cached_themes() {
     if let Ok(mut cache) = theme_css_cache().lock() {
         cache.entries.clear();
-        cache.pending_import = None;
+        cache.pending_import.clear();
+        cache.failed.clear();
         cache.user_initiated.clear();
         cache.synced = false;
     }
 }
 
-/// Process-wide test serialization lock for tests that mutate `THEME_CSS_CACHE`.
+/// The theme cache for one test alone: tests that write it go one after the
+/// other, and the plugin runtimes of the tests beside it leave it as it is.
 #[cfg(test)]
-pub(crate) fn test_cache_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+pub(crate) struct TestCache(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+static TEST_CACHE_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+impl Drop for TestCache {
+    fn drop(&mut self) {
+        TEST_CACHE_HELD.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_cache_lock() -> TestCache {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    TEST_CACHE_HELD.store(true, std::sync::atomic::Ordering::SeqCst);
+    TestCache(held)
+}
+
+/// Whether a test has the cache for itself.
+#[cfg(test)]
+pub(crate) fn test_cache_held() -> bool {
+    TEST_CACHE_HELD.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Branches a GitHub repository's default branch goes by in raw links.
@@ -778,51 +834,225 @@ pub fn expand_imports(
     )
 }
 
-fn import_url_allowed(parent_url: &str, target_url: &str) -> bool {
-    let Ok(target) = url::Url::parse(target_url) else {
-        return false;
-    };
-    if !target.username().is_empty() || target.password().is_some() {
-        return false;
-    }
-    let Some(host) = target.host_str() else {
-        return false;
-    };
-    let is_loopback = |u: &str| {
-        url::Url::parse(u).is_ok_and(|p| {
-            matches!(p.scheme(), "http" | "https")
-                && matches!(
-                    p.host_str().map(str::to_ascii_lowercase).as_deref(),
-                    Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
-                )
-        })
-    };
-    let target_loopback = is_loopback(target_url);
-    let parent_loopback = is_loopback(parent_url);
-    if target.scheme() == "https" {
-        if target_loopback && !parent_loopback {
-            return false;
-        }
-        // Reject private/link-local literal IPs when parent is remote HTTPS.
-        if !parent_loopback
-            && let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
-        {
-            let non_public = match ip {
-                std::net::IpAddr::V4(v4) => {
-                    v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
-                }
-                std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-            };
-            if non_public {
-                return false;
-            }
-        }
-        return !host.is_empty();
-    }
-    target.scheme() == "http" && target_loopback && parent_loopback
+fn is_non_public_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 (CGNAT)
+        || o[0] >= 240
 }
 
-fn parse_import_statement(stmt: &str) -> Option<(String, Option<String>)> {
+fn is_non_public_v6(v6: std::net::Ipv6Addr) -> bool {
+    let s = v6.segments();
+    // Reject all IPv4-mapped (`::ffff:0:0/96`) and IPv4-translated (`::ffff:0:0:0/96`) addresses.
+    if s[0] == 0
+        && s[1] == 0
+        && s[2] == 0
+        && s[3] == 0
+        && ((s[4] == 0 && s[5] == 0xffff) || (s[4] == 0xffff && s[5] == 0))
+    {
+        return true;
+    }
+    // Deprecated IPv4-compatible IPv6 (`::/96`) embedding a non-public IPv4.
+    if s[..6] == [0; 6] {
+        let embedded = std::net::Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32));
+        if is_non_public_v4(embedded) {
+            return true;
+        }
+    }
+    // NAT64 well-known prefix `64:ff9b::/96` embedding a non-public IPv4.
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+        let embedded = std::net::Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32));
+        if is_non_public_v4(embedded) {
+            return true;
+        }
+    }
+    let is_ula = (s[0] & 0xfe00) == 0xfc00; // fc00::/7
+    let is_link_local = (s[0] & 0xffc0) == 0xfe80; // fe80::/10
+    let is_site_local = (s[0] & 0xffc0) == 0xfec0; // fec0::/10
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || is_ula
+        || is_link_local
+        || is_site_local
+}
+
+fn is_localhost_domain(domain: &str) -> bool {
+    let bare = domain.trim_end_matches('.');
+    bare.eq_ignore_ascii_case("localhost")
+        || (bare.len() > b".localhost".len()
+            && bare.as_bytes()[bare.len() - b".localhost".len()..]
+                .eq_ignore_ascii_case(b".localhost"))
+}
+
+/// Whether `u` is a safe remote `https://` URL: rejects non-HTTPS schemes,
+/// embedded credentials, `localhost`/`localhost.`/`*.localhost`, loopback,
+/// private, link-local, CGNAT (`100.64.0.0/10`), ULA (`fc00::/7`),
+/// unspecified, broadcast, multicast, and IPv4-mapped IPv6 (`::ffff:...`).
+pub(crate) fn is_safe_remote_https_url(u: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(u.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => !is_non_public_v4(v4),
+        Some(url::Host::Ipv6(v6)) => !is_non_public_v6(v6),
+        Some(url::Host::Domain(domain)) => {
+            let bare = domain.trim_end_matches('.');
+            if bare.is_empty() || is_localhost_domain(bare) {
+                return false;
+            }
+            if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+                return match ip {
+                    std::net::IpAddr::V4(v4) => !is_non_public_v4(v4),
+                    std::net::IpAddr::V6(v6) => !is_non_public_v6(v6),
+                };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+fn is_loopback_http_or_https(u: &str) -> bool {
+    let Ok(p) = url::Url::parse(u.trim()) else {
+        return false;
+    };
+    if !matches!(p.scheme(), "http" | "https") || !p.username().is_empty() || p.password().is_some()
+    {
+        return false;
+    }
+    match p.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(url::Host::Domain(d)) => is_localhost_domain(d),
+        None => false,
+    }
+}
+
+fn import_url_allowed(parent_url: &str, target_url: &str) -> bool {
+    if is_safe_remote_https_url(target_url) {
+        return true;
+    }
+    // Allow loopback imports only when the parent sheet itself is loopback
+    // (for local test servers), never from a remote HTTPS sheet.
+    is_loopback_http_or_https(parent_url) && is_loopback_http_or_https(target_url)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ImportStmt {
+    url: String,
+    layer: Option<String>,
+    supports: Option<String>,
+    media: Option<String>,
+}
+
+fn skip_ws_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(after) = s.strip_prefix("/*") {
+            match after.find("*/") {
+                Some(end) => s = &after[end + 2..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+fn take_balanced_parens(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&s[1..i], &s[i + 1..]));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Format the inner condition of `@import ... supports(...)` for `@supports`.
+/// Bare `<declaration>` entries (e.g. `display: grid`) need wrapping parens,
+/// whereas `<supports-condition>` forms (`(...)`, `not (...)`, `selector(...)`)
+/// are already valid.
+fn format_import_supports(inner: &str) -> Option<String> {
+    let cond = inner.trim();
+    if cond.is_empty() {
+        return None;
+    }
+    let already_condition = cond.starts_with('(')
+        || (cond
+            .as_bytes()
+            .get(..3)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"not"))
+            && cond
+                .as_bytes()
+                .get(3)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'('))
+        || {
+            let mut paren = None;
+            let mut colon = None;
+            for (idx, b) in cond.bytes().enumerate() {
+                if b == b'(' {
+                    paren = Some(idx);
+                    break;
+                }
+                if b == b':' {
+                    colon = Some(idx);
+                    break;
+                }
+            }
+            paren.is_some() && colon.is_none()
+        };
+    Some(if already_condition {
+        cond.to_string()
+    } else {
+        format!("({cond})")
+    })
+}
+
+fn parse_import_statement(stmt: &str) -> Option<ImportStmt> {
     let rest = stmt.trim();
     if !rest
         .as_bytes()
@@ -831,7 +1061,7 @@ fn parse_import_statement(stmt: &str) -> Option<(String, Option<String>)> {
     {
         return None;
     }
-    let after = rest[7..].trim_start();
+    let after = skip_ws_comments(&rest[7..]);
     let (raw_url, tail) = if let Some(q) = after.chars().next().filter(|&c| c == '"' || c == '\'') {
         let body = &after[1..];
         let end = body.find(q)?;
@@ -841,24 +1071,105 @@ fn parse_import_statement(stmt: &str) -> Option<(String, Option<String>)> {
         .get(..4)
         .is_some_and(|b| b.eq_ignore_ascii_case(b"url("))
     {
-        let inner_start = &after[4..];
-        let close = inner_start.find(')')?;
-        let raw = inner_start[..close].trim();
+        let (inner, after_url) = take_balanced_parens(&after[3..])?;
+        let raw = inner.trim();
         let unquoted = raw
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
             .unwrap_or(raw);
-        (unquoted.trim(), &inner_start[close + 1..])
+        (unquoted.trim(), after_url)
     } else {
         return None;
     };
     if raw_url.is_empty() {
         return None;
     }
-    let media = tail.trim();
-    let media = (!media.is_empty()).then(|| media.to_string());
-    Some((raw_url.to_string(), media))
+    let mut rem = skip_ws_comments(tail);
+    let mut layer = None;
+    if rem
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"layer"))
+    {
+        match rem.as_bytes().get(5) {
+            Some(b'(') => {
+                let (inner, next) = take_balanced_parens(&rem[5..])?;
+                layer = Some(inner.trim().to_string());
+                rem = skip_ws_comments(next);
+            }
+            None => {
+                layer = Some(String::new());
+                rem = "";
+            }
+            Some(b) if b.is_ascii_whitespace() || *b == b'/' => {
+                layer = Some(String::new());
+                rem = skip_ws_comments(&rem[5..]);
+            }
+            Some(_) => {}
+        }
+    }
+    let mut supports = None;
+    if rem
+        .as_bytes()
+        .get(..9)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"supports("))
+    {
+        let (inner, next) = take_balanced_parens(&rem[8..])?;
+        supports = format_import_supports(inner);
+        rem = skip_ws_comments(next);
+    }
+    let media_str = rem.trim();
+    let media = (!media_str.is_empty()).then(|| media_str.to_string());
+    Some(ImportStmt {
+        url: raw_url.to_string(),
+        layer,
+        supports,
+        media,
+    })
+}
+
+/// `css` with its relative addresses made whole: those in an imported sheet
+/// are told from its own place, not from the sheet's that imports it.
+fn rebase_urls(css: &str, sheet_url: &str) -> String {
+    let Ok(base) = url::Url::parse(sheet_url) else {
+        return css.to_string();
+    };
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(at) = rest
+        .as_bytes()
+        .windows(4)
+        .position(|w| w.eq_ignore_ascii_case(b"url("))
+    {
+        let (before, tail) = rest.split_at(at + 4);
+        out.push_str(before);
+        rest = tail;
+        let inner = tail.trim_start();
+        let quote = inner.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let (address, after) = match quote {
+            Some(q) => match inner[1..].split_once(q) {
+                Some((address, after)) => (address, after.trim_start()),
+                None => break,
+            },
+            None => match inner.find(')') {
+                Some(end) => (inner[..end].trim_end(), &inner[end..]),
+                None => break,
+            },
+        };
+        let relative = !address.is_empty()
+            && !address.starts_with('#')
+            && !address.contains(['\\', '"', '\n'])
+            && url::Url::parse(address) == Err(url::ParseError::RelativeUrlWithoutBase);
+        if relative && let Ok(whole) = base.join(address) {
+            out.push('"');
+            out.push_str(whole.as_str());
+            out.push('"');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn expand_imports_rec(
@@ -875,7 +1186,11 @@ fn expand_imports_rec(
     }
     let bytes = css.as_bytes();
     let len = bytes.len();
-    let mut i = 0usize;
+    let mut i = if css.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
     let mut out = String::with_capacity(css.len());
     let mut changed = false;
 
@@ -899,8 +1214,8 @@ fn expand_imports_rec(
             out.push_str(&css[start..i]);
             continue;
         }
-        // Only leading `@charset`, `@layer` statement, and `@import` statements
-        // are valid before the first normal rule block.
+        // Only leading `@charset`, `@layer ...;` statement, and `@import`
+        // statements are valid before the first normal rule block.
         if bytes[i] == b'@' {
             let rest = &css[i..];
             let is_charset = rest
@@ -911,9 +1226,18 @@ fn expand_imports_rec(
                 .as_bytes()
                 .get(..7)
                 .is_some_and(|b| b.eq_ignore_ascii_case(b"@import"));
-            if is_charset || is_import {
+            let is_layer = rest
+                .as_bytes()
+                .get(..6)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"@layer"))
+                && rest
+                    .as_bytes()
+                    .get(6)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b';');
+            if is_charset || is_import || is_layer {
                 let start = i;
                 let mut quote: Option<u8> = None;
+                let mut ended_with_semi = false;
                 while i < len {
                     let b = bytes[i];
                     if let Some(q) = quote {
@@ -926,23 +1250,41 @@ fn expand_imports_rec(
                         }
                     } else if b == b'"' || b == b'\'' {
                         quote = Some(b);
+                    } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        i += 2;
+                        while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                            i += 1;
+                        }
+                        i = (i + 2).min(len);
+                        continue;
                     } else if b == b';' {
                         i += 1;
+                        ended_with_semi = true;
                         break;
                     } else if b == b'{' {
                         break;
                     }
                     i += 1;
                 }
-                let stmt = css[start..i].trim_end_matches(';');
+                if is_layer {
+                    if ended_with_semi {
+                        // Leading `@layer a, b;` statement: preserve and keep scanning.
+                        out.push_str(&css[start..i]);
+                        continue;
+                    }
+                    // `@layer ... { ... }` block rule terminates the `@import` prelude.
+                    out.push_str(&css[start..]);
+                    break;
+                }
+                let stmt_text = css[start..i].trim_end_matches(';');
                 if is_charset {
                     out.push_str(&css[start..i]);
                     continue;
                 }
-                if let Some((raw_target, media)) = parse_import_statement(stmt) {
+                if let Some(stmt) = parse_import_statement(stmt_text) {
                     let resolved = url::Url::parse(base_url)
                         .ok()
-                        .and_then(|base| base.join(&raw_target).ok())
+                        .and_then(|base| base.join(&stmt.url).ok())
                         .map(|u| canonical_url(u.as_str()));
                     if let Some(target_url) = resolved
                         && *remaining_imports > 0
@@ -954,25 +1296,33 @@ fn expand_imports_rec(
                             && imported.len() <= *remaining_bytes
                         {
                             *remaining_bytes -= imported.len();
+                            let imported_clean =
+                                imported.strip_prefix('\u{feff}').unwrap_or(&imported);
                             let expanded = expand_imports_rec(
                                 &target_url,
-                                &imported,
+                                &rebase_urls(imported_clean, &target_url),
                                 depth + 1,
                                 visited,
                                 remaining_imports,
                                 remaining_bytes,
                                 fetch,
                             );
-                            if let Some(m) = media {
-                                out.push_str("@media ");
-                                out.push_str(&m);
-                                out.push_str(" {\n");
-                                out.push_str(&expanded);
-                                out.push_str("\n}\n");
-                            } else {
-                                out.push_str(&expanded);
-                                out.push('\n');
+                            let mut wrapped = expanded;
+                            if let Some(m) = stmt.media {
+                                wrapped = format!("@media {m} {{\n{wrapped}\n}}");
                             }
+                            if let Some(s) = stmt.supports {
+                                wrapped = format!("@supports {s} {{\n{wrapped}\n}}");
+                            }
+                            if let Some(l) = stmt.layer {
+                                wrapped = if l.is_empty() {
+                                    format!("@layer {{\n{wrapped}\n}}")
+                                } else {
+                                    format!("@layer {l} {{\n{wrapped}\n}}")
+                                };
+                            }
+                            out.push_str(&wrapped);
+                            out.push('\n');
                             changed = true;
                             continue;
                         }
@@ -982,7 +1332,7 @@ fn expand_imports_rec(
                 continue;
             }
         }
-        // First non-@import/@charset rule reached: append the remainder untouched.
+        // First non-@import/@charset/@layer-statement rule reached: append remainder untouched.
         out.push_str(&css[i..]);
         break;
     }
@@ -1371,6 +1721,39 @@ body { color: var(--fg); }
         );
     }
 
+    /// A theme that only imports its hosted sheet has that sheet's pictures
+    /// and fonts beside it, not beside itself.
+    #[test]
+    fn an_imported_sheets_addresses_are_told_from_its_own_place() {
+        let css = expand_imports(
+            "https://a.example/themes/night.css",
+            "@import url(https://b.example/night/main.css);\n#main { mask: url(own.svg); }",
+            &mut |u| {
+                match u {
+                "https://b.example/night/main.css" => Some(
+                    "@import 'more/sub.css';
+                     body { background: URL( stars.png ), url('../sky é.png') 0 0; }
+                     p { mask: url(#m), url(data:image/png;base64,AA==), url(\"https://c.example/x.png\"); }"
+                        .into(),
+                ),
+                "https://b.example/night/more/sub.css" => Some("i { src: url(/f.woff2); }".into()),
+                other => panic!("unexpected import fetch: {other}"),
+            }
+            },
+        );
+        for whole in [
+            "URL(\"https://b.example/night/stars.png\")",
+            "url(\"https://b.example/sky%20%C3%A9.png\") 0 0",
+            "url(\"https://b.example/f.woff2\")",
+            "url(#m)",
+            "url(data:image/png;base64,AA==)",
+            "url(\"https://c.example/x.png\")",
+            "url(own.svg)",
+        ] {
+            assert!(css.contains(whole), "{whole} in {css}");
+        }
+    }
+
     #[test]
     fn expand_imports_handles_multibyte_utf8_at_rules_without_panicking() {
         let base = "https://raw.githubusercontent.com/o/r/main/theme.css";
@@ -1428,5 +1811,136 @@ body { color: var(--fg); }
         assert_eq!(take_pending_native_import(), None);
         clear_cached_themes();
         assert!(!cache_synced());
+    }
+
+    #[test]
+    fn is_safe_remote_https_url_blocks_ssrf_and_credentials() {
+        for ok in [
+            "https://example.com/theme.css",
+            "https://raw.githubusercontent.com/o/r/main/a.css",
+            "https://1.1.1.1/a.css",
+            "https://100.128.0.1/a.css",
+            "https://[2606:4700:4700::1111]/a.css",
+            "https://notlocalhost.example/a.css",
+        ] {
+            assert!(is_safe_remote_https_url(ok), "should allow: {ok}");
+        }
+        for bad in [
+            "http://example.com/theme.css",
+            "ftp://example.com/theme.css",
+            "file:///etc/passwd",
+            "https://user:pass@example.com/a.css",
+            "https://user@example.com/a.css",
+            "https://:pass@example.com/a.css",
+            "https://localhost/a.css",
+            "https://localhost./a.css",
+            "https://sub.localhost/a.css",
+            "https://sub.LOCALHOST./a.css",
+            "https://127.0.0.1/a.css",
+            "https://127.0.0.2/a.css",
+            "https://10.0.0.1/a.css",
+            "https://172.16.0.1/a.css",
+            "https://192.168.1.5/a.css",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/a.css",
+            "https://100.127.255.254/a.css",
+            "https://0.0.0.0/a.css",
+            "https://255.255.255.255/a.css",
+            "https://[::1]/a.css",
+            "https://[::]/a.css",
+            "https://[fc00::1]/a.css",
+            "https://[fd12:3456::1]/a.css",
+            "https://[fe80::1]/a.css",
+            "https://[::ffff:127.0.0.1]/a.css",
+            "https://[::ffff:169.254.169.254]/a.css",
+            "https://[::ffff:8.8.8.8]/a.css",
+            "https://[64:ff9b::127.0.0.1]/a.css",
+        ] {
+            assert!(!is_safe_remote_https_url(bad), "should reject: {bad}");
+            assert!(
+                !import_url_allowed("https://example.com/root.css", bad),
+                "remote import should reject: {bad}"
+            );
+        }
+        // Loopback parent still allows loopback targets for local test servers,
+        // but never private LAN targets.
+        assert!(import_url_allowed(
+            "http://127.0.0.1:8080/root.css",
+            "http://127.0.0.1:8080/sub.css"
+        ));
+        assert!(!import_url_allowed(
+            "http://127.0.0.1:8080/root.css",
+            "https://192.168.1.5/sub.css"
+        ));
+    }
+
+    #[test]
+    fn expand_imports_handles_bom_leading_layer_statement_and_import_modifiers() {
+        let base = "https://raw.githubusercontent.com/o/r/main/theme.css";
+        let root_css = "\u{feff}@layer base, theme;\n\
+            @import \"base.css\" layer(base);\n\
+            @import \"anon.css\" layer;\n\
+            @import \"grid.css\" supports(display: grid);\n\
+            @import \"combo.css\" layer(theme) supports(selector(:has(*))) (prefers-color-scheme: dark);\n\
+            body { color: red; }\n";
+        let expanded = expand_imports(base, root_css, &mut |u| match u {
+            "https://raw.githubusercontent.com/o/r/main/base.css" => {
+                Some("\u{feff}:root { --a: 1; }".into())
+            }
+            "https://raw.githubusercontent.com/o/r/main/anon.css" => {
+                Some(":root { --b: 2; }".into())
+            }
+            "https://raw.githubusercontent.com/o/r/main/grid.css" => {
+                Some(":root { --c: 3; }".into())
+            }
+            "https://raw.githubusercontent.com/o/r/main/combo.css" => {
+                Some(":root { --d: 4; }".into())
+            }
+            other => panic!("unexpected import fetch: {other}"),
+        });
+        assert!(!expanded.contains("@media layer"), "{expanded}");
+        assert!(!expanded.contains("@media supports"), "{expanded}");
+        assert!(expanded.contains("@layer base, theme;"), "{expanded}");
+        assert!(
+            expanded.contains("@layer base {\n:root { --a: 1; }\n}"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("@layer {\n:root { --b: 2; }\n}"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("@supports (display: grid) {\n:root { --c: 3; }\n}"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains(
+                "@layer theme {\n@supports selector(:has(*)) {\n@media (prefers-color-scheme: dark) {\n:root { --d: 4; }\n}\n}\n}"
+            ),
+            "{expanded}"
+        );
+    }
+
+    #[test]
+    fn pending_native_imports_queue_preserves_concurrent_entries_fifo() {
+        let _guard = test_cache_lock();
+        clear_cached_themes();
+        let mk = |slug: &str| CachedThemeCss {
+            url: format!("https://example.com/{slug}.css"),
+            identity: identity(&format!("https://example.com/{slug}.css")),
+            css: format!(":root {{ --{slug}: 1; }}"),
+            name: Some(slug.into()),
+            author: None,
+            enabled: false,
+            user_initiated: true,
+        };
+        let a = mk("alpha");
+        let b = mk("beta");
+        queue_pending_native_import(a.clone());
+        queue_pending_native_import(b.clone());
+        assert_eq!(take_pending_native_import(), Some(a));
+        assert_eq!(take_pending_native_import(), Some(b));
+        assert_eq!(take_pending_native_import(), None);
+        clear_cached_themes();
     }
 }

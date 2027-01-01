@@ -52,7 +52,10 @@ pub fn handle(app: &mut App, ctx: &egui::Context, signed_in: bool) {
     if editing_text {
         note_text_edit_focus(ctx);
     }
+    // The update dialog is a modal too, though it is no `Dialog`.
+    let update_open = app.show_update && app.update.is_some();
     let modal_open = app.dialog.is_some()
+        || update_open
         || app.has_pending_plugin_install()
         || app.plugins.pending_program().is_some()
         || app.plugins.pending_permission().is_some()
@@ -224,7 +227,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context, signed_in: bool) {
         if egui::Popup::is_any_open(ctx) {
             return;
         }
-        if app.has_pending_plugin_install()
+        if update_open
+            || app.has_pending_plugin_install()
             || app.plugins.pending_program().is_some()
             || app.plugins.pending_permission().is_some()
             || app.plugins.pending_message_box().is_some()
@@ -916,6 +920,53 @@ mod tests {
             app.actions
         );
 
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The update dialog closes itself on Escape; the same press closed the
+    /// panel behind it, and single keys still acted behind it.
+    #[test]
+    fn the_update_dialog_keeps_keys_from_what_is_behind_it() {
+        let root = crate::paths::unique_test_dir("keys-under-update");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.update = Some(crate::updates::Release {
+            version: "9.9.9".into(),
+            url: "https://example.invalid/".into(),
+        });
+        app.show_update = true;
+        app.show_queue_panel = true;
+        let ctx = egui::Context::default();
+        for key in [Key::Escape, Key::Q] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |_ui| handle(&mut app, &ctx, true),
+            );
+            out.textures_delta.clear();
+            assert!(app.actions.is_empty(), "{key:?}: {:?}", app.actions);
+        }
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(root);
     }

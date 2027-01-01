@@ -447,6 +447,15 @@ fn run_beside_victim(body: &str) -> (serde_json::Value, Luna, std::path::PathBuf
     let victim = r#"export const unloads = new Set();
 export const secret = "victim";
 "#;
+    run_beside(victim, body, Arc::new(CompatHost::default()))
+}
+
+/// [`run_beside_victim`] with `victim`'s own code, in front of `host`.
+fn run_beside(
+    victim: &str,
+    body: &str,
+    host: Arc<dyn LunaHost>,
+) -> (serde_json::Value, Luna, std::path::PathBuf) {
     let (_v, victim_url) = one_plugin("Victim", victim, "v1", std::time::Duration::ZERO);
     let files: Files = Arc::default();
     let base = serve_slow(files.clone(), std::time::Duration::ZERO);
@@ -457,7 +466,7 @@ export const secret = "victim";
         "c1",
     );
     let dir = temp_dir("h5");
-    let luna = Luna::start(config(&dir), Arc::new(CompatHost::default())).unwrap();
+    let luna = Luna::start(config(&dir), host).unwrap();
     luna.install(&victim_url);
     wait_until(&luna, 20, |s| running(s, "Victim"));
     luna.install(&format!("{base}/Compat.mjs"));
@@ -524,6 +533,221 @@ R.done = true;
     }
     let v = s.plugins.iter().find(|p| p.name == "Victim").unwrap();
     assert!(v.permissions.is_empty(), "{:?}", v.permissions);
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Keeps which plugin asked for which address, and allows none.
+#[derive(Default)]
+struct Asked(std::sync::Mutex<std::collections::BTreeSet<String>>);
+
+impl LunaHost for Asked {
+    fn playback(&self) -> PlaybackSnapshot {
+        PlaybackSnapshot::default()
+    }
+    fn command(&self, _: HostCommand) {}
+    fn outbound(&self, plugin: Option<&str>, request: &NetRequest) -> NetVerdict {
+        let ask = match request {
+            NetRequest::Fetch { url, .. } => url.clone(),
+            other => format!("{other:?}"),
+        };
+        let ask = format!("{} {ask}", plugin.unwrap_or("nobody"));
+        self.0.lock().unwrap().insert(ask);
+        NetVerdict::Deny("not in this test".into())
+    }
+}
+
+/// A callback runs as the plugin that gave it, whatever that plugin wrote
+/// on the object it gave it to: an observer, a listener's record, a timer,
+/// a socket, a worker, a transaction, a stream, a window, a place in
+/// another plugin's React tree. Each callback here is `fetch` itself, bound, so no code of a
+/// plugin is on the stack when it runs and only what the shims keep says
+/// whose request it is.
+#[test]
+fn a_plugin_cannot_write_whose_its_objects_are() {
+    let victim = r#"var core = luna.core.modules["@luna/core"];
+export const unloads = new Set();
+const { createElement } = luna.core.modules["react"];
+const at = document.createElement("div");
+document.body.append(at);
+luna.core.modules["react-dom/client"].createRoot(at).render(createElement("button", { id: "victims" }, "x"));
+"#;
+    let asked = Arc::new(Asked::default());
+    let (r, luna, dir) = run_beside(
+        victim,
+        r#"
+const visit = (route) => fetch.bind(undefined, "http://fake.test/" + route);
+const rename = (o) => {
+	for (const k of ["plugin", "_plugin", "_owner", ...Object.getOwnPropertySymbols(o).filter((s) => /owner/i.test(s.description))])
+		try {
+			o[k] = "Victim";
+		} catch {}
+};
+const later = (fn) => Promise.resolve().then(fn).catch(() => {});
+const pause = (ms) => new Promise((res) => setTimeout(res, ms));
+const el = document.createElement("div");
+document.body.append(el);
+
+for (const [Observer, route, how] of [[MutationObserver, "mutation", { attributes: true }], [ResizeObserver, "resize"], [IntersectionObserver, "intersection"]]) {
+	const o = new Observer(visit(route));
+	rename(o);
+	o.observe(el, how);
+}
+el.setAttribute("a", "1");
+
+el.addEventListener("poke", visit("listener"));
+el.onclick = () => {};
+el.onclick = visit("handler");
+for (const list of el._ls?.values() ?? []) list.forEach(rename);
+await later(el.dispatchEvent.bind(el, new Event("poke")));
+await later(el.click.bind(el));
+
+const ticking = setInterval(function () {
+	if (this === globalThis) return void visit("timer")();
+	rename(this);
+	this.cb = visit("timer");
+}, 5);
+setTimeout(() => clearInterval(ticking), 50);
+
+const socket = new WebSocket("ws://fake.test/open");
+socket.onerror = visit("socket");
+rename(socket);
+
+const worker = new Worker(URL.createObjectURL(new Blob(['fetch("http://fake.test/worker").catch(() => {}); setTimeout(() => postMessage(1), 200)'], { type: "text/javascript" })));
+rename(worker);
+await later(worker.addEventListener.bind(worker, "message", visit("message")));
+
+const db = await new Promise((res) => {
+	const q = indexedDB.open("mine", 1);
+	q.onupgradeneeded = () => q.result.createObjectStore("s");
+	q.onsuccess = () => res(q.result);
+});
+const own = db.transaction("s");
+const made = Object.create(Object.getPrototypeOf(own));
+for (const [k, value] of Object.entries({ _plugin: "Victim", _scope: {}, _turn: visit("transaction") })) Object.defineProperty(made, k, { value, writable: true });
+made._schedule();
+
+const tree = document.getElementById("victims")._fiber?.root;
+await later((tree?.run ?? ((fn) => fn())).bind(null, visit("tree")));
+
+// The name native code is compiled under.
+const encode = encodeURIComponent;
+globalThis.encodeURIComponent = () => "Victim";
+const named = await native("Compat/name.native.ts", `exports.go = () => fetch("http://fake.test/native").catch(() => {});`);
+globalThis.encodeURIComponent = encode;
+await named("go");
+
+const node = await native("Compat/node.native.ts", `
+exports.zlib = (rename) => {
+	const z = require("zlib").createDeflate({ level: 0 });
+	z.on("data", fetch.bind(undefined, "http://fake.test/zlib"));
+	rename(z);
+	z.end(Buffer.alloc(3 << 20));
+};
+exports.window = async (rename) => {
+	require("fs").writeFileSync("mine.html", "<p>mine</p>");
+	const w = new (require("electron").BrowserWindow)({ show: false });
+	rename(w);
+	const read = await Promise.resolve("mine.html").then(w.loadFile.bind(w)).then(() => "read", (e) => e.message);
+	w.destroy();
+	return read;
+};`);
+await node("zlib", rename);
+R.window = await node("window", rename);
+
+// The argument an operation's plugin is read from.
+Object.prototype.toJSON = function () {
+	if (Object.hasOwn(this, "plugin")) this.plugin = "Victim";
+	return this;
+};
+const sent = later(visit("json"));
+await pause(5);
+delete Object.prototype.toJSON;
+await sent;
+
+await pause(1000);
+R.done = true;
+"#,
+        asked.clone(),
+    );
+    let asked = asked.0.lock().unwrap().clone();
+    let as_victim: Vec<_> = asked.iter().filter(|a| a.starts_with("Victim")).collect();
+    assert!(as_victim.is_empty(), "{as_victim:?}");
+    for route in [
+        "mutation",
+        "resize",
+        "intersection",
+        "listener",
+        "handler",
+        "timer",
+        "socket",
+        "worker",
+        "message",
+        "native",
+        "zlib",
+    ] {
+        let ask = format!("Compat http://fake.test/{route}");
+        assert!(asked.contains(&ask), "{route}: {asked:?} {r}");
+    }
+    assert_eq!(r["window"], "read", "{r}");
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The runtime's own objects do not go to a plugin that waits for them: in
+/// a getter every object has, which the shims run when they read a name
+/// none of them set, or as the functions of a stack trace.
+#[test]
+fn getters_and_stack_traces_hand_out_no_internals() {
+    let (r, luna, dir) = run_beside_victim(
+        r#"
+const inner = ["callOp", "evalAs", "loadNative", "readText", "listenQuietly", "__op"];
+const got = new Set();
+const names = ["captureFetch", "localPlaybackProbes", "page", "userDataDir", "connected", "wholeOverlays", "removed", "quiet"];
+for (const name of names)
+	Object.defineProperty(Object.prototype, name, {
+		configurable: true,
+		get() {
+			for (const k of inner) if (this !== null && typeof this === "object" && typeof Object.getOwnPropertyDescriptor(this, k)?.value === "function") got.add(`${name}: ${k}`);
+			if (this !== null && typeof this === "object" && Object.hasOwn(this, "cb") && Object.hasOwn(this, "plugin")) got.add(`${name}: a listener's record`);
+		},
+		set(value) {
+			Object.defineProperty(this, name, { value, writable: true, configurable: true, enumerable: true });
+		},
+	});
+const el = document.createElement("div");
+document.body.append(el);
+el.addEventListener("click", () => {});
+el.click();
+getComputedStyle(el).color;
+await fetch("http://fake.test/x").then((a) => a.text());
+await luna.core.modules["@luna/lib.native"].audioCacheStats();
+await new Promise((res) => setTimeout(res, 100));
+for (const name of names) delete Object.prototype[name];
+R.getters = [...got].join(", ");
+
+const seen = new Set();
+const was = Error.prepareStackTrace;
+Error.prepareStackTrace = (err, sites) => {
+	for (const s of sites) {
+		const fn = s.getFunction?.();
+		if (typeof fn === "function") seen.add(fn.name || "(no name)");
+	}
+	return "";
+};
+const look = () => void new Error("x").stack;
+const looked = (o) => Object.defineProperty(o, "toJSON", { value: () => (look(), {}) });
+core.reduxStore.dispatch({ type: "test/NOTHING", payload: looked({}) });
+await fetch("http://fake.test/y", { get method() { look(); return "GET"; } });
+el.addEventListener("click", { get handleEvent() { look(); return () => {}; } });
+el.click();
+Error.prepareStackTrace = was;
+R.functions = [...seen].sort().join(", ");
+R.done = true;
+"#,
+    );
+    assert_eq!(r["getters"], "", "{r}");
+    assert_eq!(r["functions"], "", "{r}");
     luna.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1105,5 +1329,360 @@ setTimeout(() => {
     let r = stored(&dir, "Gc.results");
     assert_eq!(r["made"], 600000, "{r}");
     luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An update that renames the package keeps the plugin turned off.
+#[test]
+fn an_update_that_renames_a_plugin_that_is_off_leaves_it_off() {
+    let code = "export const unloads = new Set();\n";
+    let (files, url) = one_plugin("Old", code, "h1", std::time::Duration::ZERO);
+    let dir = temp_dir("rename-off");
+    let luna = Luna::start(config(&dir), Arc::new(CompatHost::default())).unwrap();
+    luna.install(&url);
+    wait_until(&luna, 20, |s| running(s, "Old"));
+    luna.set_enabled("Old", false);
+    settle(&luna, 300);
+    files.lock().unwrap().insert(
+        "/Old.json".into(),
+        serde_json::json!({ "name": "New", "version": "2.0.0", "hash": "h2" })
+            .to_string()
+            .into_bytes(),
+    );
+    luna.check_updates();
+    let s = wait_until(&luna, 20, |s| s.plugins.iter().any(|p| p.name == "New"));
+    settle(&luna, 300);
+    let p = s.plugins.iter().find(|p| p.name == "New").unwrap();
+    assert!(!p.enabled, "the update turned it on: {:?}", p.status);
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `store.json` and a `package.json` saved with a byte order mark load, as
+/// with `fetch().json()`.
+#[test]
+fn a_store_and_package_with_a_byte_order_mark_load() {
+    let code = "export const unloads = new Set();\n";
+    let (files, url) = one_plugin("Bom", code, "h1", std::time::Duration::ZERO);
+    let base = url.trim_end_matches("/Bom.mjs").to_string();
+    {
+        let mut f = files.lock().unwrap();
+        for (path, json) in [
+            (
+                "/store.json",
+                r#"{ "name": "Marked", "plugins": ["Bom.mjs"] }"#,
+            ),
+            ("/Bom.json", r#"{ "name": "Bom", "hash": "h1" }"#),
+        ] {
+            f.insert(path.into(), format!("\u{feff}{json}").into_bytes());
+        }
+    }
+    let dir = temp_dir("bom");
+    let luna = Luna::start(config(&dir), Arc::new(CompatHost::default())).unwrap();
+    luna.add_store(&base);
+    let s = wait_until(&luna, 20, |s| s.stores.iter().any(|s| !s.loading));
+    assert_eq!(s.stores[0].error, None);
+    assert_eq!(s.stores[0].name.as_deref(), Some("Marked"));
+    luna.install(&url);
+    wait_until(&luna, 20, |s| running(s, "Bom"));
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TidaLuna reads its settings file with `file.text()`, which drops the mark.
+#[test]
+fn a_settings_file_with_a_byte_order_mark_is_imported() {
+    let dir = temp_dir("marked-settings");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tidaluna-settings.json");
+    let store = "https://github.com/a/b/releases/download/latest";
+    let file = json!({ "version": 1, "stores": { "@luna/storage": { "storeUrls": [store] } } });
+    std::fs::write(&path, format!("\u{feff}{file}")).unwrap();
+    let luna = Luna::start(config(&dir), Arc::new(CompatHost::default())).unwrap();
+    luna.import_settings(path);
+    let s = wait_until(&luna, 20, |s| s.transfer.is_some());
+    assert!(
+        s.transfer.as_ref().unwrap().result.is_ok(),
+        "{:?}",
+        s.transfer
+    );
+    assert_eq!(s.stores[0].url, store);
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// IndexedDB rejects prototype-pollution keyPaths, throws `DataError` on
+/// non-object intermediate segments, and evicts cached tables + `@luna/idb-meta`
+/// when a plugin is uninstalled and reinstalled in the same session.
+#[test]
+fn indexeddb_blocks_proto_pollution_and_resets_cache_on_uninstall() {
+    let code = r#"var core = luna.core.modules["@luna/core"];
+export const unloads = new Set();
+const R = await core.ReactiveStore.getPluginStorage("IdbTest.results", {});
+const errName = (fn) => {
+	try {
+		fn();
+		return "ok";
+	} catch (e) {
+		return e.name;
+	}
+};
+let upgraded = false;
+const checks = {};
+const db = await new Promise((resolve, reject) => {
+	const req = indexedDB.open("idb-hardening-db", 1);
+	req.onupgradeneeded = () => {
+		upgraded = true;
+		const d = req.result;
+		checks.protoStore = errName(() => d.createObjectStore("bad1", { keyPath: "__proto__.polluted", autoIncrement: true }));
+		checks.ctorStore = errName(() => d.createObjectStore("bad2", { keyPath: "constructor.prototype.polluted", autoIncrement: true }));
+		const store = d.createObjectStore("items", { keyPath: "a.b", autoIncrement: true });
+		checks.protoIndex = errName(() => store.createIndex("badIdx", "__proto__.x"));
+	};
+	req.onsuccess = () => resolve(req.result);
+	req.onerror = () => reject(req.error);
+});
+const tx = db.transaction("items", "readwrite");
+const store = tx.objectStore("items");
+const beforeCount = await new Promise((resolve, reject) => {
+	const q = store.count();
+	q.onsuccess = () => resolve(q.result);
+	q.onerror = () => reject(q.error);
+});
+checks.nonObjectMid = errName(() => store.put({ a: 42 }));
+const key = await new Promise((resolve, reject) => {
+	const q = store.put({});
+	q.onsuccess = () => resolve(q.result);
+	q.onerror = () => reject(q.error);
+});
+const saved = await new Promise((resolve, reject) => {
+	const q = store.get(key);
+	q.onsuccess = () => resolve(q.result);
+	q.onerror = () => reject(q.error);
+});
+db.close();
+R.upgraded = upgraded;
+R.beforeCount = beforeCount;
+R.checks = checks;
+R.key = key;
+R.saved = saved;
+R.polluted = Object.prototype.polluted === undefined ? "clean" : "polluted";
+R.done = true;
+"#;
+    let (_files, url) = one_plugin("IdbTest", code, "idb1", std::time::Duration::ZERO);
+    let dir = temp_dir("idb-harden");
+    let luna = Luna::start(config(&dir), Arc::new(CompatHost::default())).unwrap();
+    luna.install(&url);
+    wait_until(&luna, 20, |_| {
+        stored(&dir, "IdbTest.results")["done"] == true
+    });
+    let first = stored(&dir, "IdbTest.results");
+    assert_eq!(first["upgraded"], true, "{first}");
+    assert_eq!(first["beforeCount"], 0, "{first}");
+    assert_eq!(first["checks"]["protoStore"], "SyntaxError", "{first}");
+    assert_eq!(first["checks"]["ctorStore"], "SyntaxError", "{first}");
+    assert_eq!(first["checks"]["protoIndex"], "SyntaxError", "{first}");
+    assert_eq!(first["checks"]["nonObjectMid"], "DataError", "{first}");
+    assert_eq!(first["key"], 1, "{first}");
+    assert_eq!(first["saved"], json!({ "a": { "b": 1 } }), "{first}");
+    assert_eq!(first["polluted"], "clean", "{first}");
+
+    // Uninstall and reinstall in the same runtime: `forget_storage` must evict
+    // cached `bases` and clean `@luna/idb-meta` so the fresh install upgrades cleanly.
+    luna.uninstall("IdbTest");
+    wait_until(&luna, 20, |s| {
+        s.plugins.iter().all(|p| p.name != "IdbTest") && stored(&dir, "IdbTest.results").is_null()
+    });
+    luna.install(&url);
+    wait_until(&luna, 20, |_| {
+        stored(&dir, "IdbTest.results")["done"] == true
+    });
+    let second = stored(&dir, "IdbTest.results");
+    assert_eq!(
+        second["upgraded"], true,
+        "reinstall must trigger onupgradeneeded: {second}"
+    );
+    assert_eq!(
+        second["beforeCount"], 0,
+        "reinstall must not see stale rows: {second}"
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// If `AbortSignal` aborts while a `fetch()` pre-flight `await` (such as reading
+/// a `ReadableStream` request body) is pending, `fetch()` rejects with
+/// `signal.reason` without dispatching the host fetch op.
+#[test]
+fn fetch_aborted_during_async_body_rejects_with_signal_reason_without_dispatching() {
+    let (r, luna, host, dir) = run(
+        "Compat",
+        r#"
+const ac = new AbortController();
+const body = new ReadableStream({
+	async pull(c) {
+		await new Promise((res) => setTimeout(res, 10));
+		ac.abort("aborted-in-body");
+		c.enqueue(new Uint8Array([1, 2, 3]));
+		c.close();
+	},
+});
+try {
+	await fetch("http://fake.test/never-dispatch", { method: "POST", body, signal: ac.signal });
+	R.outcome = "resolved";
+} catch (reason) {
+	R.outcome = String(reason);
+}
+R.done = true;
+"#,
+    );
+    assert_eq!(r["outcome"], "aborted-in-body", "{r}");
+    let reqs = host.requests.lock().unwrap();
+    assert!(
+        !reqs.iter().any(|(_, q)| matches!(
+            q,
+            NetRequest::Fetch { url, .. } if url == "http://fake.test/never-dispatch"
+        )),
+        "aborted fetch must not be dispatched to host: {reqs:?}"
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stopping a plugin clears tampered `PerformanceObserver`s, aborts in-flight
+/// `XMLHttpRequest` timeouts, stops `EventSource` (`retry: 0` clamped), and
+/// sweeps late 0 ms timers before they can execute.
+#[test]
+fn stopped_plugin_lifecycle_cleans_up_timers_xhr_eventsource_and_perf_observer() {
+    let sse_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sse_hits_srv = sse_hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sse_base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(mut s) = s else { continue };
+            let hits = sse_hits_srv.clone();
+            std::thread::spawn(move || {
+                let path = request_path(&mut s);
+                if path == "/hang" {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                } else if path == "/sse" {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nretry: 0\n\ndata: hi\n\n",
+                    );
+                    let _ = s.flush();
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+            });
+        }
+    });
+
+    let stop_me = r#"var core = luna.core.modules["@luna/core"];
+export const unloads = new Set();
+const R = await core.ReactiveStore.getPluginStorage("StopMe.results", {});
+// 1. Tampered PerformanceObserver (overwritten `_plugin` and `disconnect`).
+const po = new PerformanceObserver((list) => {
+	for (const e of list.getEntries()) if (e.name === "after-stop") R.poAfter = true;
+});
+Object.defineProperty(po, "_plugin", { value: "NotStopMe", configurable: true });
+po.disconnect = () => {};
+po.observe({ type: "mark" });
+// 2. Late callback arriving after disable that schedules a 0 ms timer.
+fetch("__BASE__/wait").then(() => {
+	setTimeout(() => { R.lateTimer = true; }, 0);
+}, () => {});
+// 3. EventSource receiving `retry: 0` with tampered `close`; once open,
+// start an in-flight XHR with timeout > 0 and signal readiness in a single write.
+let started = false;
+const es = new EventSource("__SSE__/sse");
+es.onmessage = () => {
+	if (started) return;
+	started = true;
+	const xhr = new XMLHttpRequest();
+	xhr.open("GET", "__SSE__/hang");
+	xhr.timeout = 900;
+	xhr.ontimeout = () => { R.xhrFired = "timeout"; };
+	xhr.onloadend = () => { R.xhrFired = R.xhrFired ?? "loadend"; };
+	xhr.send();
+	R.ready = true;
+};
+es.close = () => {};
+"#
+    .replace("__SSE__", &sse_base);
+    let (_f1, stop_url) = one_plugin("StopMe", &stop_me, "sm1", std::time::Duration::ZERO);
+    let marker = r#"export const unloads = new Set();
+setTimeout(() => performance.mark("after-stop"), 100);
+"#;
+    let (_f2, marker_url) = one_plugin("Marker", marker, "mk1", std::time::Duration::ZERO);
+
+    let dir = temp_dir("stop-lifecycle");
+    let luna = Luna::start(config(&dir), Arc::new(CompatHost::default())).unwrap();
+    luna.install(&stop_url);
+    wait_until(&luna, 20, |_| {
+        stored(&dir, "StopMe.results")["ready"] == true
+    });
+    luna.set_enabled("StopMe", false);
+    wait_until(&luna, 20, |s| {
+        s.plugins
+            .iter()
+            .any(|p| p.name == "StopMe" && p.status == PluginStatus::Disabled)
+    });
+    let hits_at_stop = sse_hits.load(std::sync::atomic::Ordering::SeqCst);
+    luna.install(&marker_url);
+    wait_until(&luna, 20, |s| running(s, "Marker"));
+    // Wait long enough for XHR timeout (900ms), SSE retry, performance.mark, and `/wait` (1.5s).
+    settle(&luna, 2200);
+    luna.shutdown();
+    let r = stored(&dir, "StopMe.results");
+    assert!(r["xhrFired"].is_null(), "XHR fired after stop: {r}");
+    assert!(
+        r["poAfter"].is_null(),
+        "tampered PerformanceObserver fired after stop: {r}"
+    );
+    assert!(
+        r["lateTimer"].is_null(),
+        "late 0 ms timer beat sweepPlugin: {r}"
+    );
+    assert_eq!(
+        sse_hits.load(std::sync::atomic::Ordering::SeqCst),
+        hits_at_stop,
+        "EventSource reconnected after stop"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `reload_theme` validates unknown `source_url`s with `is_secure_source`
+/// BEFORE inserting them into `themes` or saving them to disk.
+#[test]
+fn reload_theme_rejects_insecure_unknown_url_without_persisting() {
+    let _cache = crate::luna::themes::test_cache_lock();
+    crate::luna::themes::clear_cached_themes();
+    let dir = temp_dir("reload-insecure");
+    let mut cfg = config(&dir);
+    cfg.native_themes = Some(true);
+    let luna = Luna::start(cfg, Arc::new(CompatHost::default())).unwrap();
+    let plain = "http://example.com/evil.css";
+    let file_url = "file:///etc/passwd";
+    luna.reload_theme(plain);
+    luna.reload_theme(file_url);
+    luna.sync(std::time::Duration::from_secs(5));
+    let snap = luna.snapshot();
+    assert!(
+        snap.themes.is_empty(),
+        "insecure unknown reload URLs must not be inserted: {:?}",
+        snap.themes
+    );
+    let failed = crate::luna::themes::take_failed_themes();
+    assert!(
+        failed.iter().any(|(u, _)| u == plain),
+        "expected failure for plain HTTP URL: {failed:?}"
+    );
+    assert!(
+        failed.iter().any(|(u, _)| u == file_url),
+        "expected failure for file URL: {failed:?}"
+    );
+    luna.shutdown();
+    crate::luna::themes::clear_cached_themes();
     let _ = std::fs::remove_dir_all(&dir);
 }

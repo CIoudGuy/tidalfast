@@ -32,10 +32,21 @@ fn highlight(palette: &Palette) -> Color32 {
     }
 }
 
+fn still_id() -> egui::Id {
+    egui::Id::new("skeleton-still")
+}
+
+/// Keeps the blocks still while TIDAL is out of reach: nothing is on its way,
+/// and the sweep would draw frame after frame for as long as the page is open.
+pub fn hold_still(ctx: &egui::Context, still: bool) {
+    ctx.data_mut(|data| data.insert_temp(still_id(), still));
+}
+
 /// The centre of the highlight band this frame, in screen x, or `None` when
 /// the blocks stay still.
 fn sweep_x(ui: &Ui) -> Option<f32> {
-    if crate::motion::reduced(ui.ctx()) {
+    let still = ui.data(|data| data.get_temp::<bool>(still_id()));
+    if still == Some(true) || crate::motion::reduced(ui.ctx()) {
         return None;
     }
     let screen = ui.ctx().content_rect();

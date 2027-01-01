@@ -338,7 +338,7 @@ fn recommended_row(
     }
     let item = PlayableItem::Track(song.clone().into());
     widgets::track_drag_source(ui, &response, &item, song.image(64));
-    egui::Popup::context_menu(&response)
+    widgets::context_popup(&response)
         .id(ui.make_persistent_id(("recommended-song-menu", index)))
         .frame(widgets::menu_frame(&palette))
         .show(|ui| widgets::item_menu(ui, app, &item, None, None));

@@ -2323,11 +2323,11 @@ fn m4_gate_repair_no_full_rect_occlusion_and_native_claim_fixes() {
         let frame = crate::ui::widgets::menu_frame(&app.palette);
         assert_eq!(frame.fill, egui::Color32::from_rgb(20, 40, 80));
         assert_eq!(
-            crate::ui::now_playing::header_icon_ink(keys::NP_CLOSE),
+            crate::ui::now_playing::header_icon_ink(keys::NP_CLOSE, crate::ui::now_playing::GREY),
             pink_c32
         );
         assert_eq!(
-            crate::ui::now_playing::header_icon_ink(keys::NP_EXPAND),
+            crate::ui::now_playing::header_icon_ink(keys::NP_EXPAND, crate::ui::now_playing::GREY),
             pink_c32
         );
     });

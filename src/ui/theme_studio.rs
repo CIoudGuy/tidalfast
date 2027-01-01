@@ -18,6 +18,7 @@ use egui::{
 
 use crate::app::App;
 use crate::model::Action;
+use crate::native_theme::DRAFT_ID;
 use crate::native_theme::resolve::contrast_ratio;
 use crate::native_theme::schema::{format_hex_color, parse_hex_color};
 use crate::native_theme::{
@@ -33,9 +34,9 @@ use crate::ui::widgets;
 /// `keys::handle` yields `Escape` without double-dismissing panels behind it.
 pub const STUDIO_OPEN_PASS_KEY: &str = "tidalfast-theme-studio-open-pass";
 
-const DRAFT_ID: &str = "user:theme-studio-draft";
 const UNDO_CAP: usize = 50;
 const DRAG_IDLE_MS: u64 = 350;
+const FONT_DEBOUNCE_MS: u64 = 250;
 const MAX_EDITOR_STOPS: usize = 5;
 const QUICK_ANGLES: [f32; 8] = [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0];
 
@@ -185,9 +186,104 @@ enum DrawerCmd {
     Redo,
 }
 
+/// What follows once the save the drawer asked for has worked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterSave {
+    Stay,
+    Close,
+    Export,
+    NewCopy,
+}
+
+/// What is left for the app to do after a save.
+#[derive(Default)]
+pub(crate) struct Saved {
+    /// Another theme was picked meanwhile and stays selected.
+    pub keep_selection: bool,
+    pub export: bool,
+    pub new_copy: bool,
+}
+
+/// Debounced text buffer for the Custom font family input so typing does not
+/// trigger a font-loader thread on every keystroke.
+#[derive(Default)]
+struct FontInputState {
+    buf: String,
+    synced: Option<(u64, bool)>,
+    pending_since: Option<Instant>,
+}
+
+impl FontInputState {
+    fn invalidate(&mut self) {
+        self.synced = None;
+        self.pending_since = None;
+    }
+
+    fn pending_differs_from(&self, draft: &NativeTheme, edit_dark: bool) -> bool {
+        if self.pending_since.is_none() {
+            return false;
+        }
+        let v = if edit_dark {
+            draft.dark.as_ref()
+        } else {
+            draft.light.as_ref()
+        };
+        let Some(v) = v else {
+            return false;
+        };
+        if v.font != Fs::Custom {
+            return false;
+        }
+        let next = (!self.buf.trim().is_empty()).then_some(self.buf.as_str());
+        v.font_family.as_deref() != next
+    }
+
+    fn flush_into_variant(&mut self, v: &mut ThemeVariant, outcome: &mut EditOutcome) {
+        if self.pending_since.take().is_none() {
+            return;
+        }
+        if v.font == Fs::Custom {
+            let next = (!self.buf.trim().is_empty()).then(|| self.buf.clone());
+            if v.font_family != next {
+                v.font_family = next;
+                outcome.continuous_change();
+            }
+        }
+    }
+
+    fn flush_into_draft(
+        &mut self,
+        draft: &mut NativeTheme,
+        edit_dark: bool,
+        outcome: &mut EditOutcome,
+    ) {
+        if self.pending_since.is_none() {
+            return;
+        }
+        let slot = if edit_dark {
+            &mut draft.dark
+        } else {
+            &mut draft.light
+        };
+        if let Some(v) = slot {
+            self.flush_into_variant(v, outcome);
+        } else {
+            self.pending_since = None;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ThemeStudioState {
     open: bool,
+    /// The id of the theme Customize was asked for: a draft made from a
+    /// built-in theme has an id of its own.
+    source_id: String,
+    /// The draft is kept but not shown, until it is touched again.
+    preview_suspended: bool,
+    pending_save: Option<AfterSave>,
+    /// The unsaved-changes bar is up because another theme was picked.
+    keep_selection: bool,
     draft: Option<NativeTheme>,
     initial: Option<NativeTheme>,
     edit_dark: bool,
@@ -213,10 +309,20 @@ pub struct ThemeStudioState {
     stashed_wallpaper: [Option<BackgroundSpec>; 2],
     fresh_variant: [bool; 2],
     revision: u64,
+    /// Cached resolved palette for the Colors tab keyed by `(revision, edit_dark)`.
+    drawn_palette: Option<(u64, bool, Palette)>,
+    /// Cached `initial != draft` result keyed by `revision`.
+    dirty_cache: Option<(u64, bool)>,
+    /// Pre-edit snapshot for the current dirty `revision` so idle frames avoid
+    /// deep-cloning `draft` every frame.
+    frame_snapshot: Option<(u64, NativeTheme)>,
+    /// Debounced Custom font input state.
+    font_input: FontInputState,
 }
 
 impl ThemeStudioState {
     pub fn open(&mut self, mut theme: NativeTheme) {
+        let source_id = theme.id.clone();
         let is_def = theme.id.is_empty() || theme.id == presets::DEFAULT_ID;
         if is_def || theme.builtin || theme.id.starts_with("builtin:") {
             let empty = theme.name.trim().is_empty() || theme.name == "Default";
@@ -245,6 +351,7 @@ impl ThemeStudioState {
         let next_rev = self.revision.wrapping_add(1).max(1);
         *self = Self {
             open: true,
+            source_id,
             initial: Some(theme.clone()),
             draft: Some(theme),
             edit_dark,
@@ -259,8 +366,35 @@ impl ThemeStudioState {
         self.open
     }
 
+    /// One edit of the draft, as a control of the drawer makes it.
+    #[cfg(test)]
+    pub(crate) fn edit_for_test(&mut self, edit: impl FnOnce(&mut NativeTheme)) {
+        let before = self.draft.clone().expect("Theme Studio is open");
+        edit(self.draft.as_mut().expect("Theme Studio is open"));
+        self.record_edit(before, false, Instant::now());
+    }
+
+    /// Whether the unsaved-changes bar is up.
+    #[cfg(test)]
+    pub(crate) fn asks_to_leave(&self) -> bool {
+        self.open && self.confirm_close
+    }
+
     pub fn is_dirty(&self) -> bool {
-        self.open && self.initial.as_ref() != self.draft.as_ref()
+        if !self.open {
+            return false;
+        }
+        if let Some(draft) = self.draft.as_ref()
+            && self.font_input.pending_differs_from(draft, self.edit_dark)
+        {
+            return true;
+        }
+        if let Some((rev, dirty)) = self.dirty_cache
+            && rev == self.revision
+        {
+            return dirty;
+        }
+        self.initial.as_ref() != self.draft.as_ref()
     }
 
     pub fn editing_id(&self) -> Option<&str> {
@@ -269,11 +403,112 @@ impl ThemeStudioState {
             .flatten()
     }
 
+    /// Whether Customize on the theme `id` means this draft.
+    pub(crate) fn is_editing(&self, id: &str) -> bool {
+        self.open
+            && self
+                .draft
+                .as_ref()
+                .is_some_and(|d| d.id == id || (d.id == DRAFT_ID && self.source_id == id))
+    }
+
+    /// Whether `stored` changed since the draft was opened from it.
+    pub(crate) fn is_behind(&self, stored: &NativeTheme) -> bool {
+        self.initial
+            .as_ref()
+            .is_some_and(|i| i.id == stored.id && i != stored)
+    }
+
+    /// Opens `theme` in place of the draft, on the same tab.
+    pub(crate) fn switch_to(&mut self, theme: NativeTheme) {
+        let tab = self.tab;
+        self.open(theme);
+        self.tab = tab;
+    }
+
+    /// Brings up the unsaved-changes bar instead of replacing the draft.
+    pub(crate) fn ask_before_leaving(&mut self) {
+        self.confirm_close = true;
+    }
+
+    /// The same, when another theme has already been selected.
+    pub(crate) fn ask_after_another_pick(&mut self) {
+        self.confirm_close = true;
+        self.keep_selection = true;
+    }
+
+    /// Takes the draft off the screen and keeps it.
+    pub(crate) fn suspend_preview(&mut self) {
+        self.confirm_close = false;
+        self.keep_selection = false;
+        self.bump_revision();
+        self.preview_suspended = true;
+    }
+
+    pub(crate) fn resume_preview(&mut self) {
+        if self.preview_suspended {
+            self.bump_revision();
+        }
+    }
+
+    /// The save the drawer asked for worked: `stored` is what is on disk now.
+    pub(crate) fn saved(&mut self, stored: &NativeTheme) -> Saved {
+        let mut saved = Saved::default();
+        let Some(after) = self.pending_save.take() else {
+            return saved;
+        };
+        match after {
+            AfterSave::Close => {
+                saved.keep_selection = self.keep_selection;
+                self.close();
+                return saved;
+            }
+            AfterSave::NewCopy => {
+                saved.new_copy = true;
+                self.drag_base = None;
+                self.drag_last_edit = None;
+                self.undo.clear();
+                self.redo.clear();
+            }
+            AfterSave::Stay | AfterSave::Export => {
+                saved.export = after == AfterSave::Export;
+                self.flush_drag();
+                // Undo must not turn the draft back into an unsaved one,
+                // which saving again would store a second time.
+                for theme in self.undo.iter_mut().chain(&mut self.redo) {
+                    if theme.id == DRAFT_ID {
+                        theme.id.clone_from(&stored.id);
+                    }
+                }
+            }
+        }
+        self.initial = Some(stored.clone());
+        self.draft = Some(stored.clone());
+        self.confirm_close = false;
+        self.font_input.invalidate();
+        self.bump_revision();
+        saved
+    }
+
+    /// Nothing was written: the draft stays as it is, unsaved.
+    pub(crate) fn save_failed(&mut self) {
+        self.pending_save = None;
+    }
+
+    /// The Editing side follows a theme that is dark or light only.
+    fn sync_edit_side(&mut self) {
+        match self.draft.as_ref().map(|d| d.mode) {
+            Some(ThemeMode::Dark) => self.edit_dark = true,
+            Some(ThemeMode::Light) => self.edit_dark = false,
+            _ => {}
+        }
+    }
+
     /// Returns the dark/light polarity to preview while Theme Studio is open,
     /// falling back to `system_dark` when closed or before an adaptive theme
     /// has adopted the active appearance.
     pub fn preview_dark(&self, system_dark: bool) -> bool {
-        if !self.open || !self.edit_dark_synced {
+        if !self.open || !self.edit_dark_synced || self.preview_suspended {
             return system_dark;
         }
         self.edit_dark
@@ -290,7 +525,9 @@ impl ThemeStudioState {
     }
 
     pub fn preview_theme(&self) -> Option<&NativeTheme> {
-        self.open.then_some(self.draft.as_ref()).flatten()
+        (self.open && !self.preview_suspended)
+            .then_some(self.draft.as_ref())
+            .flatten()
     }
 
     pub fn preview_revision(&self) -> u64 {
@@ -393,8 +630,10 @@ impl ThemeStudioState {
             if base != cur {
                 self.push_redo_capped(cur);
                 self.draft = Some(base);
+                self.sync_edit_side();
                 self.hex_slot = None;
                 self.wallpaper_url_synced_variant = None;
+                self.font_input.invalidate();
                 self.bump_revision();
                 return true;
             }
@@ -404,8 +643,10 @@ impl ThemeStudioState {
         };
         self.push_redo_capped(cur);
         self.draft = Some(prev);
+        self.sync_edit_side();
         self.hex_slot = None;
         self.wallpaper_url_synced_variant = None;
+        self.font_input.invalidate();
         self.bump_revision();
         true
     }
@@ -419,13 +660,20 @@ impl ThemeStudioState {
         if let Some(cur) = self.draft.replace(next) {
             self.push_undo_capped(cur);
         }
+        self.sync_edit_side();
         self.hex_slot = None;
         self.wallpaper_url_synced_variant = None;
+        self.font_input.invalidate();
         self.bump_revision();
         true
     }
 
+    /// The draft or the side shown changed: draw it anew, also after the
+    /// preview was suspended.
     fn bump_revision(&mut self) {
+        self.preview_suspended = false;
+        self.frame_snapshot = None;
+        self.dirty_cache = None;
         self.revision = self.revision.wrapping_add(1).max(1);
     }
 
@@ -564,10 +812,10 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
     app.theme_studio
         .flush_drag_if_idle(pointer_down, pointer_released, now);
 
-    let p = app.palette;
+    let p = super::on_region::beside_page(&app.palette);
     let bg = p.panel;
     if !app.theme_studio.edit_dark_synced {
-        app.theme_studio.edit_dark = p.dark;
+        app.theme_studio.edit_dark = app.palette.dark;
         app.theme_studio.edit_dark_synced = true;
     }
 
@@ -575,10 +823,9 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
     let Some(mut draft) = app.theme_studio.draft.take() else {
         return;
     };
-    let before_frame = draft.clone();
 
     let scr = ctx.content_rect();
-    let titlebar_h = super::titlebar::height(ctx);
+    let titlebar_h = super::right_dock_top(ctx);
     let player_h = super::player_bar::reserved_height(ctx);
     let floating_bar = super::player_bar::page_runs_under(ctx);
     let rect = drawer_rect(scr, titlebar_h, player_h, floating_bar);
@@ -589,12 +836,35 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
     let can_undo = app.theme_studio.can_undo();
     let can_redo = app.theme_studio.can_redo();
     let is_new_draft = draft.id == DRAFT_ID;
-    let dirty_from_initial = app.theme_studio.initial.as_ref() != Some(&draft);
+    let cur_revision = app.theme_studio.revision;
+    let draft_differs_from_initial = if let Some((rev, dirty)) = app.theme_studio.dirty_cache
+        && rev == cur_revision
+    {
+        dirty
+    } else {
+        let dirty = app.theme_studio.initial.as_ref() != Some(&draft);
+        app.theme_studio.dirty_cache = Some((cur_revision, dirty));
+        dirty
+    };
+    let dirty_from_initial = draft_differs_from_initial
+        || app
+            .theme_studio
+            .font_input
+            .pending_differs_from(&draft, app.theme_studio.edit_dark);
     if !dirty_from_initial {
         app.theme_studio.confirm_close = false;
     }
+    let has_initial_snapshot = !draft_differs_from_initial && app.theme_studio.initial.is_some();
+    if !has_initial_snapshot
+        && !app
+            .theme_studio
+            .frame_snapshot
+            .as_ref()
+            .is_some_and(|(r, _)| *r == cur_revision)
+    {
+        app.theme_studio.frame_snapshot = Some((cur_revision, draft.clone()));
+    }
     let picking = app.theme_studio.wallpaper_rx.is_some();
-    let cur_revision = app.theme_studio.revision;
 
     let mut edit_dark = app.theme_studio.edit_dark;
     let mut tab = app.theme_studio.tab;
@@ -609,10 +879,13 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
     let mut wp_url_synced_variant = app.theme_studio.wallpaper_url_synced_variant;
     let mut confirm_close = app.theme_studio.confirm_close;
     let mut code_state = std::mem::take(&mut app.theme_studio.code);
-    let mut stashed_bg = app.theme_studio.stashed_bg.clone();
-    let mut stashed_wp = app.theme_studio.stashed_wallpaper.clone();
+    let mut stashed_bg = std::mem::take(&mut app.theme_studio.stashed_bg);
+    let mut stashed_wp = std::mem::take(&mut app.theme_studio.stashed_wallpaper);
     let mut fresh_variant = app.theme_studio.fresh_variant;
+    let mut drawn_palette = app.theme_studio.drawn_palette;
+    let mut font_input = std::mem::take(&mut app.theme_studio.font_input);
     let mut edit_dark_changed = false;
+    let mut tab_clicked = false;
 
     egui::Area::new(Id::new("tidalfast-theme-studio-drawer"))
         .order(Order::Foreground)
@@ -624,6 +897,7 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
             ui.set_min_size(rect.size());
             ui.set_max_size(rect.size());
             ui.set_clip_rect(rect);
+            theme::apply_colors(ui, &p);
             let native = crate::native_theme::active();
             let mut native_painted_border = false;
             if let Some(nt) = native.as_deref() {
@@ -636,7 +910,7 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
                         RegionKind::Queue,
                         nt,
                     );
-                    native_painted_border = nt.border.is_some();
+                    native_painted_border = nt.edge_of(RegionKind::Queue).is_said();
                 } else {
                     ui.painter().rect_filled(rect, 0.0, bg);
                 }
@@ -644,10 +918,10 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
                 ui.painter().rect_filled(rect, 0.0, bg);
             }
             if !native_painted_border {
+                let own = Stroke::new(1.0, p.hairline());
                 let border_stroke = native
                     .as_deref()
-                    .and_then(crate::native_theme::paint::region_stroke)
-                    .unwrap_or_else(|| Stroke::new(1.0, p.hairline()));
+                    .map_or(own, |nt| nt.edge_of(RegionKind::Queue).stroke(own));
                 ui.painter()
                     .line_segment([rect.left_top(), rect.left_bottom()], border_stroke);
                 if rect.top() > scr.top() {
@@ -748,6 +1022,8 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
                             &mut fresh_variant,
                             &mut swatch,
                             &mut hex_slot,
+                            &mut font_input,
+                            &mut outcome,
                         );
                         if row_changed {
                             outcome.discrete();
@@ -759,6 +1035,8 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
 
                         // 3-tab segmented bar (pure tonal pills, zero underlines)
                         if pill_segmented(ui, "studio-tabs", &p, TABS, &mut tab) {
+                            font_input.flush_into_draft(&mut draft, edit_dark, &mut outcome);
+                            tab_clicked = true;
                             swatch = None;
                             hex_slot = None;
                         }
@@ -805,64 +1083,72 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
                                 };
                                 match tab {
                                     StudioTab::Colors => {
-                                        let v = variant_for_edit_mut(&mut draft, edit_dark);
-                                        let res = draw_colors_tab(
-                                            ui,
-                                            &p,
-                                            &base_pal,
-                                            v,
-                                            edit_dark,
-                                            &mut more_colors_open,
-                                            &mut swatch,
-                                            &mut hex_buf,
-                                            &mut hex_slot,
-                                            &mut hex_copied_until,
-                                            now,
-                                        );
+                                        let res = on_edit_side(&mut draft, edit_dark, |v| {
+                                            draw_colors_tab(
+                                                ui,
+                                                &p,
+                                                &base_pal,
+                                                v,
+                                                edit_dark,
+                                                cur_revision,
+                                                &mut drawn_palette,
+                                                &mut more_colors_open,
+                                                &mut swatch,
+                                                &mut hex_buf,
+                                                &mut hex_slot,
+                                                &mut hex_copied_until,
+                                                now,
+                                            )
+                                        });
                                         outcome.merge(res);
                                     }
                                     StudioTab::Background => {
-                                        let v = variant_for_edit_mut(&mut draft, edit_dark);
-                                        let idx = usize::from(edit_dark);
-                                        if wp_url_synced_variant != Some(edit_dark) {
-                                            wp_url_buf = current_wallpaper_url(&v.background)
-                                                .unwrap_or_default();
-                                            wp_url_err = false;
-                                            wp_url_synced_variant = Some(edit_dark);
-                                        }
-                                        let res = draw_background_tab(
-                                            ui,
-                                            &p,
-                                            &base_pal,
-                                            v,
-                                            &mut stashed_bg[idx],
-                                            &mut stashed_wp[idx],
-                                            &mut swatch,
-                                            &mut hex_buf,
-                                            &mut hex_slot,
-                                            &mut hex_copied_until,
-                                            &mut wp_url_buf,
-                                            &mut wp_url_err,
-                                            picking,
-                                            now,
-                                            &mut cmd,
-                                        );
+                                        let res = on_edit_side(&mut draft, edit_dark, |v| {
+                                            let idx = usize::from(edit_dark);
+                                            if wp_url_synced_variant != Some(edit_dark) {
+                                                wp_url_buf = current_wallpaper_url(&v.background)
+                                                    .unwrap_or_default();
+                                                wp_url_err = false;
+                                                wp_url_synced_variant = Some(edit_dark);
+                                            }
+                                            draw_background_tab(
+                                                ui,
+                                                &p,
+                                                &base_pal,
+                                                v,
+                                                &mut stashed_bg[idx],
+                                                &mut stashed_wp[idx],
+                                                &mut swatch,
+                                                &mut hex_buf,
+                                                &mut hex_slot,
+                                                &mut hex_copied_until,
+                                                &mut wp_url_buf,
+                                                &mut wp_url_err,
+                                                picking,
+                                                now,
+                                                &mut cmd,
+                                            )
+                                        });
                                         outcome.merge(res);
                                     }
                                     StudioTab::Layout => {
-                                        let v = variant_for_edit_mut(&mut draft, edit_dark);
-                                        let res = draw_layout_tab(
-                                            ui,
-                                            &p,
-                                            &base_pal,
-                                            v,
-                                            &mut glass_target,
-                                            &mut swatch,
-                                            &mut hex_buf,
-                                            &mut hex_slot,
-                                            &mut hex_copied_until,
-                                            now,
-                                        );
+                                        let res = on_edit_side(&mut draft, edit_dark, |v| {
+                                            draw_layout_tab(
+                                                ui,
+                                                &p,
+                                                &base_pal,
+                                                v,
+                                                edit_dark,
+                                                cur_revision,
+                                                &mut font_input,
+                                                &mut glass_target,
+                                                &mut swatch,
+                                                &mut hex_buf,
+                                                &mut hex_slot,
+                                                &mut hex_copied_until,
+                                                now,
+                                            )
+                                        });
                                         outcome.merge(res);
                                     }
                                     StudioTab::Code => {
@@ -873,6 +1159,7 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
                                             &mut edit_dark,
                                             cur_revision,
                                             &mut code_state,
+                                            &app.native_themes,
                                         );
                                         if code_changed {
                                             outcome.discrete();
@@ -919,6 +1206,18 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
             });
         });
 
+    if matches!(
+        cmd,
+        DrawerCmd::Save
+            | DrawerCmd::SaveAndClose
+            | DrawerCmd::Export
+            | DrawerCmd::CopyJson
+            | DrawerCmd::Duplicate
+            | DrawerCmd::Close
+    ) {
+        font_input.flush_into_draft(&mut draft, edit_dark, &mut outcome);
+    }
+
     app.theme_studio.edit_dark = edit_dark;
     app.theme_studio.tab = tab;
     app.theme_studio.more_colors_open = more_colors_open;
@@ -931,130 +1230,42 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
     app.theme_studio.wallpaper_url_err = wp_url_err;
     app.theme_studio.wallpaper_url_synced_variant = wp_url_synced_variant;
     app.theme_studio.confirm_close = confirm_close;
+    app.theme_studio.keep_selection &= confirm_close;
     app.theme_studio.code = code_state;
     app.theme_studio.stashed_bg = stashed_bg;
     app.theme_studio.stashed_wallpaper = stashed_wp;
     app.theme_studio.fresh_variant = fresh_variant;
+    app.theme_studio.drawn_palette = drawn_palette;
+    app.theme_studio.font_input = font_input;
     app.theme_studio.draft = Some(draft);
 
     if outcome.changed {
+        let before = app
+            .theme_studio
+            .frame_snapshot
+            .take()
+            .filter(|(r, _)| *r == cur_revision)
+            .map(|(_, snap)| snap)
+            .or_else(|| {
+                has_initial_snapshot
+                    .then(|| app.theme_studio.initial.clone())
+                    .flatten()
+            });
         app.theme_studio.confirm_close = false;
-        app.theme_studio
-            .record_edit(before_frame, outcome.continuous, now);
+        if let Some(before) = before {
+            app.theme_studio
+                .record_edit(before, outcome.continuous, now);
+        } else {
+            app.theme_studio.bump_revision();
+        }
     } else if edit_dark_changed {
         app.theme_studio.bump_revision();
+    } else if tab_clicked {
+        app.theme_studio.resume_preview();
     }
 
-    match cmd {
-        DrawerCmd::PickWallpaper => app.theme_studio.pick_wallpaper(ctx),
-        DrawerCmd::ImportFile => {
-            app.actions.push(Action::ImportNativeThemeFile);
-            ctx.request_repaint();
-            return;
-        }
-        DrawerCmd::Close => {
-            if app.theme_studio.is_dirty() {
-                app.theme_studio.confirm_close = true;
-            } else {
-                app.theme_studio.close();
-                ctx.data_mut(|d| d.remove::<u64>(Id::new(STUDIO_OPEN_PASS_KEY)));
-            }
-            ctx.request_repaint();
-            return;
-        }
-        DrawerCmd::DiscardAndClose => {
-            app.theme_studio.close();
-            ctx.data_mut(|d| d.remove::<u64>(Id::new(STUDIO_OPEN_PASS_KEY)));
-            ctx.request_repaint();
-            return;
-        }
-        DrawerCmd::Undo => {
-            if app.theme_studio.undo() {
-                ctx.request_repaint();
-            }
-            return;
-        }
-        DrawerCmd::Redo => {
-            if app.theme_studio.redo() {
-                ctx.request_repaint();
-            }
-            return;
-        }
-        DrawerCmd::Reset => {
-            if let (Some(before), Some(initial)) = (
-                app.theme_studio.draft.clone(),
-                app.theme_studio.initial.clone(),
-            ) && before != initial
-            {
-                app.theme_studio.draft = Some(initial);
-                app.theme_studio.swatch = None;
-                app.theme_studio.hex_slot = None;
-                app.theme_studio.wallpaper_url_synced_variant = None;
-                app.theme_studio.confirm_close = false;
-                app.theme_studio.record_edit(before, false, now);
-                app.toast("Changes reset (Ctrl+Z to undo)");
-                ctx.request_repaint();
-            }
-            return;
-        }
-        DrawerCmd::CopyJson => {
-            if let Some(theme) = app.theme_studio.draft.as_ref()
-                && let Ok(json) = serde_json::to_string_pretty(theme)
-            {
-                ctx.copy_text(json);
-                app.toast("Theme JSON copied to clipboard");
-                ctx.request_repaint();
-            }
-            return;
-        }
-        DrawerCmd::Duplicate => {
-            if let Some(mut copy) = app.theme_studio.draft.clone() {
-                if !copy.name.ends_with(" Copy") {
-                    copy.name = format!("{} Copy", copy.name.trim());
-                }
-                copy.id = DRAFT_ID.into();
-                copy.builtin = false;
-                assign_id(&mut copy, &app.native_themes);
-                let id = copy.id.clone();
-                app.theme_studio.flush_drag();
-                app.theme_studio.initial = Some(copy.clone());
-                app.theme_studio.draft = Some(copy.clone());
-                app.theme_studio.confirm_close = false;
-                app.theme_studio.undo.clear();
-                app.theme_studio.redo.clear();
-                app.actions.push(Action::SaveNativeTheme(Box::new(copy)));
-                app.actions.push(Action::SetNativeTheme(Some(id)));
-                app.theme_studio.bump_revision();
-                app.toast("Saved as new theme");
-                ctx.request_repaint();
-            }
-            return;
-        }
-        DrawerCmd::Save | DrawerCmd::SaveAndClose | DrawerCmd::Export => {
-            if let Some(mut theme) = app.theme_studio.draft.clone() {
-                assign_id(&mut theme, &app.native_themes);
-                let id = theme.id.clone();
-                app.actions
-                    .push(Action::SaveNativeTheme(Box::new(theme.clone())));
-                app.actions.push(Action::SetNativeTheme(Some(id.clone())));
-                if cmd == DrawerCmd::SaveAndClose {
-                    app.theme_studio.close();
-                    ctx.data_mut(|d| d.remove::<u64>(Id::new(STUDIO_OPEN_PASS_KEY)));
-                } else {
-                    app.theme_studio.flush_drag();
-                    app.theme_studio.initial = Some(theme.clone());
-                    app.theme_studio.draft = Some(theme);
-                    app.theme_studio.confirm_close = false;
-                    app.theme_studio.bump_revision();
-                    if cmd == DrawerCmd::Export {
-                        app.actions.push(Action::ExportNativeTheme(id));
-                    }
-                }
-                ctx.request_repaint();
-            }
-            return;
-        }
-        DrawerCmd::None => {}
+    if run_command(ctx, app, cmd, now) {
+        return;
     }
 
     if outcome.changed || edit_dark_changed || wallpaper_changed {
@@ -1068,6 +1279,118 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
     {
         ctx.request_repaint_after(Duration::from_millis(120));
     }
+    if let Some(since) = app.theme_studio.font_input.pending_since {
+        let wait = Duration::from_millis(FONT_DEBOUNCE_MS)
+            .saturating_sub(now.saturating_duration_since(since));
+        ctx.request_repaint_after(wait.max(Duration::from_millis(16)));
+    }
+}
+
+/// Carries out a drawer button. Returns whether it ended this frame's drawing.
+fn run_command(ctx: &egui::Context, app: &mut App, cmd: DrawerCmd, now: Instant) -> bool {
+    match cmd {
+        DrawerCmd::PickWallpaper => app.theme_studio.pick_wallpaper(ctx),
+        DrawerCmd::ImportFile => {
+            app.actions.push(Action::ImportNativeThemeFile);
+            ctx.request_repaint();
+            return true;
+        }
+        DrawerCmd::Close => {
+            if app.theme_studio.is_dirty() {
+                app.theme_studio.confirm_close = true;
+            } else {
+                app.theme_studio.close();
+                ctx.data_mut(|d| d.remove::<u64>(Id::new(STUDIO_OPEN_PASS_KEY)));
+            }
+            ctx.request_repaint();
+            return true;
+        }
+        DrawerCmd::DiscardAndClose => {
+            app.theme_studio.close();
+            ctx.data_mut(|d| d.remove::<u64>(Id::new(STUDIO_OPEN_PASS_KEY)));
+            ctx.request_repaint();
+            return true;
+        }
+        DrawerCmd::Undo => {
+            if app.theme_studio.undo() {
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        DrawerCmd::Redo => {
+            if app.theme_studio.redo() {
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        DrawerCmd::Reset => {
+            if let (Some(before), Some(initial)) = (
+                app.theme_studio.draft.clone(),
+                app.theme_studio.initial.clone(),
+            ) {
+                let pending_font = app
+                    .theme_studio
+                    .font_input
+                    .pending_differs_from(&before, app.theme_studio.edit_dark);
+                if before != initial || pending_font {
+                    let changed_draft = before != initial;
+                    app.theme_studio.draft = Some(initial);
+                    app.theme_studio.sync_edit_side();
+                    app.theme_studio.swatch = None;
+                    app.theme_studio.hex_slot = None;
+                    app.theme_studio.wallpaper_url_synced_variant = None;
+                    app.theme_studio.font_input.invalidate();
+                    app.theme_studio.confirm_close = false;
+                    if changed_draft {
+                        app.theme_studio.record_edit(before, false, now);
+                    }
+                    app.toast("Changes reset (Ctrl+Z to undo)");
+                    ctx.request_repaint();
+                }
+            }
+            return true;
+        }
+        DrawerCmd::CopyJson => {
+            if let Some(theme) = app.theme_studio.draft.as_ref()
+                && let Ok(json) = serde_json::to_string_pretty(theme)
+            {
+                ctx.copy_text(json);
+                app.toast("Theme JSON copied to clipboard");
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        DrawerCmd::Duplicate => {
+            if let Some(mut copy) = app.theme_studio.draft.clone() {
+                if !copy.name.ends_with(" Copy") {
+                    copy.name = format!("{} Copy", copy.name.trim());
+                }
+                copy.id = DRAFT_ID.into();
+                copy.builtin = false;
+                assign_id(&mut copy, &app.native_themes);
+                app.theme_studio.pending_save = Some(AfterSave::NewCopy);
+                app.actions.push(Action::SaveNativeTheme(Box::new(copy)));
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        DrawerCmd::Save | DrawerCmd::SaveAndClose | DrawerCmd::Export => {
+            if let Some(mut theme) = app.theme_studio.draft.clone() {
+                assign_id(&mut theme, &app.native_themes);
+                // The draft stays unsaved until the write has worked.
+                app.theme_studio.pending_save = Some(match cmd {
+                    DrawerCmd::SaveAndClose => AfterSave::Close,
+                    DrawerCmd::Export => AfterSave::Export,
+                    _ => AfterSave::Stay,
+                });
+                app.actions.push(Action::SaveNativeTheme(Box::new(theme)));
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        DrawerCmd::None => {}
+    }
+    false
 }
 
 fn draw_unsaved_close_bar(ui: &mut Ui, p: &Palette, confirm_close: &mut bool, cmd: &mut DrawerCmd) {
@@ -1250,6 +1573,7 @@ fn draw_sticky_footer(
 
 /// Draws the unified `Editing: [Dark | Light]` + `Auto` toggle + optional
 /// `Copy to/from` companion variant helper. Returns `(draft_changed, edit_dark_changed)`.
+#[allow(clippy::too_many_arguments)]
 fn draw_variant_bar(
     ui: &mut Ui,
     p: &Palette,
@@ -1258,6 +1582,8 @@ fn draw_variant_bar(
     fresh_variant: &mut [bool; 2],
     swatch: &mut Option<Slot>,
     hex_slot: &mut Option<Slot>,
+    font_input: &mut FontInputState,
+    outcome: &mut EditOutcome,
 ) -> (bool, bool) {
     let mut changed = false;
     let mut switched = false;
@@ -1269,15 +1595,11 @@ fn draw_variant_bar(
         let prev_dark = *edit_dark;
         if compact_pair(ui, "edit-side", p, VARIANT_SIDE, edit_dark) {
             switched = *edit_dark != prev_dark;
-            let _ = variant_for_edit_mut(draft, *edit_dark);
-            if draft.mode != ThemeMode::Adaptive {
-                draft.mode = if *edit_dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                };
-                changed = true;
+            if switched {
+                font_input.flush_into_draft(draft, prev_dark, outcome);
+                font_input.invalidate();
             }
+            changed |= switch_edit_side(draft, *edit_dark);
             *swatch = None;
             *hex_slot = None;
         }
@@ -1293,15 +1615,11 @@ fn draw_variant_bar(
                 "Locked to Light mode. Click Auto to support both Dark and Light."
             };
             if toggle_chip(ui, p, "Auto", is_auto, auto_tip).clicked() {
-                draft.mode = if is_auto {
-                    if *edit_dark {
-                        ThemeMode::Dark
-                    } else {
-                        ThemeMode::Light
-                    }
+                if is_auto {
+                    lock_to_side(draft, *edit_dark);
                 } else {
-                    ThemeMode::Adaptive
-                };
+                    draft.mode = ThemeMode::Adaptive;
+                }
                 changed = true;
             }
         });
@@ -1328,9 +1646,11 @@ fn draw_variant_bar(
             "Copy Light to Dark"
         };
         if subtle_action_row(ui, p, lbl, "Clone current variant to companion side").clicked() {
+            font_input.flush_into_draft(draft, *edit_dark, outcome);
             copy_variant_to_companion(draft, *edit_dark);
             *edit_dark = !*edit_dark;
             fresh_variant[usize::from(*edit_dark)] = false;
+            font_input.invalidate();
             *swatch = None;
             *hex_slot = None;
             switched = true;
@@ -1345,6 +1665,7 @@ fn draw_variant_bar(
         if subtle_action_row(ui, p, lbl, "Start this variant from the companion side").clicked() {
             copy_variant_from_companion(draft, *edit_dark);
             fresh_variant[usize::from(*edit_dark)] = false;
+            font_input.invalidate();
             *swatch = None;
             *hex_slot = None;
             changed = true;
@@ -1352,6 +1673,28 @@ fn draw_variant_bar(
     }
 
     (changed, switched)
+}
+
+/// What picking a side in the Editing control does to the theme. Returns
+/// whether that changed it.
+fn switch_edit_side(draft: &mut NativeTheme, edit_dark: bool) -> bool {
+    // An adaptive theme without that side leaves it stock: looking at it
+    // must not add one.
+    if draft.mode == ThemeMode::Adaptive {
+        return false;
+    }
+    lock_to_side(draft, edit_dark);
+    true
+}
+
+/// Makes the theme dark or light only, with that side to show.
+fn lock_to_side(draft: &mut NativeTheme, dark: bool) {
+    let _ = variant_for_edit_mut(draft, dark);
+    draft.mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
 }
 
 fn copy_variant_to_companion(draft: &mut NativeTheme, from_dark: bool) {
@@ -1394,6 +1737,8 @@ fn draw_colors_tab(
     base_pal: &Palette,
     v: &mut ThemeVariant,
     edit_dark: bool,
+    revision: u64,
+    drawn_cache: &mut Option<(u64, bool, Palette)>,
     more_open: &mut bool,
     swatch: &mut Option<Slot>,
     hex_buf: &mut String,
@@ -1406,19 +1751,31 @@ fn draw_colors_tab(
     if code::draw_quick_palettes(ui, p, v, edit_dark) {
         *swatch = None;
         *hex_slot = None;
+        *drawn_cache = None;
         out.discrete();
     }
     ui.add_space(2.0);
 
     let ps = v.palette;
-    let win = ps.window.unwrap_or(base_pal.window);
-    let panel = ps.panel.or(ps.sidebar).unwrap_or(base_pal.panel);
-    let surface = ps.surface.unwrap_or(base_pal.surface);
-    let accent = ps.accent.unwrap_or(base_pal.accent);
-    let text = ps.text.unwrap_or(base_pal.text);
+    // A colour the theme leaves out is shown as the window draws it.
+    let drawn = if let Some((rev, dark, pal)) = *drawn_cache
+        && rev == revision
+        && dark == edit_dark
+    {
+        pal
+    } else {
+        let pal = crate::native_theme::resolve_variant(String::new(), v, edit_dark, 0).palette;
+        *drawn_cache = Some((revision, edit_dark, pal));
+        pal
+    };
+    let win = ps.window.unwrap_or(drawn.window);
+    let panel = ps.panel.or(ps.sidebar).unwrap_or(drawn.panel);
+    let surface = ps.surface.unwrap_or(drawn.surface);
+    let accent = ps.accent.unwrap_or(drawn.accent);
+    let text = ps.text.unwrap_or(drawn.text);
     let border_col = match v.border {
-        Bs::Accent { color: Some(c), .. } => c,
-        _ => ps.hairline.unwrap_or(base_pal.outline),
+        Bs::Accent { color, .. } => color.unwrap_or(drawn.accent),
+        _ => ps.hairline.unwrap_or(drawn.outline),
     };
 
     // Primary 2x3 spacious swatch cards
@@ -1458,10 +1815,10 @@ fn draw_colors_tab(
     // Accent Harmonies bar (4 derived + 4 curated calm accents)
     ui.add_space(2.0);
     theme::text(ui, "Accent harmonies", theme::medium(12.0), p.secondary);
-    let cur_accent = v.palette.accent.unwrap_or(base_pal.accent);
+    let cur_accent = v.palette.accent.unwrap_or(drawn.accent);
     let harmonies = accent_harmonies(cur_accent, base_pal.dark);
     if let Some(picked) = draw_harmony_bar(ui, p, &harmonies, cur_accent) {
-        v.palette.accent = Some(picked);
+        v.recolour_accent(picked);
         if *swatch == Some(Slot::Accent) {
             *hex_buf = format_hex_color(picked);
         }
@@ -1469,9 +1826,9 @@ fn draw_colors_tab(
     }
 
     // Live WCAG contrast badges (Text vs Window, Accent vs Window)
-    let eff_win = v.palette.window.unwrap_or(base_pal.window);
-    let eff_text = v.palette.text.unwrap_or(base_pal.text);
-    let eff_accent = v.palette.accent.unwrap_or(base_pal.accent);
+    let eff_win = v.palette.window.unwrap_or(drawn.window);
+    let eff_text = v.palette.text.unwrap_or(drawn.text);
+    let eff_accent = v.palette.accent.unwrap_or(drawn.accent);
     draw_wcag_strip(ui, p, eff_win, eff_text, eff_accent);
 
     // Collapsible More colors (Secondary, Dim, Overlay)
@@ -1486,9 +1843,9 @@ fn draw_colors_tab(
         *more_open = !*more_open;
     }
     if *more_open {
-        let sec = v.palette.secondary.unwrap_or(base_pal.secondary);
-        let dim = v.palette.dim.unwrap_or(base_pal.dim);
-        let ov = v.palette.overlay.unwrap_or(base_pal.overlay);
+        let sec = v.palette.secondary.unwrap_or(drawn.secondary);
+        let dim = v.palette.dim.unwrap_or(drawn.dim);
+        let ov = v.palette.overlay.unwrap_or(drawn.overlay);
         let max_c = v.palette.playing_max.unwrap_or(theme::YELLOW);
         let los_c = v.palette.playing_lossless.unwrap_or(theme::TEAL);
         let extra_slots = [
@@ -1527,47 +1884,21 @@ fn draw_colors_tab(
 
 fn apply_palette_slot(v: &mut ThemeVariant, slot: Slot, col: Color32) {
     match slot {
-        Slot::Window => {
-            v.palette.window = Some(col);
-            if matches!(v.background, BackgroundSpec::Solid(_)) {
-                v.background = BackgroundSpec::Solid(col);
-            } else if let BackgroundSpec::Layered { base, .. } = &mut v.background {
-                *base = col;
-            }
-        }
-        Slot::Surface => {
-            v.palette.surface = Some(col);
-            v.palette.card = Some(col);
-        }
-        Slot::Accent => v.palette.accent = Some(col),
-        Slot::Text => v.palette.text = Some(col),
-        Slot::Panel => {
-            v.palette.panel = Some(col);
-            v.palette.sidebar = Some(col);
-            v.palette.player_bar = Some(col);
-            for reg in [
-                &mut v.regions.sidebar,
-                &mut v.regions.player_bar,
-                &mut v.regions.topbar,
-                &mut v.regions.queue,
-            ] {
-                if reg.blur_px > 0.0 || reg.opacity < 0.99 || reg.fill.is_some() {
-                    reg.fill = Some(col);
-                }
-            }
-        }
-        Slot::Border => {
-            v.palette.hairline = Some(col);
-            if let Bs::Accent { color, .. } = &mut v.border {
-                *color = Some(col);
-            }
-        }
+        Slot::Window => v.recolour_window(col),
+        Slot::Surface => v.recolour_surfaces(col),
+        Slot::Accent => v.recolour_accent(col),
+        Slot::Text => v.recolour_text(col),
+        Slot::Panel => v.recolour_panels(col),
+        Slot::Border => v.recolour_lines(col),
         Slot::Secondary => v.palette.secondary = Some(col),
         Slot::Dim => v.palette.dim = Some(col),
-        Slot::Overlay => v.palette.overlay = Some(col),
+        Slot::Overlay => v.recolour_menus(col),
         Slot::PlayingMax => v.palette.playing_max = Some(col),
         Slot::PlayingLossless => v.palette.playing_lossless = Some(col),
-        Slot::ScrollbarThumb => v.scrollbar.thumb = Some(col),
+        Slot::ScrollbarThumb => {
+            v.scrollbar.thumb = Some(col);
+            v.scrollbar.thumb_hover = None;
+        }
         Slot::GradStop(_) | Slot::WallpaperTint => {}
     }
 }
@@ -1707,6 +2038,8 @@ fn switch_background_mode(
         *stashed_wp = Some(v.background.clone());
     }
 
+    // A fill of the page's own would lie over what is chosen now.
+    v.palette.main = None;
     v.background = match target_mode {
         0 => BackgroundSpec::Solid(win),
         1 => stashed_bg
@@ -1749,7 +2082,10 @@ fn draw_gradient_editor(
         out.discrete();
     }
 
-    if let Some(grad) = primary_gradient_edit_mut(&mut v.background, win, acc) {
+    // Only a control writes to the theme: showing a background that has no
+    // gradient, or fewer than two stops, leaves it as it is.
+    let mut shown = v.background.clone();
+    if let Some(grad) = primary_gradient_edit_mut(&mut shown, win, acc) {
         match grad {
             GradEditMut::Linear {
                 angle_deg,
@@ -1839,6 +2175,10 @@ fn draw_gradient_editor(
                 }
             }
         }
+    }
+
+    if out.changed {
+        v.background = shown;
     }
 
     // Stars section (toggle + density & opacity sliders)
@@ -1967,7 +2307,8 @@ fn draw_gradient_stops(
         };
 
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            let gap = 8.0;
+            ui.spacing_mut().item_spacing.x = gap;
             let (chip_rect, chip_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
             ui.painter().rect_filled(chip_rect, 6.0, col);
             ui.painter().rect_stroke(
@@ -1989,9 +2330,10 @@ fn draw_gradient_stops(
             }
 
             let mut pct = (pos_val * 100.0).clamp(0.0, 100.0);
-            let remove_w = if stop_count > 2 { 24.0 } else { 0.0 };
+            let remove_w = 22.0;
             let pct_w = 34.0;
-            let track_w = (ui.available_width() - pct_w - remove_w - 12.0).max(60.0);
+            let beside = pct_w + gap + if stop_count > 2 { remove_w + gap } else { 0.0 };
+            let track_w = (ui.available_width() - beside).max(60.0);
             let s_res = slim_slider_track(
                 ui,
                 p,
@@ -2020,7 +2362,7 @@ fn draw_gradient_stops(
             );
 
             if stop_count > 2 {
-                let (x_rect, x_resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                let (x_rect, x_resp) = ui.allocate_exact_size(vec2(remove_w, 22.0), Sense::click());
                 if x_resp.hovered() {
                     ui.painter().rect_filled(x_rect, 5.0, p.surface_hover);
                 }
@@ -2304,6 +2646,9 @@ fn draw_layout_tab(
     p: &Palette,
     base_pal: &Palette,
     v: &mut ThemeVariant,
+    edit_dark: bool,
+    revision: u64,
+    font_input: &mut FontInputState,
     glass_target: &mut GlassTarget,
     swatch: &mut Option<Slot>,
     hex_buf: &mut String,
@@ -2342,7 +2687,8 @@ fn draw_layout_tab(
     }
 
     let mut op = (cur_op.clamp(0.25, 1.0)) * 100.0;
-    let o_lbl = format!("{op:.0}%");
+    // A theme may be clearer than the slider goes: the number is its own.
+    let o_lbl = format!("{:.0}%", cur_op * 100.0);
     let r_o = slim_slider(
         ui,
         p,
@@ -2486,14 +2832,16 @@ fn draw_layout_tab(
 
     theme::text(ui, "Borders", theme::semibold(13.0), p.text);
     let mut b_idx = match v.border {
-        Bs::None => 0u8,
+        // None of these, and "Off" can be pressed.
+        Bs::None if v.has_only_own_lines() => 4u8,
+        Bs::None => 0,
         Bs::Subtle => 1,
         Bs::Crisp => 2,
         Bs::Accent { .. } => 3,
     };
     let bd = [(0, "Off"), (1, "Subtle"), (2, "Crisp"), (3, "Accent")];
     if pill_segmented(ui, "borders", p, &bd, &mut b_idx) {
-        v.border = match b_idx {
+        v.set_border(match b_idx {
             0 => Bs::None,
             1 => Bs::Subtle,
             2 => Bs::Crisp,
@@ -2501,7 +2849,7 @@ fn draw_layout_tab(
                 width: 1.0,
                 color: None,
             },
-        };
+        });
         out.discrete();
     }
     if let Bs::Accent { width, .. } = &mut v.border {
@@ -2593,42 +2941,46 @@ fn draw_layout_tab(
     if pill_segmented(ui, "font-style", p, FONTS, &mut v.font) {
         if v.font != Fs::Custom {
             v.font_family = None;
+            font_input.buf.clear();
+            font_input.invalidate();
         }
         out.discrete();
     }
     if v.font == Fs::Custom {
-        let mut fam = v.font_family.clone().unwrap_or_default();
+        if font_input.pending_since.is_none() && font_input.synced != Some((revision, edit_dark)) {
+            font_input.buf = v.font_family.clone().unwrap_or_default();
+            font_input.synced = Some((revision, edit_dark));
+        }
+        let mut commit_now = false;
         Frame::new()
             .fill(p.surface)
             .stroke(Stroke::new(1.0, p.hairline()))
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(8, 5))
             .show(ui, |ui| {
-                let ed = egui::TextEdit::singleline(&mut fam)
+                let ed = egui::TextEdit::singleline(&mut font_input.buf)
                     .hint_text("Local font name (e.g. Inter, Segoe UI)")
                     .font(theme::regular(12.0))
                     .frame(Frame::NONE)
                     .desired_width(ui.available_width());
-                if ui.add(ed).changed() {
-                    v.font_family = if fam.trim().is_empty() {
-                        None
-                    } else {
-                        Some(fam.clone())
-                    };
-                    out.continuous_change();
+                let resp = ui.add(ed);
+                if resp.changed() {
+                    font_input.pending_since = Some(now);
+                }
+                if resp.lost_focus() && font_input.pending_since.is_some() {
+                    commit_now = true;
                 }
             });
-        if let Some(name) = v.font_family.as_deref().filter(|s| !s.trim().is_empty()) {
-            let cache_id = Id::new("ts-font-local-check");
-            let found = match ui.ctx().data(|d| d.get_temp::<(String, bool)>(cache_id)) {
-                Some((cached, hit)) if cached == name => hit,
-                _ => {
-                    let hit = crate::native_theme::schema::find_local_font_file(name).is_some();
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(cache_id, (name.to_owned(), hit)));
-                    hit
-                }
-            };
+        let debounce_elapsed = font_input.pending_since.is_some_and(|t| {
+            now.saturating_duration_since(t) >= Duration::from_millis(FONT_DEBOUNCE_MS)
+        });
+        if commit_now || debounce_elapsed {
+            font_input.flush_into_variant(v, &mut out);
+        }
+        if font_input.pending_since.is_none()
+            && let Some(name) = v.font_family.as_deref().filter(|s| !s.trim().is_empty())
+            && let Some(found) = super::plugin_dom::list_installed(name, &v.web_fonts)
+        {
             let (msg, col) = if found {
                 ("Installed on this PC", p.secondary)
             } else {
@@ -2698,6 +3050,10 @@ fn for_each_glass_target(
     target: GlassTarget,
     mut f: impl FnMut(&mut RegionGlassSpec),
 ) {
+    // Dialogs follow the menus once those are edited.
+    if matches!(target, GlassTarget::AllChrome | GlassTarget::Menus) {
+        v.regions.dialog = None;
+    }
     match target {
         GlassTarget::AllChrome => {
             for reg in [
@@ -3532,11 +3888,18 @@ fn draw_inline_color_editor(
                 });
             });
 
+            // The picker holds no see-through colours: handed one, it calls it
+            // changed just by showing it.
+            let [r, g, b, _] = col.to_srgba_unmultiplied();
+            let solid = Color32::from_rgb(r, g, b);
+            let mut picked = solid;
             if egui::color_picker::color_picker_color32(
                 ui,
-                &mut col,
+                &mut picked,
                 egui::color_picker::Alpha::Opaque,
-            ) {
+            ) && picked != solid
+            {
+                col = picked;
                 *hex_buf = format_hex_color(col);
                 out = Some((col, true));
             }
@@ -3900,6 +4263,8 @@ fn compact_pair<T: Copy + PartialEq>(
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
+            // As high as the buttons, so a label beside it lines up.
+            ui.spacing_mut().interact_size.y = 22.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (i, &(opt, title)) in opts.iter().enumerate() {
@@ -4196,6 +4561,34 @@ fn variant_for_edit_mut(draft: &mut NativeTheme, edit_dark: bool) -> &mut ThemeV
     slot.get_or_insert_with(|| default_variant(edit_dark))
 }
 
+/// Runs a tab of the drawer on the side being edited. A side the theme does
+/// not have is shown as it looks on screen and stored once a control changes
+/// it.
+fn on_edit_side(
+    draft: &mut NativeTheme,
+    edit_dark: bool,
+    tab: impl FnOnce(&mut ThemeVariant) -> EditOutcome,
+) -> EditOutcome {
+    let adaptive = draft.mode == ThemeMode::Adaptive;
+    let (slot, other) = if edit_dark {
+        (&mut draft.dark, &draft.light)
+    } else {
+        (&mut draft.light, &draft.dark)
+    };
+    if let Some(variant) = slot {
+        return tab(variant);
+    }
+    // A dark or light only theme shows its other side here; an adaptive one
+    // leaves this side stock.
+    let shown = other.clone().filter(|_| !adaptive);
+    let mut variant = shown.unwrap_or_else(|| default_variant(edit_dark));
+    let outcome = tab(&mut variant);
+    if outcome.changed {
+        *slot = Some(variant);
+    }
+    outcome
+}
+
 fn default_variant(dark: bool) -> ThemeVariant {
     let base = if dark {
         Palette::dark()
@@ -4221,7 +4614,9 @@ fn default_variant(dark: bool) -> ThemeVariant {
 
 fn assign_id(theme: &mut NativeTheme, store: &NativeThemeStore) {
     theme.builtin = false;
-    if theme.id != DRAFT_ID && (theme.id.starts_with("user:") || theme.id.starts_with("luna:")) {
+    if crate::native_theme::store::canonicalize_id(&theme.id).is_some_and(|id| id != DRAFT_ID)
+        && (theme.id.starts_with("user:") || theme.id.starts_with("luna:"))
+    {
         return;
     }
     let s: String = theme
@@ -4238,9 +4633,13 @@ fn assign_id(theme: &mut NativeTheme, store: &NativeThemeStore) {
             s.to_ascii_lowercase()
         }
     );
-    let mut cand = base.clone();
+    let mut cand = if base == DRAFT_ID {
+        format!("{base}-2")
+    } else {
+        base.clone()
+    };
     for n in 2..1000u32 {
-        if store.find(&cand).is_none() {
+        if cand != DRAFT_ID && store.find(&cand).is_none() {
             break;
         }
         cand = format!("{base}-{n}");
@@ -4248,8 +4647,11 @@ fn assign_id(theme: &mut NativeTheme, store: &NativeThemeStore) {
     theme.id = cand;
 }
 
+/// How wide the panel is where the window has the room.
+pub(crate) const PANEL_WIDTH: f32 = 388.0;
+
 fn drawer_width(viewport_w: f32) -> f32 {
-    388.0_f32.min((viewport_w - 24.0).max(280.0))
+    PANEL_WIDTH.min((viewport_w - 24.0).max(280.0))
 }
 
 /// Computes the right-side docked editor rect, offset below the custom
@@ -4454,6 +4856,24 @@ mod tests {
         assert_eq!(v.background, custom_wp);
     }
 
+    /// A page with a fill of its own hid the gradient or picture picked for
+    /// what lies under it.
+    #[test]
+    fn a_chosen_background_shows_on_a_page_with_a_fill() {
+        let black = Color32::BLACK;
+        for mode in [1, 2] {
+            let mut v = default_variant(true);
+            v.palette.main = Some(black);
+            let (mut bg, mut wp) = (None, None);
+            switch_background_mode(&mut v, mode, black, Color32::RED, &mut bg, &mut wp);
+            if let BackgroundSpec::Wallpaper { source, .. } = &mut v.background {
+                *source = WallpaperSource::Url("https://example.com/bg.webp".into());
+            }
+            let shown = crate::native_theme::resolve_variant("t".into(), &v, true, 1);
+            assert_eq!(shown.main_fill.a(), 0, "{mode}");
+        }
+    }
+
     #[test]
     fn wcag_contrast_helper_grades_aaa_aa_and_low_correctly() {
         let (r_aaa, g_aaa) = wcag_grade(Color32::WHITE, Color32::BLACK);
@@ -4487,6 +4907,7 @@ mod tests {
             brightness: 1.0,
         };
         v.regions.cards = RegionGlassSpec::default();
+        v.regions.dialog = Some(v.regions.sidebar);
 
         // Editing PlayerBar alone must NOT alter Sidebar or Cards.
         apply_glass_preset(&mut v, &base, GlassTarget::PlayerBar, GlassPreset::Frosted);
@@ -4495,6 +4916,7 @@ mod tests {
         assert_eq!(v.regions.sidebar.blur_px, 20.0);
         assert_eq!(v.regions.sidebar.opacity, 0.60);
         assert_eq!(v.regions.cards.blur_px, 0.0);
+        assert!(v.regions.dialog.is_some());
 
         // Editing Cards alone must NOT alter PlayerBar or Sidebar.
         apply_glass_blur(&mut v, &base, GlassTarget::Cards, 10.0);
@@ -4507,7 +4929,18 @@ mod tests {
         assert_eq!(v.regions.sidebar.blur_px, 8.0);
         assert_eq!(v.regions.player_bar.blur_px, 8.0);
         assert_eq!(v.regions.menu.blur_px, 8.0);
+        assert!(v.regions.dialog.is_none(), "dialogs follow the menus");
         assert_eq!(v.regions.cards.blur_px, 10.0);
+    }
+
+    #[test]
+    fn the_overlay_colour_reaches_a_menu_with_a_fill_of_its_own() {
+        let mut v = default_variant(true);
+        v.regions.menu.fill = Some(crate::theme::Palette::TIDAL_MENU);
+        let col = Color32::from_rgb(0x20, 0x30, 0x50);
+        apply_palette_slot(&mut v, Slot::Overlay, col);
+        let r = crate::native_theme::resolve::resolve_variant("t".into(), &v, true, 1);
+        assert_eq!(r.region(RegionKind::Menu).fill, col);
     }
 
     #[test]
@@ -4579,6 +5012,53 @@ mod tests {
     }
 
     #[test]
+    fn a_label_lines_up_with_the_switch_beside_it() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+                egui::Shape::Text(t) => {
+                    let middle = t.pos.y + t.galley.rect.center().y;
+                    out.push((t.galley.text().to_string(), middle));
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let p = Palette::dark();
+        theme::apply(&ctx, &p);
+        let mut draft = sample_dark_theme();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut dark = true;
+            let (mut fresh, mut a, mut b) = ([false; 2], None, None);
+            let mut font_input = FontInputState::default();
+            let mut outcome = EditOutcome::default();
+            draw_variant_bar(
+                ui,
+                &p,
+                &mut draft,
+                &mut dark,
+                &mut fresh,
+                &mut a,
+                &mut b,
+                &mut font_input,
+                &mut outcome,
+            );
+        });
+        output.textures_delta.clear();
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, &mut found);
+        }
+        let middle = |label: &str| {
+            let text = found.iter().find(|(text, _)| text == label);
+            text.unwrap_or_else(|| panic!("no {label} in {found:?}")).1
+        };
+        let off = (middle("Editing") - middle("Dark")).abs();
+        assert!(off <= 1.0, "the label is {off} points off");
+    }
+
+    #[test]
     fn dirty_state_and_editing_id_track_unsaved_edits() {
         let mut st = ThemeStudioState::default();
         assert!(!st.is_dirty());
@@ -4599,5 +5079,833 @@ mod tests {
         st.close();
         assert!(!st.is_dirty());
         assert_eq!(st.editing_id(), None);
+    }
+
+    fn studio_app(name: &str) -> App {
+        let root = crate::paths::unique_test_dir(&format!("{name}-test"));
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.reveal_theme_changes = false;
+        app
+    }
+
+    fn apply_queued(app: &mut App, ctx: &egui::Context) {
+        while !app.actions.is_empty() {
+            for action in std::mem::take(&mut app.actions) {
+                app.apply(action, ctx);
+            }
+        }
+    }
+
+    fn press(app: &mut App, ctx: &egui::Context, cmd: DrawerCmd) {
+        run_command(ctx, app, cmd, Instant::now());
+        apply_queued(app, ctx);
+    }
+
+    fn set_accent(app: &mut App, red: u8) {
+        app.theme_studio.edit_for_test(|draft| {
+            draft.dark.as_mut().unwrap().palette.accent = Some(Color32::from_rgb(red, 1, 2));
+        });
+    }
+
+    fn accent_of(theme: Option<&NativeTheme>) -> Option<u8> {
+        Some(theme?.dark.as_ref()?.palette.accent?.r())
+    }
+
+    #[test]
+    fn undo_redo_and_reset_keep_the_editing_side_on_the_mode() {
+        let mut app = studio_app("studio-edit-side");
+        let ctx = egui::Context::default();
+        app.theme_studio.open(sample_dark_theme());
+        let st = &mut app.theme_studio;
+        let before = st.draft.clone().unwrap();
+        let draft = st.draft.as_mut().unwrap();
+        draft.mode = ThemeMode::Light;
+        draft.light = Some(default_variant(false));
+        st.edit_dark = false;
+        st.record_edit(before, false, Instant::now());
+
+        assert!(st.undo());
+        assert!(st.edit_dark, "undo went back to a dark theme");
+        assert!(st.redo());
+        assert!(!st.edit_dark, "redo went to the light theme again");
+
+        press(&mut app, &ctx, DrawerCmd::Reset);
+        assert!(
+            app.theme_studio.edit_dark,
+            "reset went back to a dark theme"
+        );
+    }
+
+    #[test]
+    fn looking_at_a_missing_side_leaves_the_theme_alone() {
+        let mut app = studio_app("studio-missing-side");
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut adaptive = sample_dark_theme();
+        adaptive.mode = ThemeMode::Adaptive;
+        for tab in [StudioTab::Colors, StudioTab::Background, StudioTab::Layout] {
+            app.theme_studio.open(adaptive.clone());
+            app.theme_studio.tab = tab;
+            app.theme_studio.edit_dark = false;
+            app.theme_studio.edit_dark_synced = true;
+            ctx.run_ui(egui::RawInput::default(), |ui| draw(ui.ctx(), &mut app))
+                .textures_delta
+                .clear();
+            assert_eq!(app.theme_studio.draft.as_ref(), Some(&adaptive), "{tab:?}");
+        }
+        let mut draft = adaptive.clone();
+        assert!(!switch_edit_side(&mut draft, false));
+        assert_eq!(draft, adaptive, "picking Light to look");
+        let out = on_edit_side(&mut draft, false, |v| {
+            v.palette.accent = Some(Color32::RED);
+            let mut out = EditOutcome::default();
+            out.discrete();
+            out
+        });
+        assert!(out.changed);
+        assert_eq!(
+            draft.light.and_then(|v| v.palette.accent),
+            Some(Color32::RED)
+        );
+
+        // A light-only theme without a light side is on screen with its dark
+        // one, and that is what the tabs show.
+        let mut draft = sample_dark_theme();
+        draft.mode = ThemeMode::Light;
+        let before = draft.clone();
+        on_edit_side(&mut draft, false, |v| {
+            assert_eq!(Some(&*v), before.dark.as_ref());
+            EditOutcome::default()
+        });
+        assert_eq!(draft, before);
+        lock_to_side(&mut draft, false);
+        assert!(draft.light.is_some());
+        crate::native_theme::clear();
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_draft_and_the_selection() {
+        let mut app = studio_app("studio-failed-save");
+        let ctx = egui::Context::default();
+        // A file where the themes folder should be: nothing can be written.
+        let dir = app.dirs.native_themes_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(&dir, b"x").unwrap();
+        app.native_themes = NativeThemeStore::load(dir);
+
+        app.theme_studio.open(sample_dark_theme());
+        set_accent(&mut app, 9);
+        for cmd in [
+            DrawerCmd::Save,
+            DrawerCmd::SaveAndClose,
+            DrawerCmd::Duplicate,
+        ] {
+            press(&mut app, &ctx, cmd);
+            assert!(app.theme_studio.is_open());
+            assert!(app.theme_studio.is_dirty());
+            assert_eq!(app.theme_studio.editing_id(), Some("user:sample"));
+            assert!(app.theme_studio.can_undo());
+            assert_eq!(app.settings.native_theme, None);
+        }
+        crate::native_theme::clear();
+    }
+
+    #[test]
+    fn a_save_selects_the_id_the_theme_is_stored_under() {
+        let mut app = studio_app("studio-stored-id");
+        let ctx = egui::Context::default();
+        app.theme_studio.open(sample_dark_theme());
+        app.theme_studio
+            .edit_for_test(|draft| draft.id = "user:Midnight".into());
+        press(&mut app, &ctx, DrawerCmd::Save);
+        assert_eq!(app.settings.native_theme.as_deref(), Some("user:midnight"));
+        assert_eq!(app.theme_studio.editing_id(), Some("user:midnight"));
+        assert!(!app.theme_studio.is_dirty());
+
+        press(&mut app, &ctx, DrawerCmd::SaveAndClose);
+        assert!(!app.theme_studio.is_open());
+        crate::native_theme::clear();
+    }
+
+    #[test]
+    fn undo_after_a_first_save_still_saves_into_that_theme() {
+        let mut app = studio_app("studio-undo-after-save");
+        let ctx = egui::Context::default();
+        app.theme_studio
+            .open(presets::by_id(presets::DEFAULT_ID).cloned().unwrap());
+        app.theme_studio.edit_for_test(|draft| {
+            variant_for_edit_mut(draft, true).palette.accent = Some(Color32::from_rgb(1, 1, 2));
+        });
+        set_accent(&mut app, 2);
+        press(&mut app, &ctx, DrawerCmd::Save);
+        assert!(app.theme_studio.undo());
+        press(&mut app, &ctx, DrawerCmd::Save);
+        assert_eq!(app.native_themes.all_custom().len(), 1);
+        assert_eq!(accent_of(app.native_themes.all_custom().first()), Some(1));
+        assert!(app.theme_studio.redo());
+        press(&mut app, &ctx, DrawerCmd::Save);
+        assert_eq!(app.native_themes.all_custom().len(), 1);
+        assert_eq!(accent_of(app.native_themes.all_custom().first()), Some(2));
+        crate::native_theme::clear();
+    }
+
+    #[test]
+    fn save_and_close_after_picking_another_theme_keeps_the_pick() {
+        let mut app = studio_app("studio-save-after-pick");
+        let ctx = egui::Context::default();
+        app.theme_studio.open(sample_dark_theme());
+        set_accent(&mut app, 7);
+        app.apply(Action::SetNativeTheme(Some("builtin:nord".into())), &ctx);
+        assert!(app.theme_studio.asks_to_leave());
+        press(&mut app, &ctx, DrawerCmd::SaveAndClose);
+        assert!(!app.theme_studio.is_open());
+        assert_eq!(app.settings.native_theme.as_deref(), Some("builtin:nord"));
+        assert_eq!(accent_of(app.native_themes.find("user:sample")), Some(7));
+        crate::native_theme::clear();
+    }
+
+    /// The shapes of one tab of the drawer, drawn until it has settled.
+    fn drawn(mut tab: impl FnMut(&mut Ui)) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::apply(&ctx, &Palette::dark());
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 1600.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, &mut tab);
+            output.textures_delta.clear();
+            shapes = output.shapes;
+        }
+        shapes
+    }
+
+    fn words(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A theme with lines round single parts only, like one over the player
+    /// bar, showed "Off" as chosen, and pressing it left the lines.
+    #[test]
+    fn borders_off_takes_a_themes_own_lines_away() {
+        use crate::native_theme::boxes::BoxSpec;
+        use crate::native_theme::resolve::RegionKind;
+        use crate::native_theme::schema::{EdgeSpec, EdgesSpec};
+        let line = Some(EdgeSpec {
+            width: 1.0,
+            color: Color32::WHITE,
+            sides: 15,
+        });
+        let own_lines = || {
+            let mut v = default_variant(true);
+            v.border = Bs::None;
+            v.edges = Some(EdgesSpec {
+                player_bar: line,
+                ..EdgesSpec::default()
+            });
+            v.boxes.search = Some(BoxSpec {
+                border: line,
+                ..BoxSpec::default()
+            });
+            v
+        };
+        let lines = |v: &ThemeVariant| {
+            let theme = crate::native_theme::resolve::resolve_variant("t".into(), v, true, 1);
+            let bar = theme.border_of(RegionKind::PlayerBar);
+            let search = theme.boxes.search.and_then(|b| b.border);
+            [bar.is_some(), search.is_some()]
+        };
+        let p = Palette::dark();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let pick = |v: &mut ThemeVariant, name: &str| {
+            let (mut target, mut hex) = (GlassTarget::default(), String::new());
+            let (mut swatch, mut slot, mut copied) = (None, None, None);
+            let mut font_input = FontInputState::default();
+            let mut draw = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 1600.0))),
+                    events,
+                    ..egui::RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    draw_layout_tab(
+                        ui,
+                        &p,
+                        &p,
+                        v,
+                        true,
+                        1,
+                        &mut font_input,
+                        &mut target,
+                        &mut swatch,
+                        &mut hex,
+                        &mut slot,
+                        &mut copied,
+                        Instant::now(),
+                    );
+                });
+                output.textures_delta.clear();
+                output.shapes
+            };
+            let at = |shapes: &[egui::epaint::ClippedShape], text: &str, below: f32| {
+                shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text && t.pos.y > below => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+            };
+            draw(vec![]);
+            let shapes = draw(vec![]);
+            let title = at(&shapes, "Borders", 0.0).expect("Borders").y;
+            let pos = at(&shapes, name, title).expect(name);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(vec![egui::Event::PointerMoved(pos)]);
+            draw(vec![button(true)]);
+            draw(vec![button(false)]);
+        };
+        let mut v = own_lines();
+        assert_eq!(lines(&v), [true, true]);
+        pick(&mut v, "Off");
+        assert_eq!(lines(&v), [false, false]);
+
+        // Nor do they come back with "Off" after another choice.
+        let mut v = own_lines();
+        pick(&mut v, "Subtle");
+        assert_eq!(v.border, Bs::Subtle);
+        pick(&mut v, "Off");
+        assert_eq!((v.border, lines(&v)), (Bs::None, [false, false]));
+    }
+
+    #[test]
+    fn looking_at_a_background_leaves_it_as_it_is() {
+        let p = Palette::dark();
+        for background in [
+            BackgroundSpec::Layered {
+                base: Color32::BLACK,
+                layers: default_star_layers(true).to_vec(),
+            },
+            BackgroundSpec::LinearGradient {
+                angle_deg: 0.0,
+                stops: vec![(0.0, Color32::RED)],
+                oklab: false,
+            },
+            BackgroundSpec::RadialGradient {
+                center: [0.5; 2],
+                radius: 1.0,
+                stops: Vec::new(),
+            },
+        ] {
+            let mut v = ThemeVariant {
+                background: background.clone(),
+                ..ThemeVariant::default()
+            };
+            let (mut bg, mut wp, mut swatch, mut slot) = (None, None, None, None);
+            let (mut hex, mut url, mut copied) = (String::new(), String::new(), None);
+            let (mut bad_url, mut cmd) = (false, DrawerCmd::None);
+            drawn(|ui| {
+                draw_background_tab(
+                    ui,
+                    &p,
+                    &p,
+                    &mut v,
+                    &mut bg,
+                    &mut wp,
+                    &mut swatch,
+                    &mut hex,
+                    &mut slot,
+                    &mut copied,
+                    &mut url,
+                    &mut bad_url,
+                    false,
+                    Instant::now(),
+                    &mut cmd,
+                );
+            });
+            assert_eq!(v.background, background);
+        }
+    }
+
+    /// Each row of a gradient's stops was two points wider than the tab, and
+    /// widened what came after it.
+    #[test]
+    fn a_gradients_stops_keep_to_the_tabs_width() {
+        let p = Palette::dark();
+        for count in 2..=MAX_EDITOR_STOPS {
+            let part = |i: usize| i as f32 / (count - 1) as f32;
+            let mut v = ThemeVariant {
+                background: BackgroundSpec::LinearGradient {
+                    angle_deg: 0.0,
+                    stops: (0..count).map(|i| (part(i), Color32::RED)).collect(),
+                    oklab: false,
+                },
+                ..ThemeVariant::default()
+            };
+            let (mut bg, mut wp, mut swatch, mut slot) = (None, None, None, None);
+            let (mut hex, mut url, mut copied) = (String::new(), String::new(), None);
+            let (mut bad_url, mut cmd) = (false, DrawerCmd::None);
+            let mut over = 0.0;
+            drawn(|ui| {
+                let room = ui.available_width();
+                draw_background_tab(
+                    ui,
+                    &p,
+                    &p,
+                    &mut v,
+                    &mut bg,
+                    &mut wp,
+                    &mut swatch,
+                    &mut hex,
+                    &mut slot,
+                    &mut copied,
+                    &mut url,
+                    &mut bad_url,
+                    false,
+                    Instant::now(),
+                    &mut cmd,
+                );
+                over = ui.min_rect().width() - room;
+            });
+            assert!(over < 0.5, "{count} stops: {over}");
+        }
+    }
+
+    #[test]
+    fn opening_a_picker_on_a_see_through_colour_picks_nothing() {
+        let p = Palette::dark();
+        for colour in [
+            Color32::TRANSPARENT,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+            Color32::from_rgba_unmultiplied(10, 200, 30, 128),
+        ] {
+            let (mut swatch, mut slot) = (Some(Slot::Border), None);
+            let (mut hex, mut copied, mut picked) = (String::new(), None, None);
+            drawn(|ui| {
+                let got = draw_inline_color_editor(
+                    ui,
+                    &p,
+                    Slot::Border,
+                    colour,
+                    &mut swatch,
+                    &mut hex,
+                    &mut slot,
+                    &mut copied,
+                    Instant::now(),
+                );
+                picked = picked.or(got);
+            });
+            assert_eq!(picked, None, "{colour:?}");
+        }
+    }
+
+    /// The colour written under the swatch `name` of the Colors tab.
+    fn swatch_of(v: &mut ThemeVariant, name: &str) -> String {
+        let p = Palette::dark();
+        let (mut more, mut swatch, mut slot) = (false, None, None);
+        let (mut hex, mut copied) = (String::new(), None);
+        let mut drawn_cache = None;
+        let found = words(&drawn(|ui| {
+            draw_colors_tab(
+                ui,
+                &p,
+                &p,
+                v,
+                true,
+                1,
+                &mut drawn_cache,
+                &mut more,
+                &mut swatch,
+                &mut hex,
+                &mut slot,
+                &mut copied,
+                Instant::now(),
+            );
+        }));
+        let at = found.iter().position(|w| w == name).expect(name);
+        found[at + 1].clone()
+    }
+
+    #[test]
+    fn a_swatch_shows_the_colour_the_theme_draws() {
+        let mut v = ThemeVariant {
+            border: Bs::Accent {
+                width: 1.0,
+                color: None,
+            },
+            palette: crate::native_theme::PaletteSpec {
+                window: Some(Color32::from_rgb(0x2E, 0x1A, 0x47)),
+                accent: Some(Color32::from_rgb(200, 10, 90)),
+                hairline: Some(Color32::from_rgb(1, 2, 3)),
+                ..Default::default()
+            },
+            background: BackgroundSpec::Solid(Color32::from_rgb(0x2E, 0x1A, 0x47)),
+            ..ThemeVariant::default()
+        };
+        let theme = crate::native_theme::resolve_variant("t".into(), &v, true, 1);
+        let line = theme.border.expect("a border").color;
+        assert_eq!(swatch_of(&mut v, "Border"), format_hex_color(line));
+        for (name, colour) in [
+            ("Panel", theme.palette.panel),
+            ("Surface", theme.palette.surface),
+        ] {
+            assert_eq!(swatch_of(&mut v, name), format_hex_color(colour), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_opacity_readout_is_the_regions_own() {
+        let p = Palette::dark();
+        let mut v = ThemeVariant::default();
+        v.regions.sidebar.opacity = 0.1;
+        let (mut target, mut swatch, mut slot) = (GlassTarget::Sidebar, None, None);
+        let (mut hex, mut copied) = (String::new(), None);
+        let mut font_input = FontInputState::default();
+        let found = words(&drawn(|ui| {
+            draw_layout_tab(
+                ui,
+                &p,
+                &p,
+                &mut v,
+                true,
+                1,
+                &mut font_input,
+                &mut target,
+                &mut swatch,
+                &mut hex,
+                &mut slot,
+                &mut copied,
+                Instant::now(),
+            );
+        }));
+        assert!(found.iter().any(|w| w == "10%"), "{found:?}");
+    }
+
+    #[test]
+    fn assign_id_remaps_uncanonicalized_draft_id() {
+        let store = NativeThemeStore::default();
+        for bad_id in [
+            DRAFT_ID,
+            "user:Theme Studio Draft",
+            "user:theme_studio_draft",
+        ] {
+            let mut theme = NativeTheme {
+                id: bad_id.into(),
+                name: "Theme Studio Draft".into(),
+                ..NativeTheme::default()
+            };
+            assign_id(&mut theme, &store);
+            assert_ne!(
+                crate::native_theme::store::canonicalize_id(&theme.id).as_deref(),
+                Some(DRAFT_ID),
+                "assign_id must remap {bad_id:?}, got {:?}",
+                theme.id
+            );
+        }
+    }
+
+    #[test]
+    fn colors_tab_caches_drawn_palette_by_revision_and_polarity() {
+        let p = Palette::dark();
+        let mut v = default_variant(true);
+        let (mut more, mut swatch, mut slot) = (false, None, None);
+        let (mut hex, mut copied) = (String::new(), None);
+        let mut drawn_cache = None;
+
+        // First render populates cache for `(rev=1, dark=true)`.
+        let _ = drawn(|ui| {
+            draw_colors_tab(
+                ui,
+                &p,
+                &p,
+                &mut v,
+                true,
+                1,
+                &mut drawn_cache,
+                &mut more,
+                &mut swatch,
+                &mut hex,
+                &mut slot,
+                &mut copied,
+                Instant::now(),
+            );
+        });
+        let (rev, dark, cached_pal) = drawn_cache.expect("cache populated");
+        assert_eq!((rev, dark), (1, true));
+
+        // Put a sentinel palette at `(rev=1, dark=true)` and verify idle render reuses it
+        // without re-running `resolve_variant`.
+        let sentinel = Palette {
+            accent: Color32::from_rgb(1, 2, 3),
+            ..cached_pal
+        };
+        drawn_cache = Some((1, true, sentinel));
+        let _ = drawn(|ui| {
+            draw_colors_tab(
+                ui,
+                &p,
+                &p,
+                &mut v,
+                true,
+                1,
+                &mut drawn_cache,
+                &mut more,
+                &mut swatch,
+                &mut hex,
+                &mut slot,
+                &mut copied,
+                Instant::now(),
+            );
+        });
+        assert_eq!(drawn_cache.unwrap().2.accent, Color32::from_rgb(1, 2, 3));
+
+        // Changing revision invalidates the cache and recomputes.
+        let _ = drawn(|ui| {
+            draw_colors_tab(
+                ui,
+                &p,
+                &p,
+                &mut v,
+                true,
+                2,
+                &mut drawn_cache,
+                &mut more,
+                &mut swatch,
+                &mut hex,
+                &mut slot,
+                &mut copied,
+                Instant::now(),
+            );
+        });
+        assert_eq!(drawn_cache.unwrap().0, 2);
+        assert_ne!(drawn_cache.unwrap().2.accent, Color32::from_rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn custom_font_input_debounces_until_elapsed_or_flush() {
+        let p = Palette::dark();
+        let mut v = default_variant(true);
+        v.font = Fs::Custom;
+        v.font_family = None;
+        let (mut target, mut swatch, mut slot) = (GlassTarget::AllChrome, None, None);
+        let (mut hex, mut copied) = (String::new(), None);
+        let t0 = Instant::now();
+        let mut font_input = FontInputState {
+            buf: "Inter".into(),
+            synced: Some((1, true)),
+            pending_since: Some(t0),
+        };
+
+        // Before FONT_DEBOUNCE_MS elapses, typing must not mutate `v.font_family`.
+        let mut out_early = EditOutcome::default();
+        let _ = drawn(|ui| {
+            out_early.merge(draw_layout_tab(
+                ui,
+                &p,
+                &p,
+                &mut v,
+                true,
+                1,
+                &mut font_input,
+                &mut target,
+                &mut swatch,
+                &mut hex,
+                &mut slot,
+                &mut copied,
+                t0 + Duration::from_millis(FONT_DEBOUNCE_MS / 2),
+            ));
+        });
+        assert!(!out_early.changed);
+        assert_eq!(v.font_family, None);
+        assert!(font_input.pending_since.is_some());
+
+        // Once FONT_DEBOUNCE_MS has elapsed, the pending font commits.
+        let mut out_due = EditOutcome::default();
+        let _ = drawn(|ui| {
+            out_due.merge(draw_layout_tab(
+                ui,
+                &p,
+                &p,
+                &mut v,
+                true,
+                1,
+                &mut font_input,
+                &mut target,
+                &mut swatch,
+                &mut hex,
+                &mut slot,
+                &mut copied,
+                t0 + Duration::from_millis(FONT_DEBOUNCE_MS + 10),
+            ));
+        });
+        assert!(out_due.changed);
+        assert_eq!(v.font_family.as_deref(), Some("Inter"));
+        assert!(font_input.pending_since.is_none());
+    }
+
+    #[test]
+    fn pending_debounced_font_marks_studio_dirty_and_preserves_companion_copies() {
+        fn find_label(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find_label(s, label)),
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            }
+        }
+        let click_variant_bar = |draft: &mut NativeTheme,
+                                 edit_dark: &mut bool,
+                                 fresh: &mut [bool; 2],
+                                 font_input: &mut FontInputState,
+                                 label: &str| {
+            let p = Palette::dark();
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let (mut swatch, mut slot) = (None, None);
+            let mut outcome = EditOutcome::default();
+            let mut run = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 400.0))),
+                    events,
+                    ..egui::RawInput::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    draw_variant_bar(
+                        ui,
+                        &p,
+                        draft,
+                        edit_dark,
+                        fresh,
+                        &mut swatch,
+                        &mut slot,
+                        font_input,
+                        &mut outcome,
+                    );
+                });
+                out.textures_delta.clear();
+                out.shapes
+            };
+            let _ = run(vec![]);
+            let shapes = run(vec![]);
+            let pos = shapes
+                .iter()
+                .find_map(|s| find_label(&s.shape, label))
+                .unwrap_or_else(|| panic!("button {label:?} not rendered"));
+            let btn = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = run(vec![egui::Event::PointerMoved(pos)]);
+            let _ = run(vec![btn(true)]);
+            let _ = run(vec![btn(false)]);
+        };
+
+        // 1. Pending debounced font input makes a clean custom theme dirty immediately.
+        let mut base = sample_dark_theme();
+        base.dark.as_mut().unwrap().font = Fs::Custom;
+        base.dark.as_mut().unwrap().font_family = None;
+        let mut st = ThemeStudioState::default();
+        st.open(base.clone());
+        assert!(!st.is_dirty());
+        st.font_input = FontInputState {
+            buf: "Inter".into(),
+            synced: Some((st.revision, true)),
+            pending_since: Some(Instant::now()),
+        };
+        assert!(
+            st.is_dirty(),
+            "pending debounced font edit must mark studio dirty before debounce elapses"
+        );
+        // Whitespace-only pending buffer matching `None` stays clean.
+        st.font_input.buf = "   ".into();
+        assert!(!st.is_dirty());
+
+        // 2. "Copy Dark to Light" flushes pending font before cloning to companion.
+        let mut draft = base.clone();
+        draft.light = None;
+        let mut edit_dark = true;
+        let mut fresh = [false, false];
+        let mut font_input = FontInputState {
+            buf: "Inter".into(),
+            synced: Some((1, true)),
+            pending_since: Some(Instant::now()),
+        };
+        click_variant_bar(
+            &mut draft,
+            &mut edit_dark,
+            &mut fresh,
+            &mut font_input,
+            "Copy Dark to Light",
+        );
+        assert!(!edit_dark);
+        assert_eq!(
+            draft.dark.as_ref().unwrap().font_family.as_deref(),
+            Some("Inter")
+        );
+        assert_eq!(
+            draft.light.as_ref().unwrap().font_family.as_deref(),
+            Some("Inter")
+        );
+        assert!(font_input.pending_since.is_none());
+
+        // 3. "Copy from Light" invalidates pending font input so focus-loss cannot clobber it.
+        let mut draft2 = base;
+        let mut light_v = default_variant(false);
+        light_v.font = Fs::Custom;
+        light_v.font_family = Some("Fira Code".into());
+        draft2.light = Some(light_v);
+        let mut edit_dark2 = true;
+        let mut fresh2 = [false, true];
+        let mut font_input2 = FontInputState {
+            buf: "StaleTyping".into(),
+            synced: Some((1, true)),
+            pending_since: Some(Instant::now()),
+        };
+        click_variant_bar(
+            &mut draft2,
+            &mut edit_dark2,
+            &mut fresh2,
+            &mut font_input2,
+            "Copy from Light",
+        );
+        assert_eq!(
+            draft2.dark.as_ref().unwrap().font_family.as_deref(),
+            Some("Fira Code")
+        );
+        assert!(
+            font_input2.pending_since.is_none(),
+            "Copy from companion must clear pending font input"
+        );
     }
 }

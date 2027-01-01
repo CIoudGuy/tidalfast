@@ -30,6 +30,7 @@ use crate::theme::{self, Icon, Palette};
 use super::album_extras::role_label;
 use super::artist::{bio_job, flatten};
 use super::collection;
+use super::font_stamp::FontStamp;
 use super::skeleton;
 use super::widgets;
 
@@ -288,53 +289,8 @@ struct Card {
     track: usize,
 }
 
-/// Fingerprint of the currently active `epaint::text::FontsImpl` and its
-/// texture atlas. Cached `Arc<Galley>` meshes bake raw pixel coordinates into
-/// the active atlas, so any `FontsImpl` recreation (`theme::apply` changing
-/// `TextOptions` gamma on Frame 1 -> Frame 2 or Dark/Light switch,
-/// `ctx.set_fonts` taking effect on the next `begin_pass`, atlas resize, or
-/// `fill_ratio() > 0.8` overflow reset) invalidates cached galleys immediately.
-#[derive(Clone, Debug, PartialEq)]
-struct FontStamp {
-    options: egui::epaint::TextOptions,
-    defs_hash: u64,
-    atlas_size: [usize; 2],
-    probe_uv: Option<egui::Pos2>,
-}
-
-impl FontStamp {
-    fn current(ui: &egui::Ui) -> Self {
-        let probe = ui
-            .painter()
-            .layout_no_wrap("A".into(), theme::regular(14.0), Color32::WHITE);
-        let probe_uv = probe
-            .rows
-            .first()
-            .and_then(|r| r.visuals.mesh.vertices.first())
-            .map(|v| v.uv);
-        ui.ctx().fonts(|f| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            let defs = f.definitions();
-            for (name, data) in &defs.font_data {
-                name.hash(&mut hasher);
-                (Arc::as_ptr(data) as usize).hash(&mut hasher);
-            }
-            for (family, names) in &defs.families {
-                family.hash(&mut hasher);
-                names.hash(&mut hasher);
-            }
-            Self {
-                options: *f.options(),
-                defs_hash: hasher.finish(),
-                atlas_size: f.font_image_size(),
-                probe_uv,
-            }
-        })
-    }
-}
-
 /// The cards laid out for one width, kept until the credits, the width, the
-/// text scale, or the active font atlas change.
+/// text scale, or the font texture change.
 struct Cards {
     source: Weak<AlbumCredits>,
     width: f32,
@@ -360,18 +316,6 @@ impl Cards {
     }
 
     fn new(ui: &egui::Ui, credits: &Arc<AlbumCredits>, width: f32) -> Self {
-        let before_atlas = ui.ctx().fonts(|f| f.font_image_size());
-        let built = Self::build(ui, credits, width);
-        // If rasterizing glyphs inside `build` grew the font texture atlas,
-        // re-layout once now that the atlas holds every glyph.
-        if built.fonts.atlas_size != before_atlas {
-            Self::build(ui, credits, width)
-        } else {
-            built
-        }
-    }
-
-    fn build(ui: &egui::Ui, credits: &Arc<AlbumCredits>, width: f32) -> Self {
         let columns = ((width + CARD_GAP) / (CARD_MIN + CARD_GAP))
             .floor()
             .max(1.0);
@@ -450,7 +394,7 @@ impl Cards {
             source: Arc::downgrade(credits),
             width,
             pixels_per_point: ui.ctx().pixels_per_point(),
-            fonts: FontStamp::current(ui),
+            fonts: FontStamp::current(ui.ctx()),
             column,
             height: if cards.is_empty() {
                 0.0
@@ -582,7 +526,7 @@ fn credits_tab(app: &mut App, ui: &mut egui::Ui, id: &str, credits: &Loadable<Ar
     let width = (ui.available_width() - 56.0).max(CARD_MIN.min(ui.available_width()));
     let key = ui.id().with(("album-credits-cards", id));
     let pixels_per_point = ui.ctx().pixels_per_point();
-    let fonts = FontStamp::current(ui);
+    let fonts = FontStamp::current(ui.ctx());
     let cards = match ui.data(|data| data.get_temp::<Arc<Cards>>(key)) {
         Some(cards) if cards.fits(credits, width, pixels_per_point, &fonts) => cards,
         _ => {
@@ -882,7 +826,7 @@ fn info_tab(app: &mut App, ui: &mut egui::Ui, id: &str, page: &AlbumPage) {
     let key = ui.id().with(("album-credits-info", id));
     let hash = review_hash(review);
     let pixels_per_point = ui.ctx().pixels_per_point();
-    let fonts = FontStamp::current(ui);
+    let fonts = FontStamp::current(ui.ctx());
     let cached = ui
         .data(|data| data.get_temp::<Arc<Info>>(key))
         .filter(|info| {
@@ -896,49 +840,40 @@ fn info_tab(app: &mut App, ui: &mut egui::Ui, id: &str, page: &AlbumPage) {
     let info = match cached {
         Some(info) => info,
         None => {
-            let build_info = || {
-                let body = review.map(|review| {
-                    let pieces = flatten(&bio::parse(&review.text));
-                    let (mut job, links) = bio_job(
-                        &pieces,
-                        theme::medium(14.0),
-                        palette.text,
-                        palette.text,
-                        20.0,
-                        width,
-                        None,
-                    );
-                    // TIDAL sets the review's links semibold.
-                    for section in &mut job.sections {
-                        if section.format.underline != egui::Stroke::NONE {
-                            section.format.font_id = theme::semibold(14.0);
-                        }
-                    }
-                    (ui.fonts_mut(|fonts| fonts.layout_job(job)), links)
-                });
-                let cells: Vec<Cell> = credits
-                    .map(|credits| credits.album.as_slice())
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|credit| Cell::new(ui, credit, width))
-                    .collect();
-                Info {
-                    source: credits.map(Arc::downgrade),
-                    review: hash,
+            let body = review.map(|review| {
+                let pieces = flatten(&bio::parse(&review.text));
+                let (mut job, links) = bio_job(
+                    &pieces,
+                    theme::medium(14.0),
+                    palette.text,
+                    palette.text,
+                    20.0,
                     width,
-                    pixels_per_point,
-                    fonts: FontStamp::current(ui),
-                    text: palette.text,
-                    body,
-                    cells,
+                    None,
+                );
+                // TIDAL sets the review's links semibold.
+                for section in &mut job.sections {
+                    if section.format.underline != egui::Stroke::NONE {
+                        section.format.font_id = theme::semibold(14.0);
+                    }
                 }
-            };
-            let before_atlas = fonts.atlas_size;
-            let built = build_info();
-            let info = Arc::new(if built.fonts.atlas_size != before_atlas {
-                build_info()
-            } else {
-                built
+                (ui.fonts_mut(|fonts| fonts.layout_job(job)), links)
+            });
+            let cells: Vec<Cell> = credits
+                .map(|credits| credits.album.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .map(|credit| Cell::new(ui, credit, width))
+                .collect();
+            let info = Arc::new(Info {
+                source: credits.map(Arc::downgrade),
+                review: hash,
+                width,
+                pixels_per_point,
+                fonts,
+                text: palette.text,
+                body,
+                cells,
             });
             ui.data_mut(|data| data.insert_temp(key, Arc::clone(&info)));
             info
@@ -1129,23 +1064,10 @@ mod tests {
                 // At 2000 the grid is 1360 wide: three columns.
                 let wide = Cards::new(ui, &credits, 1360.0);
                 let ppp = ui.ctx().pixels_per_point();
-                let stamp = FontStamp::current(ui);
+                let stamp = FontStamp::current(ui.ctx());
                 assert_eq!(wide.cards[2].offset.y, 0.0);
                 assert!(wide.fits(&credits, 1360.0, ppp, &stamp));
                 assert!(!wide.fits(&credits, 992.0, ppp, &stamp));
-                // Any font atlas recreation (TextOptions gamma change, font
-                // definitions replacement, atlas resize, or probe UV shift)
-                // must invalidate cached galleys so stale pixel coordinates
-                // can never render garbled glyphs.
-                let mut changed_defs = stamp.clone();
-                changed_defs.defs_hash ^= 1;
-                assert!(!wide.fits(&credits, 1360.0, ppp, &changed_defs));
-                let mut changed_atlas = stamp.clone();
-                changed_atlas.atlas_size[1] *= 2;
-                assert!(!wide.fits(&credits, 1360.0, ppp, &changed_atlas));
-                let mut changed_uv = stamp.clone();
-                changed_uv.probe_uv = Some(pos2(999.0, 999.0));
-                assert!(!wide.fits(&credits, 1360.0, ppp, &changed_uv));
             }
         });
         output.textures_delta.clear();
@@ -1181,7 +1103,7 @@ mod tests {
         // MUST NOT fit!
         let mut still_fits = true;
         let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let now = FontStamp::current(ui);
+            let now = FontStamp::current(ui.ctx());
             still_fits = frame1_cards.fits(&credits, 992.0, ui.ctx().pixels_per_point(), &now);
         });
         out2.textures_delta.clear();

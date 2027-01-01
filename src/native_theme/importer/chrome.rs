@@ -1,8 +1,6 @@
 //! Chrome extraction: frosted-glass regions, bounded floating layout, corners,
 //! borders, scrollbars, and typography for the Native Theme Importer.
 
-use std::collections::BTreeMap;
-
 use egui::{Color32, CornerRadius};
 
 use crate::luna::dom::Style;
@@ -12,23 +10,19 @@ use crate::ui::theme_layout;
 
 use super::super::resolve::relative_luminance;
 use super::super::schema::{
-    BorderStyle, CornerStyle, FontStyle, MAX_BAR_MARGIN_BOTTOM, MAX_BAR_MARGIN_X, MAX_BLUR_PX,
+    BorderStyle, CornerStyle, MAX_BAR_MARGIN_BOTTOM, MAX_BAR_MARGIN_X, MAX_BLUR_PX,
     MAX_BORDER_WIDTH, MAX_FLOAT_RADIUS, MAX_SIDEBAR_MARGIN, PaletteSpec, PlayerBarStyle,
-    RegionGlassSpec, RegionsSpec, ScrollbarSpec, SidebarStyle, find_local_font_file,
-    sanitize_font_family,
+    RegionGlassSpec, RegionsSpec, ScrollbarSpec, SidebarStyle,
 };
-use super::extract::{resolve_color, resolve_expr, target_bg, target_prop};
+use super::extract::{Vars, resolve_color, resolve_expr, target_bg, target_prop};
+use super::looks::Say;
 use super::parse::REF_VIEWPORT;
 use super::targets::{Cascade, ParsedPass, Pseudo, Target};
 use super::{color_chroma, opaque};
 
 const EM: f32 = 14.0;
 
-pub(super) fn extract_regions(
-    pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-) -> RegionsSpec {
+pub(super) fn extract_regions(pass: &ParsedPass, vars: &Vars, light: bool) -> RegionsSpec {
     let primary_topbar = extract_region_glass(pass, vars, light, Target::Topbar);
     let topbar = if primary_topbar.fill.is_none()
         && primary_topbar.blur_px == 0.0
@@ -46,20 +40,55 @@ pub(super) fn extract_regions(
         queue: extract_region_glass(pass, vars, light, Target::Queue),
         cards: extract_region_glass(pass, vars, light, Target::Cards),
         menu: extract_region_glass(pass, vars, light, Target::Menu),
+        ..RegionsSpec::default()
+    }
+}
+
+/// Gives the parts whose colour the theme leaves alone TIDAL's own.
+pub(super) fn keep_tidals_colours(regions: &mut RegionsSpec, surfaces: &super::parts::Surfaces) {
+    for (&target, s) in surfaces.iter().filter(|(_, s)| s.say == Say::Nothing) {
+        let region = match target {
+            Target::Sidebar => &mut regions.sidebar,
+            Target::Footer => &mut regions.player_bar,
+            Target::Topbar => &mut regions.topbar,
+            Target::Titlebar => &mut regions.titlebar,
+            Target::Queue => &mut regions.queue,
+            Target::Cards => &mut regions.cards,
+            Target::Menu => &mut regions.menu,
+            _ => continue,
+        };
+        *region = glass_of(s, target);
     }
 }
 
 fn extract_region_glass(
     pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
+    vars: &Vars,
     light: bool,
     target: Target,
 ) -> RegionGlassSpec {
-    let raw_bf = target_prop(pass, target, "backdrop-filter")
-        .or_else(|| target_prop(pass, target, "-webkit-backdrop-filter"));
-    let (blur_px, saturate, brightness) = match raw_bf {
-        Some(raw) => {
-            let resolved = resolve_expr(raw, vars, light);
+    let raw_bf = match pass.surfaces.get(&target) {
+        Some(s) => s.glass.as_deref(),
+        None => target_prop(pass, target, "backdrop-filter")
+            .or_else(|| target_prop(pass, target, "-webkit-backdrop-filter")),
+    };
+    let (blur_px, saturate, brightness) =
+        glass_factors(raw_bf.map(|raw| resolve_expr(raw, vars, light)), target);
+    region_glass(
+        target_bg(pass, vars, light, target),
+        (blur_px, saturate, brightness),
+    )
+}
+
+/// A surface whose `backdrop-filter` has no `var()` left as a region.
+pub(super) fn glass_of(s: &super::looks::Surface, target: Target) -> RegionGlassSpec {
+    region_glass(Some(s.fill), glass_factors(s.glass.clone(), target))
+}
+
+/// The blur, saturation and brightness of a `backdrop-filter`.
+fn glass_factors(filter: Option<String>, target: Target) -> (f32, f32, f32) {
+    match filter {
+        Some(resolved) => {
             let low = resolved.to_ascii_lowercase();
             if matches!(low.as_str(), "none" | "unset" | "initial") {
                 (0.0, 1.0, 1.0)
@@ -82,8 +111,14 @@ fn extract_region_glass(
             }
         }
         None => (0.0, 1.0, 1.0),
-    };
-    let (fill, opacity) = match target_bg(pass, vars, light, target) {
+    }
+}
+
+fn region_glass(
+    fill: Option<Color32>,
+    (blur_px, saturate, brightness): (f32, f32, f32),
+) -> RegionGlassSpec {
+    let (fill, opacity) = match fill {
         Some(c) if c.a() > 0 => (Some(opaque(c)), (f32::from(c.a()) / 255.0).clamp(0.0, 1.0)),
         Some(_) => (None, 0.0),
         None => (None, if blur_px > 0.0 { 0.65 } else { 1.0 }),
@@ -115,7 +150,7 @@ fn extract_filter_factor(lower: &str, name: &str) -> Option<f32> {
 
 pub(super) fn extract_layout(
     pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
+    vars: &Vars,
 ) -> (PlayerBarStyle, SidebarStyle, bool) {
     let footer = pass.host_override(Target::Footer);
     let sidebar = pass.host_override(Target::Sidebar);
@@ -126,7 +161,7 @@ pub(super) fn extract_layout(
         sidebar.as_ref(),
         header.as_ref(),
         main.as_ref(),
-        vars,
+        vars.as_map(),
         REF_VIEWPORT,
     );
     let bar_style = match resolved.player_bar {
@@ -171,13 +206,8 @@ pub(super) fn extract_layout(
     (bar_style, side_style, sidebar_flush_left)
 }
 
-pub(super) fn extract_corners(
-    pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-) -> CornerStyle {
-    let mut ui_samples: Vec<f32> = Vec::new();
-    let mut shell_samples: Vec<f32> = Vec::new();
+pub(super) fn extract_corners(pass: &ParsedPass, vars: &Vars, light: bool) -> CornerStyle {
+    let mut samples: Vec<f32> = Vec::new();
     if let Some(root) = pass.get(Target::Root, Pseudo::Base) {
         let mut saw_regular = false;
         for key in [
@@ -196,7 +226,7 @@ pub(super) fn extract_corners(
                 if key == "--wave-border-radius--regular" {
                     saw_regular = true;
                 }
-                ui_samples.push(px);
+                samples.push(px);
             }
         }
         if !saw_regular
@@ -205,10 +235,12 @@ pub(super) fn extract_corners(
             && px.is_finite()
             && (0.0..=32.0).contains(&px)
         {
-            ui_samples.push(px);
+            samples.push(px);
         }
     }
-    let sample_target = |t: Target, dst: &mut Vec<f32>| {
+    // (The sidebar's and the player bar's own corners are read with their
+    // layout and say nothing of the cards'.)
+    for t in [Target::Cards, Target::CardImage, Target::Menu] {
         if let Some(raw) = target_prop(pass, t, "border-radius") {
             let res = resolve_expr(raw, vars, light);
             let low = res.trim().to_ascii_lowercase();
@@ -221,28 +253,18 @@ pub(super) fn extract_corners(
                 || !css::words_iter(&res)
                     .any(|w| css::length(w, EM, 0.0, REF_VIEWPORT).is_some_and(f32::is_finite))
             {
-                return;
+                continue;
             }
-            let cr = theme_layout::radii(Some(&res), vars, REF_VIEWPORT);
+            let cr = theme_layout::radii(Some(&res), vars.as_map(), REF_VIEWPORT);
             let max_r = f32::from(cr.nw.max(cr.ne).max(cr.se).max(cr.sw));
             if max_r <= 32.0 {
-                dst.push(max_r);
+                samples.push(max_r);
             }
         }
-    };
-    for t in [Target::Cards, Target::CardImage, Target::Menu] {
-        sample_target(t, &mut ui_samples);
     }
-    for t in [Target::Footer, Target::Sidebar] {
-        sample_target(t, &mut shell_samples);
-    }
-    let samples = if !ui_samples.is_empty() {
-        &mut ui_samples
-    } else if !shell_samples.is_empty() {
-        &mut shell_samples
-    } else {
+    if samples.is_empty() {
         return CornerStyle::Default;
-    };
+    }
     samples.sort_by(|a, b| a.total_cmp(b));
     let median = samples[samples.len() / 2];
     if median <= 2.0 {
@@ -258,12 +280,13 @@ pub(super) fn extract_corners(
 
 pub(super) fn extract_border(
     pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
+    vars: &Vars,
     light: bool,
     palette: &mut PaletteSpec,
 ) -> BorderStyle {
-    const SHELL: [Target; 5] = [
+    const SHELL: [Target; 6] = [
         Target::Sidebar,
+        Target::SidebarInner,
         Target::Main,
         Target::Footer,
         Target::Queue,
@@ -361,7 +384,7 @@ fn is_vivid_accent_border(color: Color32, accent: Option<Color32>) -> bool {
 
 fn parse_shorthand_stroke(
     raw: &str,
-    vars: &BTreeMap<String, String>,
+    vars: &Vars,
     light: bool,
     explicit_width: Option<f32>,
     fallback_color: impl FnOnce() -> Option<Color32>,
@@ -405,11 +428,7 @@ fn parse_shorthand_stroke(
     Some((final_w, final_c))
 }
 
-fn parse_box_border_decl(
-    casc: &Cascade,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-) -> Option<(f32, Color32)> {
+fn parse_box_border_decl(casc: &Cascade, vars: &Vars, light: bool) -> Option<(f32, Color32)> {
     let fallback_color = |prop: &str| {
         casc.get(prop)
             .and_then(|v| resolve_color(v, vars, light))
@@ -477,11 +496,7 @@ fn parse_box_border_decl(
     None
 }
 
-fn parse_edge_border_stroke(
-    casc: &Cascade,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-) -> Option<(f32, Color32)> {
+fn parse_edge_border_stroke(casc: &Cascade, vars: &Vars, light: bool) -> Option<(f32, Color32)> {
     for prop in ["border-top", "border-bottom", "border-left", "border-right"] {
         if let Some(raw) = casc.get(prop)
             && let Some(stroke) = parse_shorthand_stroke(raw, vars, light, None, || None)
@@ -492,11 +507,7 @@ fn parse_edge_border_stroke(
     None
 }
 
-pub(super) fn extract_scrollbar(
-    pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-) -> ScrollbarSpec {
+pub(super) fn extract_scrollbar(pass: &ParsedPass, vars: &Vars, light: bool) -> ScrollbarSpec {
     let mut spec = ScrollbarSpec::default();
     if let Some(sb) = pass.scrollbar_overlay() {
         let width_kw = sb
@@ -552,7 +563,7 @@ pub(super) fn extract_scrollbar(
             .or_else(|| sb.track.as_ref().and_then(|s| s.border_radius.as_deref()))
             .map(|raw| {
                 let res = resolve_expr(raw, vars, light);
-                let cr = theme_layout::radii(Some(&res), vars, REF_VIEWPORT);
+                let cr = theme_layout::radii(Some(&res), vars.as_map(), REF_VIEWPORT);
                 cr.nw.max(cr.ne).min(12)
             });
     }
@@ -562,7 +573,11 @@ pub(super) fn extract_scrollbar(
                 .find_map(|k| root.get(k).and_then(|v| resolve_color(v, vars, light)))
         };
         if spec.thumb.is_none() {
-            spec.thumb = root_c(&["--scrollbar-thumb", "--kl-scrollbar-color"]);
+            spec.thumb = root_c(&[
+                "--scrollbar-thumb",
+                "--kl-scrollbar-color",
+                "--wave-color-solid-contrast-darkest",
+            ]);
         }
         if spec.track.is_none() {
             spec.track = root_c(&["--scrollbar-track", "--kl-scrollbar-background-color"]);
@@ -571,88 +586,6 @@ pub(super) fn extract_scrollbar(
     spec.always_visible =
         spec.thumb.is_some_and(|c| c.a() >= 128) || spec.track.is_some_and(|c| c.a() > 0);
     spec
-}
-
-pub(super) fn extract_font(
-    pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
-) -> (FontStyle, Option<String>) {
-    let mut raw_families = Vec::new();
-    if let Some(root) = pass.get(Target::Root, Pseudo::Base)
-        && let Some(raw) = root.get("--font-family")
-    {
-        raw_families.push(css::resolve_vars(raw, vars));
-    }
-    for t in [Target::Root, Target::Main, Target::Text] {
-        if let Some(raw) = pass.get(t, Pseudo::Base).and_then(|c| c.get("font-family")) {
-            raw_families.push(css::resolve_vars(raw, vars));
-        }
-    }
-    let families: Vec<String> = raw_families
-        .iter()
-        .map(|f| f.to_ascii_lowercase())
-        .collect();
-    const MONO: &[&str] = &[
-        "monospace",
-        "jetbrains",
-        "fira code",
-        "cascadia",
-        "consolas",
-        "hack",
-        "iosevka",
-        "courier",
-        "source code",
-        "menlo",
-        "sf mono",
-        "inconsolata",
-        "ubuntu mono",
-        "roboto mono",
-        "dejavu sans mono",
-    ];
-    if families.iter().any(|f| MONO.iter().any(|m| f.contains(m))) {
-        return (FontStyle::Monospace, None);
-    }
-    if families.iter().any(|f| {
-        [
-            "system-ui",
-            "-apple-system",
-            "segoe ui",
-            "blinkmacsystemfont",
-        ]
-        .iter()
-        .any(|s| f.contains(s))
-    }) {
-        return (FontStyle::System, None);
-    }
-    // Check for a custom OS-installed font family (strictly local disk lookup,
-    // zero remote font downloads).
-    for list in &raw_families {
-        for cand in list.split(',') {
-            let Some(clean) = sanitize_font_family(cand) else {
-                continue;
-            };
-            let low = clean.to_ascii_lowercase();
-            if matches!(
-                low.as_str(),
-                "sans-serif"
-                    | "serif"
-                    | "cursive"
-                    | "fantasy"
-                    | "inherit"
-                    | "initial"
-                    | "unset"
-                    | "national"
-                    | "wave"
-                    | "inter"
-            ) {
-                continue;
-            }
-            if find_local_font_file(&clean).is_some() {
-                return (FontStyle::Custom, Some(clean));
-            }
-        }
-    }
-    (FontStyle::Default, None)
 }
 
 fn saturation(c: Color32) -> f32 {

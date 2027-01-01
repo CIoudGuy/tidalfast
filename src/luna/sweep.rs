@@ -5,7 +5,9 @@
 //!
 //! `cargo test luna::sweep -- --ignored --nocapture` (needs the network to
 //! fetch stores and plugins). `LUNA_SWEEP_FILTER=<substring>` limits the run,
-//! `LUNA_SWEEP_JOBS` sets how many plugins run at once (default 6).
+//! `LUNA_SWEEP_JOBS` sets how many plugins run at once (default 6),
+//! `LUNA_SWEEP_STORES=<file>` adds the stores listed in it, one URL a line
+//! (community stores no list carries, to measure plugins nobody tuned for).
 //!
 //! Safety: plugins never see real credentials (the host has none). Every
 //! plugin `fetch` goes through [`LunaHost::outbound`]: anything that is not a
@@ -1222,11 +1224,19 @@ fn stores(pipe_dir: &std::path::Path) -> Vec<StoreInfo> {
     cfg.auto_update = false;
     cfg.default_stores = true;
     let luna = Luna::start(cfg, Arc::new(Nop)).unwrap();
-    for s in EXTRA_STORES {
+    let listed = std::env::var_os("LUNA_SWEEP_STORES")
+        .map(|f| std::fs::read_to_string(f).expect("LUNA_SWEEP_STORES"))
+        .unwrap_or_default();
+    let listed: BTreeSet<&str> = listed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    for s in EXTRA_STORES.iter().chain(&listed) {
         luna.add_store(s);
     }
     luna.refresh_stores();
-    let want = DEFAULT_STORES.len() + EXTRA_STORES.len();
+    let want = DEFAULT_STORES.len() + EXTRA_STORES.len() + listed.len();
     let (s, _) = wait(&luna, 120.0, |s| {
         s.stores.len() >= want && s.stores.iter().all(|x| !x.loading)
     });

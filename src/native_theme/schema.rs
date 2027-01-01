@@ -1,17 +1,33 @@
 //! Versioned `.tidalfast-theme.json` schema, hex color serde, and bounds clamping.
 
+use std::collections::hash_map::DefaultHasher;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::{Arc, OnceLock};
 
 use egui::Color32;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+use super::boxes::BoxesSpec;
+use super::fonts::{WebFont, sanitize_font_list, sanitize_web_fonts};
+use super::words::RegionWords;
+
 pub const SCHEMA_VERSION: u32 = 1;
-pub const IMPORTER_REV: u32 = 3;
+pub const IMPORTER_REV: u32 = 4;
 pub const MAX_BLUR_PX: f32 = 28.0;
 pub const MAX_BG_LAYERS: usize = 16;
 pub const MAX_GRADIENT_STOPS: usize = 32;
+/// Stops looked at when a longer list is thinned to the limit.
+const MAX_SOURCE_STOPS: usize = 1024;
+/// How far, summed over the four channels, a stop may be from the ramp its
+/// neighbours give to be left out of a list over the limit.
+const REDUNDANT_STOP: u32 = 32;
 pub const MAX_DOTS_SPACING: f32 = 2048.0;
 pub const MAX_BORDER_WIDTH: f32 = 2.0;
+/// Largest corner radius a theme may give cards, buttons and panels.
+pub const MAX_CORNER_RADIUS: f32 = 24.0;
 pub const MAX_BAR_MARGIN_X: f32 = 24.0;
 pub const MAX_BAR_MARGIN_BOTTOM: f32 = 18.0;
 pub const MAX_SIDEBAR_MARGIN: f32 = 16.0;
@@ -56,6 +72,10 @@ pub fn parse_hex_color(input: &str) -> Option<Color32> {
             let n = |k: u32| ((k & 0xF) as u8) * 17;
             (n(v >> 8), n(v >> 4), n(v), 255)
         }
+        4 => {
+            let n = |k: u32| ((k & 0xF) as u8) * 17;
+            (n(v >> 12), n(v >> 8), n(v >> 4), n(v))
+        }
         6 => ((v >> 16) as u8, (v >> 8) as u8, v as u8, 255),
         8 => ((v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8),
         _ => return None,
@@ -72,7 +92,7 @@ pub fn format_hex_color(c: Color32) -> String {
     }
 }
 
-mod color_hex {
+pub(super) mod color_hex {
     use super::*;
     pub fn serialize<S: Serializer>(c: &Color32, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&format_hex_color(*c))
@@ -83,7 +103,7 @@ mod color_hex {
     }
 }
 
-mod opt_hex {
+pub(super) mod opt_hex {
     use super::*;
     pub fn serialize<S: Serializer>(c: &Option<Color32>, s: S) -> Result<S::Ok, S::Error> {
         c.map(format_hex_color).serialize(s)
@@ -162,12 +182,104 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
+/// Immutable, reference-counted data URI payload with a lazily cached full
+/// content hash so per-frame wallpaper lookups stay O(1) without raw-pointer
+/// caching or re-hashing multi-megabyte payloads on every frame.
+#[derive(Clone)]
+pub struct DataUriPayload {
+    inner: Arc<DataUriInner>,
+}
+
+struct DataUriInner {
+    text: Box<str>,
+    hash: OnceLock<u64>,
+}
+
+impl DataUriPayload {
+    pub fn new(text: impl Into<Box<str>>) -> Self {
+        Self {
+            inner: Arc::new(DataUriInner {
+                text: text.into(),
+                hash: OnceLock::new(),
+            }),
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.inner.text
+    }
+
+    /// Full content hash computed at most once per immutable payload allocation.
+    pub fn content_hash(&self) -> u64 {
+        *self.inner.hash.get_or_init(|| {
+            let mut h = DefaultHasher::new();
+            (self.inner.text.len(), self.inner.text.as_bytes()).hash(&mut h);
+            h.finish()
+        })
+    }
+}
+
+impl Deref for DataUriPayload {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for DataUriPayload {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<String> for DataUriPayload {
+    fn from(s: String) -> Self {
+        Self::new(s.into_boxed_str())
+    }
+}
+
+impl From<&str> for DataUriPayload {
+    fn from(s: &str) -> Self {
+        Self::new(s)
+    }
+}
+
+impl fmt::Debug for DataUriPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl PartialEq for DataUriPayload {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) || self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for DataUriPayload {}
+
+impl Serialize for DataUriPayload {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for DataUriPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum WallpaperSource {
     Url(String),
     File(PathBuf),
-    DataUri(String),
+    DataUri(DataUriPayload),
 }
 
 impl WallpaperSource {
@@ -176,15 +288,15 @@ impl WallpaperSource {
             Self::Url(url) => {
                 let t = url.trim();
                 t.len() <= 2048
-                    && t.starts_with("https://")
                     && !t.chars().any(|c| c.is_whitespace() || c.is_control())
+                    && crate::luna::themes::is_safe_remote_https_url(t)
             }
             Self::File(path) => is_safe_local_file_path(path),
             Self::DataUri(uri) => {
                 uri.len() <= MAX_DATA_URI_CHARS
                     && uri
                         .get(..32)
-                        .unwrap_or(uri)
+                        .unwrap_or(uri.as_str())
                         .to_ascii_lowercase()
                         .strip_prefix("data:image/")
                         .is_some_and(|rest| {
@@ -383,6 +495,9 @@ pub struct RegionsSpec {
     pub queue: RegionGlassSpec,
     pub cards: RegionGlassSpec,
     pub menu: RegionGlassSpec,
+    /// Dialogs, where they are not filled as menus are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<RegionGlassSpec>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -440,6 +555,16 @@ pub enum BorderStyle {
     },
 }
 
+impl BorderStyle {
+    /// Whether both draw the same lines, in whatever colour.
+    pub fn same_lines(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Accent { width: a, .. }, Self::Accent { width: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScrollbarSpec {
@@ -482,110 +607,134 @@ pub(crate) fn sanitize_font_family(raw: &str) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
-/// Searches standard local OS font directories for an installed font matching
-/// `family` (case-insensitive normalized stem). Never downloads remote fonts.
-pub fn find_local_font_file(family: &str) -> Option<PathBuf> {
-    let clean = sanitize_font_family(family)?;
-    let needle = normalize_font_key(&clean);
-    if needle.is_empty() {
-        return None;
-    }
-    let mut dirs = Vec::new();
-    #[cfg(target_os = "windows")]
-    {
-        dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(
-                PathBuf::from(local)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Fonts"),
-            );
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        dirs.push(PathBuf::from("/System/Library/Fonts"));
-        dirs.push(PathBuf::from("/Library/Fonts"));
-        if let Some(home) = std::env::var_os("HOME") {
-            dirs.push(PathBuf::from(home).join("Library").join("Fonts"));
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        dirs.push(PathBuf::from("/usr/share/fonts"));
-        dirs.push(PathBuf::from("/usr/local/share/fonts"));
-        if let Some(home) = std::env::var_os("HOME") {
-            dirs.push(
-                PathBuf::from(&home)
-                    .join(".local")
-                    .join("share")
-                    .join("fonts"),
-            );
-            dirs.push(PathBuf::from(home).join(".fonts"));
-        }
-    }
-    for root in dirs {
-        if let Some(found) = scan_font_dir(&root, &needle, 2) {
-            return Some(found);
-        }
-    }
-    None
+/// What a theme makes of the cover TIDAL lays behind the header of an
+/// album, a playlist, a mix or a radio. What it leaves unset stays TIDAL's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeaderArtSpec {
+    /// No cover there: the page shows.
+    pub hidden: bool,
+    /// The cover alone, without the veil TIDAL lays over it.
+    pub plain: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blur_px: Option<f32>,
+    /// As tall as the page, not only behind the header.
+    pub full_height: bool,
 }
 
-fn normalize_font_key(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+impl HeaderArtSpec {
+    pub fn is_tidals(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
-fn scan_font_dir(dir: &Path, needle: &str, depth: usize) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut subdirs = Vec::new();
-    let mut best: Option<(u8, PathBuf)> = None;
-    for entry in entries.flatten().take(4096) {
-        let path = entry.path();
-        if path.is_dir() {
-            if depth > 0 {
-                subdirs.push(path);
-            }
-            continue;
-        }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
-        if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc")) {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let key = normalize_font_key(stem);
-        let rank = if key == needle || key == format!("{needle}regular") {
-            0
-        } else if key.starts_with(needle) {
-            1
-        } else {
-            continue;
-        };
-        if best.as_ref().is_none_or(|(r, _)| rank < *r) {
-            best = Some((rank, path));
-            if rank == 0 {
-                break;
-            }
-        }
+/// The titles a theme writes in another colour than the rest of its words.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TitlesSpec {
+    /// A page's own (TIDAL's `h1`).
+    #[serde(with = "opt_hex", skip_serializing_if = "Option::is_none")]
+    pub page: Option<Color32>,
+    /// An album's or a playlist's.
+    #[serde(with = "opt_hex", skip_serializing_if = "Option::is_none")]
+    pub header: Option<Color32>,
+    #[serde(with = "opt_hex", skip_serializing_if = "Option::is_none")]
+    pub artist: Option<Color32>,
+    /// The headings over a page's shelves.
+    #[serde(with = "opt_hex", skip_serializing_if = "Option::is_none")]
+    pub section: Option<Color32>,
+}
+
+impl TitlesSpec {
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
     }
-    if let Some((_, p)) = best {
-        return Some(p);
+}
+
+/// Exact corner radii in points, more precise than the [`CornerStyle`] they
+/// were read with. They count only while the theme still has that style, so
+/// picking another one in the theme editor takes over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RadiiSpec {
+    pub style: CornerStyle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub button: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub popup: Option<f32>,
+}
+
+/// One region's outline; a width of 0 is a region without one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EdgeSpec {
+    pub width: f32,
+    #[serde(with = "color_hex")]
+    pub color: Color32,
+    /// Which sides have it, as bits: 1 top, 2 right, 4 bottom, 8 left.
+    pub sides: u8,
+}
+
+impl EdgeSpec {
+    pub fn is_drawn(&self) -> bool {
+        self.width > 0.0 && self.color.a() > 0
     }
-    for sub in subdirs {
-        if let Some(found) = scan_font_dir(&sub, needle, depth - 1) {
-            return Some(found);
-        }
+}
+
+/// Outlines region by region, which count only while the theme keeps the
+/// [`BorderStyle`] they were read with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EdgesSpec {
+    pub style: BorderStyle,
+    /// The palette's border colour they were read beside. Another one, picked
+    /// in the theme editor, recolours them all.
+    #[serde(skip_serializing_if = "Option::is_none", with = "opt_hex")]
+    pub hairline: Option<Color32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidebar: Option<EdgeSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player_bar: Option<EdgeSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topbar: Option<EdgeSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<EdgeSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cards: Option<EdgeSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu: Option<EdgeSpec>,
+}
+
+impl EdgesSpec {
+    /// The outlines the regions have here.
+    pub(crate) fn each(&mut self) -> impl Iterator<Item = &mut EdgeSpec> {
+        [
+            &mut self.sidebar,
+            &mut self.player_bar,
+            &mut self.topbar,
+            &mut self.queue,
+            &mut self.cards,
+            &mut self.menu,
+        ]
+        .into_iter()
+        .flatten()
     }
-    None
+}
+
+/// The page's Play button: its fill and the colour of its words.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ButtonSpec {
+    #[serde(with = "color_hex")]
+    pub fill: Color32,
+    #[serde(with = "color_hex")]
+    pub ink: Color32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -602,18 +751,78 @@ pub struct ThemeVariant {
     pub border: BorderStyle,
     pub scrollbar: ScrollbarSpec,
     pub font: FontStyle,
+    /// A `font-family` list, for [`FontStyle::Custom`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_fonts: Vec<WebFont>,
+    #[serde(default, skip_serializing_if = "HeaderArtSpec::is_tidals")]
+    pub header_art: HeaderArtSpec,
     pub override_now_playing_bg: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now_playing_bg: Option<BackgroundSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radii: Option<RadiiSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edges: Option<EdgesSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<ButtonSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex")]
+    pub progress: Option<Color32>,
+    /// A faint tint over the player bar as far as the song has played.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex")]
+    pub progress_tint: Option<Color32>,
+    #[serde(default, skip_serializing_if = "TitlesSpec::is_unset")]
+    pub titles: TitlesSpec,
+    #[serde(default, skip_serializing_if = "BoxesSpec::is_unset")]
+    pub boxes: BoxesSpec,
+    /// The words of single regions, where they are not the page's.
+    #[serde(default, skip_serializing_if = "RegionWords::is_unset")]
+    pub words: RegionWords,
+    /// The text colour `button`, `progress`, `titles` and `words` were read
+    /// beside. With another one they follow the text, and all but `words` do
+    /// on a page it cannot be read on.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex")]
+    pub read_text: Option<Color32>,
 }
 
 impl ThemeVariant {
+    /// Whether the theme has lines round single parts and no style for all.
+    pub fn has_only_own_lines(&self) -> bool {
+        let none = BorderStyle::None;
+        let edges = self.edges.filter(|e| e.style == none);
+        self.border == none
+            && (edges.is_some_and(|mut e| e.each().any(|e| e.is_drawn()))
+                || (self.boxes.border == none && self.boxes.has_lines()))
+    }
+
+    /// Another style of lines. Those of single parts count beside the style
+    /// they were read with, so what was read beside none goes with it here.
+    pub fn set_border(&mut self, border: BorderStyle) {
+        self.border = border;
+        if border != BorderStyle::None {
+            return;
+        }
+        self.edges = self.edges.filter(|e| e.style != border);
+        if self.boxes.border == border {
+            self.boxes.clear_lines();
+        }
+    }
+
     pub fn sanitize(&mut self) {
+        self.boxes.sanitize();
+        // Their borders count beside the same style as the theme's, so it is
+        // kept in the same range.
+        clamp_border(&mut self.boxes.border);
         sanitize_bg(&mut self.background);
         if let Some(bg) = &mut self.now_playing_bg {
             sanitize_bg(bg);
+        }
+        if let Some(b) = &mut self.header_art.brightness {
+            *b = finite_clamp(*b, 1.0, 0.0, 1.0);
+        }
+        if let Some(b) = &mut self.header_art.blur_px {
+            *b = finite_clamp(*b, 0.0, 0.0, MAX_BLUR_PX);
         }
         for reg in [
             &mut self.regions.sidebar,
@@ -623,7 +832,10 @@ impl ThemeVariant {
             &mut self.regions.queue,
             &mut self.regions.cards,
             &mut self.regions.menu,
-        ] {
+        ]
+        .into_iter()
+        .chain(&mut self.regions.dialog)
+        {
             reg.opacity = finite_clamp(reg.opacity, 1.0, 0.0, 1.0);
             reg.blur_px = finite_clamp(reg.blur_px, 0.0, 0.0, MAX_BLUR_PX);
             reg.saturate = finite_clamp(reg.saturate, 1.0, 0.2, 2.5);
@@ -644,13 +856,27 @@ impl ThemeVariant {
             *margin = finite_clamp(*margin, 10.0, 4.0, MAX_SIDEBAR_MARGIN);
             *radius = (*radius).min(MAX_FLOAT_RADIUS);
         }
-        if let BorderStyle::Accent { width, .. } = &mut self.border {
-            *width = finite_clamp(*width, 1.0, 0.5, MAX_BORDER_WIDTH);
-        }
+        clamp_border(&mut self.border);
         if let Some(w) = &mut self.scrollbar.width {
             *w = finite_clamp(*w, 8.0, 0.0, 16.0);
         }
-        self.font_family = self.font_family.as_deref().and_then(sanitize_font_family);
+        if let Some(r) = &mut self.radii {
+            for v in [&mut r.card, &mut r.button, &mut r.panel, &mut r.popup]
+                .into_iter()
+                .flatten()
+            {
+                *v = finite_clamp(*v, 8.0, 0.0, MAX_CORNER_RADIUS);
+            }
+        }
+        if let Some(e) = &mut self.edges {
+            // They count only while this is the border's style, clamped too.
+            clamp_border(&mut e.style);
+            for edge in e.each() {
+                edge.width = finite_clamp(edge.width, 1.0, 0.0, MAX_BORDER_WIDTH);
+            }
+        }
+        self.font_family = self.font_family.as_deref().and_then(sanitize_font_list);
+        sanitize_web_fonts(&mut self.web_fonts);
         if self.font == FontStyle::Custom && self.font_family.is_none() {
             self.font = FontStyle::Default;
         }
@@ -687,12 +913,41 @@ fn strip_bg_file_wallpapers(bg: &mut BackgroundSpec) {
     }
 }
 
+fn clamp_border(border: &mut BorderStyle) {
+    if let BorderStyle::Accent { width, .. } = border {
+        *width = finite_clamp(*width, 1.0, 0.5, MAX_BORDER_WIDTH);
+    }
+}
+
 fn clamp_stops(stops: &mut Vec<(f32, Color32)>) {
-    stops.truncate(MAX_GRADIENT_STOPS);
+    stops.truncate(MAX_SOURCE_STOPS);
     for (p, _) in stops.iter_mut() {
         *p = finite_clamp(*p, 0.0, -2.0, 4.0);
     }
     stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    thin_stops(stops);
+    stops.truncate(MAX_GRADIENT_STOPS);
+}
+
+/// Takes stops the ramp between their neighbours already gives out of a list
+/// over the limit, the closest first. An Oklab gradient arrives with seven
+/// such stops between each pair it was written with, and cutting the list
+/// short would lose its far end.
+pub(super) fn thin_stops(stops: &mut Vec<(f32, Color32)>) {
+    while stops.len() > MAX_GRADIENT_STOPS {
+        let off = |w: &[(f32, Color32)]| {
+            let ((a, ca), (at, color), (b, cb)) = (w[0], w[1], w[2]);
+            let k = if b > a { (at - a) / (b - a) } else { 1.0 };
+            let ramp = ca.lerp_to_gamma(cb, k);
+            (0..4)
+                .map(|i| u32::from(color[i].abs_diff(ramp[i])))
+                .sum::<u32>()
+        };
+        match stops.windows(3).map(off).enumerate().min_by_key(|e| e.1) {
+            Some((i, error)) if error <= REDUNDANT_STOP => stops.remove(i + 1),
+            _ => return,
+        };
+    }
 }
 
 fn sanitize_bg(bg: &mut BackgroundSpec) {
@@ -722,6 +977,12 @@ fn sanitize_bg(bg: &mut BackgroundSpec) {
         } => {
             *dim = finite_clamp(*dim, 0.0, 0.0, 0.95);
             *blur_px = finite_clamp(*blur_px, 0.0, 0.0, MAX_BLUR_PX);
+            if let WallpaperSource::Url(u) = source {
+                let trimmed = u.trim();
+                if trimmed.len() != u.len() {
+                    *u = trimmed.to_string();
+                }
+            }
             if !source.is_safe() {
                 *bg = BackgroundSpec::Solid(Color32::TRANSPARENT);
             }
@@ -772,6 +1033,12 @@ fn sanitize_bg(bg: &mut BackgroundSpec) {
                 } => {
                     *opacity = finite_clamp(*opacity, 1.0, 0.0, 1.0);
                     *blur_px = finite_clamp(*blur_px, 0.0, 0.0, MAX_BLUR_PX);
+                    if let WallpaperSource::Url(u) = source {
+                        let trimmed = u.trim();
+                        if trimmed.len() != u.len() {
+                            *u = trimmed.to_string();
+                        }
+                    }
                     source.is_safe()
                 }
             });
@@ -801,6 +1068,10 @@ pub struct NativeTheme {
     pub compat: CompatBadge,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub builtin: bool,
+    /// Theme Studio saved edits into an imported theme: it is not compiled
+    /// from its CSS again when the importer changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hand_edited: bool,
 }
 
 impl Default for NativeTheme {
@@ -817,6 +1088,7 @@ impl Default for NativeTheme {
             light: None,
             compat: CompatBadge::Native,
             builtin: false,
+            hand_edited: false,
         }
     }
 }
@@ -825,7 +1097,7 @@ impl NativeTheme {
     /// Whether this imported CSS theme was compiled with an older importer
     /// revision and should be recompiled from cached CSS when available.
     pub fn needs_recompile(&self) -> bool {
-        self.id.starts_with("luna:") && self.importer_rev < IMPORTER_REV
+        self.id.starts_with("luna:") && self.importer_rev < IMPORTER_REV && !self.hand_edited
     }
     /// Picks the active variant and resolved dark flag for `system_dark`.
     /// Returns `None` when an Adaptive theme intentionally leaves the current
@@ -882,6 +1154,7 @@ impl NativeTheme {
     /// Parses a locally stored theme file from the app's own themes directory,
     /// preserving validated non-UNC local wallpaper paths picked by the user.
     pub(crate) fn from_local_json_str(raw: &str) -> Result<Self, String> {
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut theme: Self =
             serde_json::from_str(raw).map_err(|e| format!("Invalid theme JSON: {e}"))?;
         if theme.schema > SCHEMA_VERSION {
@@ -895,6 +1168,14 @@ impl NativeTheme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Notepad and PowerShell may put a byte order mark before the text.
+    #[test]
+    fn a_theme_file_with_a_byte_order_mark_is_read() {
+        let json = r#"{ "id": "user:marked", "name": "Marked", "dark": {} }"#;
+        let theme = NativeTheme::from_json_str(&format!("\u{feff}{json}")).unwrap();
+        assert_eq!(theme.name, "Marked");
+    }
 
     #[test]
     fn rejects_unc_device_and_strips_file_wallpapers_from_external_json() {
@@ -937,6 +1218,53 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn outlines_and_corners_from_a_file_stay_in_range_and_in_use() {
+        let raw = r##"{"id": "user:t", "name": "T", "dark": {
+            "border": {"kind": "accent", "width": 5.0, "color": "#ff0000"},
+            "edges": {
+                "style": {"kind": "accent", "width": 5.0, "color": "#ff0000"},
+                "sidebar": {"width": 900.0, "color": "#00ff00", "sides": 255},
+                "queue": {"width": -3.0, "color": "#00ff00", "sides": 0}
+            },
+            "radii": {"style": "default", "card": 1e30, "button": -4.0}
+        }}"##;
+        let v = NativeTheme::from_json_str(raw).unwrap().dark.unwrap();
+        let (edges, radii) = (v.edges.unwrap(), v.radii.unwrap());
+        assert_eq!(edges.sidebar.unwrap().width, MAX_BORDER_WIDTH);
+        assert_eq!(edges.queue.unwrap().width, 0.0);
+        assert_eq!(
+            (radii.card, radii.button),
+            (Some(MAX_CORNER_RADIUS), Some(0.0))
+        );
+        // The outlines count only while the border is the one they came with.
+        assert_eq!(edges.style, v.border);
+    }
+
+    /// The boxes' borders count beside a border of the same style, which is
+    /// kept in range, and a number too large for a float must not be saved as
+    /// one that no longer loads.
+    #[test]
+    fn a_wide_border_leaves_the_boxes_theirs_and_the_file_readable() {
+        for width in ["3.0", "1e39"] {
+            let raw = format!(
+                r##"{{"id": "user:t", "name": "T", "dark": {{
+                    "border": {{"kind": "accent", "width": {width}}},
+                    "boxes": {{
+                        "border": {{"kind": "accent", "width": {width}}},
+                        "songs": {{"fill": "#222222",
+                            "border": {{"width": 2.0, "color": "#ff0000", "sides": 15}}}}
+                    }}
+                }}}}"##
+            );
+            let theme = NativeTheme::from_json_str(&raw).unwrap();
+            let json = theme.to_json_pretty().unwrap();
+            assert!(NativeTheme::from_local_json_str(&json).is_ok(), "{width}");
+            let shown = crate::native_theme::resolve(&theme, true, 1).unwrap();
+            assert!(shown.boxes.songs.unwrap().border.is_some(), "{width}");
+        }
     }
 
     #[test]
@@ -1072,7 +1400,6 @@ mod tests {
         );
         assert_eq!(sanitize_font_family("../evil.ttf"), None);
         assert_eq!(sanitize_font_family(r"C:\Windows\Fonts\arial.ttf"), None);
-        assert_eq!(find_local_font_file("../etc/passwd"), None);
 
         let mut v = ThemeVariant {
             font: FontStyle::Custom,
@@ -1082,5 +1409,43 @@ mod tests {
         v.sanitize();
         assert_eq!(v.font, FontStyle::Default);
         assert_eq!(v.font_family, None);
+    }
+
+    #[test]
+    fn wallpaper_url_rejects_loopback_private_ipv6_and_credentials() {
+        for bad in [
+            "http://cdn.example/bg.png",
+            "https://127.0.0.1/bg.png",
+            "https://localhost/bg.png",
+            "https://localhost./bg.png",
+            "https://sub.localhost/bg.png",
+            "https://10.0.0.5/bg.png",
+            "https://192.168.1.10/bg.png",
+            "https://100.64.0.1/bg.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/bg.png",
+            "https://[::ffff:127.0.0.1]/bg.png",
+            "https://[fc00::1]/bg.png",
+            "https://[fe80::1]/bg.png",
+            "https://user:pass@cdn.example/bg.png",
+        ] {
+            assert!(
+                !WallpaperSource::Url(bad.into()).is_safe(),
+                "expected unsafe wallpaper URL: {bad}"
+            );
+        }
+        assert!(WallpaperSource::Url("https://cdn.example/bg.webp".into()).is_safe());
+
+        let mut v = ThemeVariant {
+            background: BackgroundSpec::Wallpaper {
+                source: WallpaperSource::Url("https://127.0.0.1/secret.png".into()),
+                dim: 0.2,
+                tint: None,
+                blur_px: 0.0,
+            },
+            ..ThemeVariant::default()
+        };
+        v.sanitize();
+        assert_eq!(v.background, BackgroundSpec::Solid(Color32::TRANSPARENT));
     }
 }

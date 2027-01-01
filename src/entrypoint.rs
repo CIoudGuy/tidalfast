@@ -551,7 +551,7 @@ pub(crate) fn run() -> eframe::Result<()> {
     }
     #[cfg(feature = "demo")]
     tidalfast::bench::phase("logging");
-    let mut settings = settings::Settings::load(&dirs.settings_file());
+    let mut settings = settings::Settings::load_primary(&dirs.settings_file());
     #[cfg(feature = "demo")]
     tidalfast::bench::phase("settings");
     if let Some(name) = cli.device_name {

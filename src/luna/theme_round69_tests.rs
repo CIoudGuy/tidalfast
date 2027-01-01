@@ -404,12 +404,14 @@ fn live_tidal_247_dom_anchors_emit_updated_classes_and_attrs() {
             rect: Some([500.0, 240.0, 80.0, 40.0]),
             ..Default::default()
         }],
-        cards: vec![dom_anchors::GridCard {
-            rect: Some([260.0, 400.0, 180.0, 240.0]),
-            cover: Some([260.0, 400.0, 180.0, 180.0]),
-            artist: false,
-            ..Default::default()
-        }],
+        cards: [false, true]
+            .map(|artist| dom_anchors::GridCard {
+                rect: Some([260.0, 400.0, 180.0, 240.0]),
+                cover: Some([260.0, 400.0, 180.0, 180.0]),
+                artist,
+                ..Default::default()
+            })
+            .into(),
         ..Default::default()
     });
     pl_frame.lists = vec![dom_anchors::TrackList {
@@ -445,10 +447,11 @@ fn live_tidal_247_dom_anchors_emit_updated_classes_and_attrs() {
         find(&ptree, keys::PAGE_FILTER_ICON),
         "_icon_74fb190"
     ));
-    assert!(has_class(
-        find(&ptree, &keys::card_cover_wrapper(0)),
-        "_rounded_cc3b823"
-    ));
+    // TIDAL rounds the picture of its cards' `artist` variant only.
+    for (card, round) in [(0, false), (1, true)] {
+        let wrapper = find(&ptree, &keys::card_cover_wrapper(card));
+        assert_eq!(has_class(wrapper, "_rounded_cc3b823"), round, "{card}");
+    }
     assert!(has_class(
         find(&ptree, &keys::page_action("credits-button")),
         "_creditsOverlay_b234d8c"
@@ -854,6 +857,7 @@ fn content_var_resolving_to_none_does_not_create_empty_pseudo() {
                 rect: Some([0.0, 0.0, 100.0, 40.0]),
                 value: None,
                 scroll: None,
+                stand_in: false,
             },
             HostNode {
                 key: "sentinel".into(),
@@ -864,6 +868,7 @@ fn content_var_resolving_to_none_does_not_create_empty_pseudo() {
                 rect: Some([0.0, 40.0, 100.0, 20.0]),
                 value: None,
                 scroll: None,
+                stand_in: false,
             },
         ],
         ..HostTree::default()

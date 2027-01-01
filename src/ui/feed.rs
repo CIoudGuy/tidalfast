@@ -154,6 +154,21 @@ fn row(app: &mut App, ui: &mut egui::Ui, index: usize, entry: &FeedEntry) {
             Page::Mix(mix.id.clone()),
             false,
         ),
+        FeedItem::Playlist(playlist) => {
+            let kind = gettext(app.locale, "Playlist");
+            let subtitle = match playlist.owner.display_name.as_deref() {
+                Some(owner) if !owner.is_empty() => format!("{kind}  ·  {owner}"),
+                _ => kind.into_owned(),
+            };
+            (
+                playlist.uri.clone(),
+                playlist.name.clone(),
+                subtitle,
+                pick_image(&playlist.images, art).map(str::to_string),
+                Page::Playlist(playlist.id.clone()),
+                false,
+            )
+        }
     };
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -250,6 +265,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, index: usize, entry: &FeedEntry) {
         |ui| match &entry.item {
             FeedItem::Release { album, .. } => widgets::album_menu(ui, app, album),
             FeedItem::Mix(mix) => widgets::mix_menu(ui, app, mix),
+            FeedItem::Playlist(playlist) => widgets::playlist_menu(ui, app, playlist),
         },
     );
 }

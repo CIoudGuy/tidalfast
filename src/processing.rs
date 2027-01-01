@@ -117,15 +117,17 @@ impl AudioSink for Processing {
                 *sample *= attenuation;
             }
         }
-        if let Some(full_scale) = full_scale(attenuation, self.applies_volume) {
-            if self.eq.shaping() {
-                // A boost can go past full scale: the soft knee, with a
-                // decibel of headroom.
-                self.limiter.process(&mut samples, full_scale);
-            } else {
-                // Nothing in front boosts: only a real over is touched.
-                self.limiter.catch_overs(&mut samples, full_scale);
-            }
+        // At no volume nothing can go over, but the sound still goes through
+        // the limiter: stepping around it would skip what it holds back, and
+        // play that much of the old sound again once the volume returns.
+        let full_scale = full_scale(attenuation, self.applies_volume).unwrap_or(f64::MAX);
+        if self.eq.shaping() {
+            // A boost can go past full scale: the soft knee, with a
+            // decibel of headroom.
+            self.limiter.process(&mut samples, full_scale);
+        } else {
+            // Nothing in front boosts: only a real over is touched.
+            self.limiter.catch_overs(&mut samples, full_scale);
         }
         self.inner.write(Packet::new(rate, samples))
     }
@@ -313,6 +315,43 @@ mod tests {
                 .count();
             assert_eq!(differing, 0, "{bits}-bit: {differing} samples differ");
         }
+    }
+
+    /// Muting and unmuting leaves the sound in order: nothing the limiter
+    /// held from before the mute comes back after it, and nothing is skipped.
+    #[test]
+    fn a_mute_keeps_every_sample_in_its_place() {
+        struct Slider(Arc<Mutex<f64>>);
+        impl Gain for Slider {
+            fn gain(&self) -> f64 {
+                *self.0.lock().unwrap()
+            }
+        }
+        let volume = Arc::new(Mutex::new(1.0));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mut stage = Processing::new(
+            Box::new(RecordedSink(Arc::clone(&recorded), Arc::default())),
+            crate::sink::AudioControl::new(crate::sink::DEFAULT_BUFFER_MS),
+            Box::new(Slider(Arc::clone(&volume))),
+            false,
+            crate::eq::shared(),
+        );
+        // A rising ramp, every frame its own value.
+        let ramp: Vec<f64> = (0..3 * 2048).map(|i| f64::from(i / 2) / 8192.0).collect();
+        for (block, level) in ramp.chunks(2048).zip([1.0, 0.0, 1.0]) {
+            *volume.lock().unwrap() = level;
+            stage
+                .write(Packet::new(DEFAULT_RATE, block.to_vec()))
+                .unwrap();
+        }
+        let recorded = recorded.lock().unwrap();
+        // Only the limiter's look-ahead of 353 frames delays it.
+        assert_eq!(recorded.len(), ramp.len());
+        let wrong = recorded[706..]
+            .iter()
+            .zip(&ramp)
+            .position(|(heard, sent)| heard != sent);
+        assert_eq!(wrong, None, "a sample out of its place");
     }
 
     #[test]

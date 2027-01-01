@@ -88,7 +88,7 @@ fn blend(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
     egui::Color32::from(egui::Rgba::from(from) * (1.0 - t) + egui::Rgba::from(to) * t)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct LyricsCacheKey {
     uri: String,
     synced: bool,
@@ -96,7 +96,7 @@ struct LyricsCacheKey {
     width_q: u32,
     font_q: u32,
     ppp_bits: u32,
-    font_sig: u64,
+    fonts: super::font_stamp::FontStamp,
 }
 
 #[derive(Clone)]
@@ -128,20 +128,6 @@ fn hash_lyric_text(text: &str) -> u64 {
     hasher.finish()
 }
 
-fn font_signature(ctx: &egui::Context, font: &egui::FontId) -> u64 {
-    use std::hash::{Hash, Hasher};
-    ctx.fonts(|fonts| {
-        let defs = fonts.definitions();
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        font.family.hash(&mut hasher);
-        defs.font_data.len().hash(&mut hasher);
-        if let Some(family) = defs.families.get(&font.family) {
-            family.hash(&mut hasher);
-        }
-        hasher.finish()
-    })
-}
-
 impl LyricsGalleyCache {
     pub(super) fn take(ctx: &egui::Context, id: egui::Id) -> Self {
         ctx.data_mut(|d| d.remove_temp::<Self>(id).unwrap_or_default())
@@ -163,7 +149,7 @@ impl LyricsGalleyCache {
         let width_q = (wrap_width * 4.0).round().max(0.0) as u32;
         let font_q = (font.size * 100.0).round().max(0.0) as u32;
         let ppp_bits = ctx.pixels_per_point().to_bits();
-        let font_sig = font_signature(ctx, font);
+        let fonts = super::font_stamp::FontStamp::current(ctx);
         let matches = self.key.as_ref().is_some_and(|k| {
             k.uri == uri
                 && k.synced == synced
@@ -171,7 +157,7 @@ impl LyricsGalleyCache {
                 && k.width_q == width_q
                 && k.font_q == font_q
                 && k.ppp_bits == ppp_bits
-                && k.font_sig == font_sig
+                && k.fonts == fonts
         });
         if !matches {
             self.key = Some(LyricsCacheKey {
@@ -181,7 +167,7 @@ impl LyricsGalleyCache {
                 width_q,
                 font_q,
                 ppp_bits,
-                font_sig,
+                fonts,
             });
             self.lines.clear();
             self.lines.resize(line_count, None);
@@ -291,6 +277,11 @@ fn paint_line_colored(
 }
 
 pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
+    let on = super::on_region::beside_page(&app.palette);
+    super::on_region::with(app, ui, on, beside);
+}
+
+fn beside(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let fit = super::yielding_panel(
         ui.ctx(),
@@ -376,10 +367,11 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
     });
     let edge = response.response.rect;
     if let Some(nt) = native.as_deref() {
-        let native_stroke = crate::native_theme::paint::region_stroke(nt);
-        if !(native_painted && native_stroke.is_some()) {
-            let stroke =
-                native_stroke.unwrap_or_else(|| egui::Stroke::new(1.0, palette.hairline()));
+        let queue = crate::native_theme::RegionKind::Queue;
+        let edged = nt.edge_of(queue).is_said();
+        if !(native_painted && edged) {
+            let own = egui::Stroke::new(1.0, palette.hairline());
+            let stroke = nt.edge_of(queue).stroke(own);
             ui.painter()
                 .vline(edge.left() + stroke.width * 0.5, edge.y_range(), stroke);
         }
@@ -614,7 +606,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
 /// The words beside the cover in the now-playing view's Lyrics tab: big
 /// bold lines, the sung one white and the rest faded, scrolling smoothly.
 pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
-    let palette = theme::Palette::dark();
+    let palette = super::now_playing::ink(ui.ctx()).palette;
     let Some(now) = app.now_playing() else {
         widgets::empty_state(
             ui,
@@ -1263,9 +1255,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn lyrics_galley_cache_reuses_galleys_and_respects_colors() {
-        let root = crate::paths::unique_test_dir("lyrics-galley-cache");
+    /// An app playing a song with three timed lines.
+    fn app_with_lyrics(root: &std::path::Path) -> App {
         let mut app = App::new(
             &crate::backend::Waker::default(),
             crate::paths::AppDirs {
@@ -1315,7 +1306,87 @@ mod tests {
             ],
             ..Default::default()
         }));
+        app
+    }
 
+    /// The lyrics laid out once are laid out again when the font texture is
+    /// made anew: after a switch from dark to light, and once so many
+    /// letters were drawn that egui starts it over. They kept pointing at
+    /// where their letters had been, and other letters showed in their
+    /// place until the next song.
+    #[test]
+    fn lyrics_show_their_own_letters_once_the_font_texture_is_new() {
+        let root = crate::paths::unique_test_dir("lyrics-own-letters");
+        let mut app = app_with_lyrics(&root);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::apply(&ctx, &theme::Palette::dark());
+        let places = |galley: &egui::Galley| -> Vec<egui::Pos2> {
+            galley
+                .rows
+                .iter()
+                .flat_map(|row| row.visuals.mesh.vertices.iter().map(|v| v.uv))
+                .collect()
+        };
+        let mut frame = |what: &str| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    // The rest of the app draws other letters first, so the
+                    // lyrics' lie elsewhere in each texture.
+                    ui.label(what);
+                    contents(&mut app, ui);
+                },
+            );
+            out.textures_delta.clear();
+            let lines: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains("line of the song") => {
+                        Some(std::sync::Arc::clone(&t.galley))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lines.len(), 3, "{what}");
+            for line in lines {
+                let now = ctx.fonts_mut(|f| f.layout_job((*line.job).clone()));
+                assert_eq!(places(&line), places(&now), "{what}: {}", line.text());
+            }
+        };
+        for _ in 0..3 {
+            frame("dark");
+        }
+        theme::apply(&ctx, &theme::Palette::light());
+        for _ in 0..3 {
+            frame("light");
+        }
+        let mut size = 200.0;
+        while ctx.fonts(|f| f.font_atlas_fill_ratio()) <= 0.8 {
+            ctx.fonts_mut(|f| {
+                let all = ('!'..='~').collect();
+                f.layout_no_wrap(all, egui::FontId::proportional(size), egui::Color32::WHITE)
+            });
+            size += 1.0;
+        }
+        for _ in 0..3 {
+            frame("a full texture");
+        }
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lyrics_galley_cache_reuses_galleys_and_respects_colors() {
+        let root = crate::paths::unique_test_dir("lyrics-galley-cache");
+        let mut app = app_with_lyrics(&root);
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let run_panel = |app: &mut App, width: f32| {

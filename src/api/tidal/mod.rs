@@ -2176,8 +2176,9 @@ impl TidalClient {
                 // Live 2026-10-18: TIDAL's v1 read of a playlist that holds
                 // a video answers 500, and the edit starts with that read.
                 // Songs for the end of the list go in through the same
-                // relationship a video does.
-                Err(ApiError::Status { status, .. }) if status >= 500 && position.is_none() => {
+                // relationship a video does. Only for that answer: a gateway
+                // error (502, 504) can follow a write TIDAL already made.
+                Err(ApiError::Status { status: 500, .. }) if position.is_none() => {
                     let tracks: Vec<(&str, &str)> =
                         ids.iter().map(|track| ("tracks", *track)).collect();
                     self.add_playlist_relationship(id, &tracks).await?;
@@ -2230,6 +2231,9 @@ impl TidalClient {
         let wanted: HashSet<&str> = uris.iter().map(String::as_str).collect();
         let mut indices = Vec::new();
         let mut offset = 0;
+        // The positions must be those of the list as it is now, not of one
+        // read a moment ago.
+        self.forget_playlist_read(id);
         loop {
             let page = self.playlist_items(id, offset, ITEMS_LIMIT).await?;
             for (position, item) in page.items.iter().enumerate() {
@@ -2285,7 +2289,9 @@ impl TidalClient {
                 .await;
             match reply {
                 Ok(reply) => updated = last_updated(&reply.body).or(updated),
-                Err(ApiError::Status { status, .. }) if status >= 500 => {
+                // Not on a gateway error: the songs may be gone already, and
+                // their positions now hold others.
+                Err(ApiError::Status { status: 500, .. }) => {
                     let remaining = &indices[chunk_idx * REMOVE_CHUNK..];
                     self.remove_playlist_indices_via_v2(id, remaining).await?;
                     return Ok(updated);
@@ -2321,7 +2327,7 @@ impl TidalClient {
             .await;
         match reply {
             Ok(reply) => Ok(last_updated(&reply.body)),
-            Err(ApiError::Status { status, .. }) if status >= 500 => {
+            Err(ApiError::Status { status: 500, .. }) => {
                 self.reorder_playlist_via_v2(id, range_start, insert_before)
                     .await?;
                 Ok(None)
@@ -2691,6 +2697,7 @@ impl TidalClient {
         }
         let mut retry = Some(call.clone());
         let items = playlist_items_path(path).filter(|_| method_is_get);
+        let written = playlist_of_path(path).filter(|_| !method_is_get);
         if let Some(id) = items
             && self.playlist_is_v1_broken(id)
             && let Some(body) = self.playlist_items_for_plugin(id, query).await
@@ -2698,7 +2705,11 @@ impl TidalClient {
             return Ok((200, body, None));
         }
         loop {
-            match self.send_keeping(call, true).await {
+            let sent = self.send_keeping(call, true).await;
+            if let Some(id) = written {
+                self.forget_playlist_read(id);
+            }
+            match sent {
                 Ok(reply) if reply.status >= 500 && items.is_some() => {
                     if let Some(body) = self
                         .playlist_items_for_plugin(items.unwrap_or_default(), query)
@@ -2778,11 +2789,16 @@ impl TidalClient {
     ) -> Result<(u16, String, Option<String>)> {
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|_| ApiError::Decode("the request method".into()))?;
+        let written = playlist_of_path(target).filter(|_| method != Method::GET);
         let mut call = Call::openapi(method, format!("{}/{target}", self.openapi_base));
         call.as_written = true;
         call.headers = headers;
         call.json_api = body;
-        match self.send_keeping(call, true).await {
+        let sent = self.send_keeping(call, true).await;
+        if let Some(id) = written {
+            self.forget_playlist_read(id);
+        }
+        match sent {
             Ok(reply) => Ok((reply.status, reply.body, reply.etag)),
             Err(ApiError::Status { status, message }) => {
                 let body = serde_json::json!({ "status": status, "userMessage": message });
@@ -4351,6 +4367,13 @@ fn playlist_items_path(path: &str) -> Option<&str> {
         .strip_prefix("playlists/")?
         .strip_suffix("/items")?;
     (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+/// The playlist a `playlists/{id}...` address is about.
+fn playlist_of_path(path: &str) -> Option<&str> {
+    let path = path.split('?').next().unwrap_or_default();
+    let rest = path.trim_start_matches('/').strip_prefix("playlists/")?;
+    rest.split('/').next().filter(|id| !id.is_empty())
 }
 
 fn last_updated(body: &str) -> Option<String> {

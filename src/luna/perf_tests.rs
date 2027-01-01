@@ -48,6 +48,7 @@ fn large_host_tree(row_count: usize, rect_offset: f32) -> HostTree {
             rect: Some([0.0, i as f32 * 40.0 + rect_offset, 800.0, 40.0]),
             value: None,
             scroll: None,
+            stand_in: false,
         });
         for j in 0..3 {
             t.nodes.push(HostNode {
@@ -62,6 +63,7 @@ fn large_host_tree(row_count: usize, rect_offset: f32) -> HostTree {
                 rect: Some([j as f32 * 100.0, i as f32 * 40.0 + rect_offset, 100.0, 40.0]),
                 value: None,
                 scroll: None,
+                stand_in: false,
             });
         }
     }
@@ -102,6 +104,7 @@ fn host_tree_wire_fast_path_on_large_aligned_and_shifted_trees() {
             rect: Some([0.0, 0.0, 10.0, 10.0]),
             value: None,
             scroll: None,
+            stand_in: false,
         },
     );
     let wire_shifted = serde_json::to_value(shifted.wire(Some(&b))).unwrap();
@@ -257,6 +260,7 @@ setTimeout(run, 10);
         rect: Some([0.0, 0.0, 40.0, 40.0]),
         value: None,
         scroll: None,
+        stand_in: false,
     });
     luna.sync_dom(Arc::new(t));
     let r = results_until(&luna, &dir, 15, |v| v.get("after").is_some());
@@ -350,6 +354,7 @@ setTimeout(go, 10);
         rect: Some([0.0, 0.0, 20.0, 20.0]),
         value: None,
         scroll: None,
+        stand_in: false,
     });
     luna.sync_dom(Arc::new(t));
     let r = results_until(&luna, &dir, 15, |v| v.get("removed").is_some());
@@ -1156,6 +1161,7 @@ setup();
         rect: Some([0.0, 0.0, 40.0, 20.0]),
         value: None,
         scroll: None,
+        stand_in: false,
     });
     luna.sync_dom(Arc::new(t0));
     let _o0 = overlay_until(&luna, 15, |o| {
@@ -1176,6 +1182,7 @@ setup();
         rect: Some([0.0, 0.0, 40.0, 20.0]),
         value: None,
         scroll: None,
+        stand_in: false,
     });
     luna.sync_dom(Arc::new(t1));
     let _o1 = overlay_until(&luna, 15, |o| {
@@ -1199,6 +1206,7 @@ setup();
         rect: Some([0.0, 0.0, 40.0, 20.0]),
         value: None,
         scroll: None,
+        stand_in: false,
     });
     luna.sync_dom(Arc::new(t2));
     let o2 = overlay_until(&luna, 15, |o| {
@@ -1636,6 +1644,7 @@ setTimeout(ready, 10);
         rect: Some([10.0, 10.0, 80.0, 30.0]),
         value: None,
         scroll: None,
+        stand_in: false,
     });
     t.nodes.push(HostNode {
         key: "tidal-plain-btn".into(),
@@ -1646,6 +1655,7 @@ setTimeout(ready, 10);
         rect: Some([100.0, 10.0, 80.0, 30.0]),
         value: None,
         scroll: None,
+        stand_in: false,
     });
     luna.sync_dom(Arc::new(t));
     let r = results_until(&luna, &dir, 15, |v| v.get("detachedActive").is_some());

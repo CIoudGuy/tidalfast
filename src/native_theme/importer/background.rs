@@ -1,27 +1,33 @@
 //! Multi-layer canvas background extraction & strict wallpaper URI validation.
 
-use std::collections::BTreeMap;
-
 use egui::Color32;
 
 use crate::ui::plugin_slots::css;
 use crate::ui::theme_gradient;
 
 use super::super::resolve::relative_luminance;
-use super::super::schema::{BackgroundLayer, BackgroundSpec, WallpaperSource};
-use super::extract::{resolve_color, resolve_expr};
-use super::parse::REF_VIEWPORT;
+use super::super::schema::{
+    BackgroundLayer, BackgroundSpec, MAX_GRADIENT_STOPS, WallpaperSource, thin_stops,
+};
+use super::extract::{Vars, resolve_color, resolve_expr, resolve_image_expr};
+use super::looks::Looks;
+use super::page::View;
+use super::parse::{REF_VIEWPORT, words};
 use super::targets::{Cascade, ParsedPass, Pseudo, Target};
 use super::{blend, opaque_over};
 
 const MAX_DATA_URI_BYTES: usize = 2 * 1024 * 1024;
-const IMPORTER_MAX_BG_LAYERS: usize = 16;
+pub(super) const IMPORTER_MAX_BG_LAYERS: usize = 16;
+/// How many of a background's images are read, from the top.
+const MAX_IMAGES: usize = 64;
+/// How long the text of a gradient may be.
+const MAX_GRADIENT_TEXT: usize = 64 * 1024;
 const MAX_DOTS_SPACING: f32 = 2048.0;
 const EM: f32 = 14.0;
 
 pub(super) fn extract_background_layers(
     pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
+    vars: &Vars,
     light: bool,
     warnings: &mut Vec<String>,
 ) -> (Option<Color32>, Vec<BackgroundLayer>, bool, bool) {
@@ -54,7 +60,8 @@ pub(super) fn extract_background_layers(
 /// `.now-playing-background-container`, etc.) when explicitly styled by CSS.
 pub(super) fn extract_now_playing_bg(
     pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
+    looks: &Looks,
+    vars: &Vars,
     light: bool,
 ) -> (bool, Option<BackgroundSpec>) {
     let mut base_fill = None;
@@ -71,6 +78,21 @@ pub(super) fn extract_now_playing_bg(
                 hides_stock = true;
             }
         }
+    }
+    let boxes: Vec<usize> = ["now-playing-background", "now-playing-background:scrim"]
+        .into_iter()
+        .filter_map(|k| looks.element(View::NowPlaying, k))
+        .collect();
+    let page = super::parts::canvas(
+        looks,
+        View::NowPlaying,
+        &boxes,
+        Color32::BLACK,
+        &mut warnings,
+    );
+    if page.explicit {
+        let base = page.base.unwrap_or(Color32::TRANSPARENT);
+        return (true, Some(build_background_spec(base, page.layers, false)));
     }
     let (mut has_bg, _) = collect_target_bg(
         pass,
@@ -104,7 +126,7 @@ pub(super) fn extract_now_playing_bg(
     (true, Some(spec))
 }
 
-fn layer_matches_opaque_base(layer: &BackgroundLayer, base: Color32) -> bool {
+pub(super) fn layer_matches_opaque_base(layer: &BackgroundLayer, base: Color32) -> bool {
     if base.a() < 240 {
         return false;
     }
@@ -119,7 +141,7 @@ fn layer_matches_opaque_base(layer: &BackgroundLayer, base: Color32) -> bool {
 fn collect_target_bg(
     pass: &ParsedPass,
     target: Target,
-    vars: &BTreeMap<String, String>,
+    vars: &Vars,
     light: bool,
     base_fill: &mut Option<Color32>,
     layers: &mut Vec<BackgroundLayer>,
@@ -209,11 +231,7 @@ fn collect_target_bg(
 
 /// Extracts an average tint + alpha from a region's `background-image`
 /// gradient when its `background-color` is transparent (e.g. gradient cards).
-pub(super) fn region_gradient_tint(
-    casc: &Cascade,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-) -> Option<Color32> {
+pub(super) fn region_gradient_tint(casc: &Cascade, vars: &Vars, light: bool) -> Option<Color32> {
     let (raw_img, from_shorthand) = active_bg_image(casc)?;
     let mut warnings = Vec::new();
     let resolved = expand_bg_layers(raw_img, from_shorthand, vars, light);
@@ -257,6 +275,120 @@ pub(super) fn region_gradient_tint(
     ))
 }
 
+/// The colour a background image leaves on a region on average.
+pub(super) fn gradient_tint(item: &str) -> Option<Color32> {
+    if !item.to_ascii_lowercase().contains("gradient(") {
+        return None;
+    }
+    let (BackgroundLayer::Linear { stops, .. } | BackgroundLayer::Radial { stops, .. }) =
+        parse_bg_layer(item.trim(), None, &mut Vec::new())?
+    else {
+        return None;
+    };
+    const STEPS: usize = 16;
+    let mut sum = [0.0f32; 4];
+    for i in 0..STEPS {
+        let c = stop_color(&stops, (i as f32 + 0.5) / STEPS as f32);
+        for (s, v) in sum.iter_mut().zip(c) {
+            *s += v;
+        }
+    }
+    if sum[3] <= 0.5 {
+        return None;
+    }
+    let ch = |i: usize| (sum[i] / sum[3] * 255.0).round() as u8;
+    Some(Color32::from_rgba_unmultiplied(
+        ch(0),
+        ch(1),
+        ch(2),
+        (sum[3] / STEPS as f32).round() as u8,
+    ))
+}
+
+/// The colour at `t`, its channels weighted by alpha.
+fn stop_color(stops: &[(f32, Color32)], t: f32) -> [f32; 4] {
+    let ink = |c: Color32| {
+        let [r, g, b, a] = c.to_srgba_unmultiplied().map(f32::from);
+        [r * a / 255.0, g * a / 255.0, b * a / 255.0, a]
+    };
+    let Some(&(first, c)) = stops.first() else {
+        return [0.0; 4];
+    };
+    let mut prev = (first, ink(c));
+    for &(p, c) in stops {
+        let c = ink(c);
+        if t <= p {
+            let k = if p > prev.0 {
+                (t - prev.0) / (p - prev.0)
+            } else {
+                1.0
+            };
+            let k = k.clamp(0.0, 1.0);
+            return std::array::from_fn(|i| prev.1[i] + (c[i] - prev.1[i]) * k);
+        }
+        prev = (p, c);
+    }
+    prev.1
+}
+
+/// The images of a `background-image`, the top one first.
+pub(super) fn images(list: &str) -> Vec<&str> {
+    css::split_top_iter(list, ',').take(MAX_IMAGES).collect()
+}
+
+/// The layers of a `background-image`, the bottom one first, faded and
+/// blurred with the box that carries them.
+pub(super) fn layers_of(
+    list: &str,
+    size: Option<&str>,
+    opacity: f32,
+    blur: f32,
+    warnings: &mut Vec<String>,
+) -> Vec<BackgroundLayer> {
+    let sizes: Vec<&str> = size.map(|s| css::split_top(s, ',')).unwrap_or_default();
+    let mut out = Vec::new();
+    for (i, item) in images(list).into_iter().enumerate() {
+        let item = item.trim();
+        if item.is_empty() || item.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let size = (!sizes.is_empty()).then(|| sizes[i % sizes.len()].trim());
+        let Some(mut layer) = parse_bg_layer(item, size, warnings) else {
+            continue;
+        };
+        let fade = |c: &mut Color32| {
+            let [r, g, b, a] = c.to_srgba_unmultiplied();
+            *c = Color32::from_rgba_unmultiplied(r, g, b, (f32::from(a) * opacity).round() as u8);
+        };
+        match &mut layer {
+            BackgroundLayer::Linear { stops, .. } | BackgroundLayer::Radial { stops, .. } => {
+                if opacity < 1.0 {
+                    stops.iter_mut().for_each(|(_, c)| fade(c));
+                }
+                if stops.iter().all(|(_, c)| c.a() == 0) {
+                    continue;
+                }
+            }
+            BackgroundLayer::Dots { color, .. } => {
+                if opacity < 1.0 {
+                    fade(color);
+                }
+            }
+            BackgroundLayer::Wallpaper {
+                opacity: o,
+                blur_px,
+                ..
+            } => {
+                *o *= opacity;
+                *blur_px = blur;
+            }
+        }
+        out.push(layer);
+    }
+    out.reverse();
+    out
+}
+
 fn active_bg_image(casc: &Cascade) -> Option<(&str, bool)> {
     if let Some(img) = casc.get("background-image")
         && !img.trim().is_empty()
@@ -275,24 +407,25 @@ fn active_bg_image(casc: &Cascade) -> Option<(&str, bool)> {
 
 /// Splits comma-separated `background-image` layers BEFORE resolving `var()`
 /// so 9–16 layer rules never exhaust `css::resolve_vars_cow`'s replacement cap.
-fn expand_bg_layers(
-    raw_img: &str,
-    from_shorthand: bool,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-) -> Vec<String> {
+fn expand_bg_layers(raw_img: &str, from_shorthand: bool, vars: &Vars, light: bool) -> Vec<String> {
     let mut out = Vec::new();
-    for raw_item in css::split_top_iter(raw_img, ',') {
+    // Room for a picture or two, which may stand in a variable.
+    let mut text_left = 3 * MAX_DATA_URI_BYTES;
+    for raw_item in images(raw_img) {
         let trimmed = raw_item.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
             continue;
         }
-        let kept = theme_gradient::keep_spin_cow(trimmed, vars);
-        let resolved = resolve_expr(&kept, vars, light);
+        let kept = theme_gradient::keep_spin_cow(trimmed, vars.as_map());
+        let resolved = resolve_image_expr(&kept, vars, light);
         if resolved.is_empty() || resolved.eq_ignore_ascii_case("none") {
             continue;
         }
-        for sub in css::split_top_iter(&resolved, ',') {
+        let Some(left) = text_left.checked_sub(resolved.len()) else {
+            break;
+        };
+        text_left = left;
+        for sub in images(&resolved) {
             let item = sub.trim();
             if item.is_empty() || item.eq_ignore_ascii_case("none") {
                 continue;
@@ -308,7 +441,7 @@ fn expand_bg_layers(
 }
 
 fn shorthand_solid_color(item: &str) -> Option<Color32> {
-    for tok in css::words_iter(item) {
+    for tok in words(item) {
         let tl = tok.to_ascii_lowercase();
         if tl.contains("gradient(") || tl.contains("url(") {
             continue;
@@ -353,6 +486,9 @@ fn parse_bg_layer(
             blur_px: 0.0,
         });
     }
+    if item.len() > MAX_GRADIENT_TEXT {
+        return None;
+    }
     let normalized = separate_glued_stops(item);
     let item = normalized.as_str();
     let lower = item.to_ascii_lowercase();
@@ -365,23 +501,85 @@ fn parse_bg_layer(
         }
         return parse_radial_layer(item);
     }
-    if let Some(g) = theme_gradient::parse_any_cached(item) {
+    let gradient = theme_gradient::parse_any_cached(item).or_else(|| {
+        let patched = replace_unresolved_var_angle(item)?;
+        theme_gradient::parse_any_cached(&patched)
+    });
+    if let Some(g) = gradient {
+        // Stops at lengths, and lines that repeat, need the canvas's size.
+        let line = theme_gradient::line_length(&g, REF_VIEWPORT.into());
+        let repeats = theme_gradient::repeats(&g);
+        let g = theme_gradient::for_line(&g, line);
+        let mut stops = g.stops.clone();
+        thin_stops(&mut stops);
         return Some(BackgroundLayer::Linear {
             angle_deg: g.angle,
-            stops: g.stops.clone(),
-            oklab: g.oklab,
-        });
-    }
-    if let Some(patched) = replace_unresolved_var_angle(item)
-        && let Some(g) = theme_gradient::parse_any_cached(&patched)
-    {
-        return Some(BackgroundLayer::Linear {
-            angle_deg: g.angle,
-            stops: g.stops.clone(),
+            stops: fit_stops(stops, repeats),
             oklab: g.oklab,
         });
     }
     parse_linear_fallback(item, &lower)
+}
+
+/// `stops` as no more than a theme holds. Where there are more, each of those
+/// left is the gradient's colour around it on average, so a long ramp keeps its
+/// shape. Stripes that repeat so often are too fine to tell apart, and come out
+/// as their mix.
+fn fit_stops(stops: Vec<(f32, Color32)>, repeats: bool) -> Vec<(f32, Color32)> {
+    const N: usize = MAX_GRADIENT_STOPS;
+    let (first, last) = match (stops.first(), stops.last()) {
+        (Some((first, _)), Some((last, _))) if stops.len() > N => (*first, *last),
+        _ => return stops,
+    };
+    let ink = |i: usize| stops[i].1.to_array().map(f64::from);
+    // What the colours come to from the first stop up to each one.
+    let mut sums = vec![[0.0f64; 4]];
+    for i in 1..stops.len() {
+        let (a, b, so_far) = (ink(i - 1), ink(i), sums[i - 1]);
+        let half = f64::from(stops[i].0 - stops[i - 1].0) / 2.0;
+        sums.push(std::array::from_fn(|k| so_far[k] + (a[k] + b[k]) * half));
+    }
+    let up_to = |t: f32| -> [f64; 4] {
+        let i = stops.partition_point(|(p, _)| *p <= t).saturating_sub(1);
+        let (a, past) = (ink(i), f64::from(t - stops[i].0));
+        let slope = match stops.get(i + 1) {
+            Some((next, _)) if past > 0.0 && (*next - stops[i].0).abs() > 1e-6 => {
+                past / f64::from(next - stops[i].0)
+            }
+            _ => 0.0,
+        };
+        let b = ink((i + 1).min(stops.len() - 1));
+        std::array::from_fn(|k| {
+            let there = a[k] + (b[k] - a[k]) * slope;
+            sums[i][k] + (a[k] + there) / 2.0 * past
+        })
+    };
+    let mean = |from: f32, to: f32| {
+        if (to - from).abs() <= 1e-6 {
+            let i = stops.partition_point(|(p, _)| *p <= from).saturating_sub(1);
+            return stops[i].1;
+        }
+        let (a, b) = (up_to(from), up_to(to));
+        let [r, g, b, a] = std::array::from_fn(|k| {
+            ((b[k] - a[k]) / f64::from(to - from))
+                .round()
+                .clamp(0.0, 255.0) as u8
+        });
+        Color32::from_rgba_premultiplied(r, g, b, a)
+    };
+    if repeats {
+        let c = mean(first, last);
+        return vec![(0.0, c), (1.0, c)];
+    }
+    let end = last.max(1.0);
+    let step = end / (N - 1) as f32;
+    (0..N)
+        .map(|i| {
+            let at = i as f32 * step;
+            let around = ((at - step / 2.0).max(0.0), (at + step / 2.0).min(end));
+            (at, mean(around.0, around.1))
+        })
+        .collect()
 }
 
 fn replace_unresolved_var_angle(item: &str) -> Option<String> {
@@ -432,7 +630,7 @@ fn parse_linear_fallback(item: &str, lower: &str) -> Option<BackgroundLayer> {
             .collect();
         return Some(BackgroundLayer::Linear {
             angle_deg,
-            stops,
+            stops: fit_stops(stops, false),
             oklab: false,
         });
     }
@@ -461,7 +659,7 @@ pub(super) fn parse_safe_wallpaper(
             warnings.push("Ignored oversized data: wallpaper (> 2 MiB)".into());
             return None;
         }
-        let src = WallpaperSource::DataUri(u.to_string());
+        let src = WallpaperSource::DataUri(u.into());
         if src.is_safe() {
             return Some(src);
         }
@@ -601,39 +799,37 @@ fn parse_radial_layer(item: &str) -> Option<BackgroundLayer> {
         None => (hl.as_str(), ""),
     };
     let (cx, cy) = crate::ui::theme_motion::parse_position(at_str).unwrap_or((0.5, 0.5));
-    let center = [cx.clamp(0.0, 1.0), cy.clamp(0.0, 1.0)];
+    let center = [cx.clamp(-2.0, 3.0), cy.clamp(-2.0, 3.0)];
     let (rx, ry, is_circle) = parse_radial_radii(shape_str, center);
 
-    let mut stops = Vec::new();
-    let total = stops_raw.len();
-    for (idx, s) in stops_raw.iter().enumerate() {
+    let mut placed: Vec<(Option<f32>, Color32)> = Vec::new();
+    for s in stops_raw.iter().take(theme_gradient::MAX_STOPS) {
         let Some(col) = css::colors_in(s).first().copied() else {
             continue;
         };
-        let pos_opt = css::words_iter(s.trim())
+        let mut spots = css::words_iter(s.trim())
             .skip(1)
-            .find_map(parse_stop_fraction);
-        let pos = pos_opt.unwrap_or_else(|| {
-            if total <= 1 {
-                0.0
-            } else {
-                idx as f32 / (total - 1) as f32
-            }
-        });
-        stops.push((pos, col));
+            .filter_map(|w| parse_stop_fraction(w, rx * REF_VIEWPORT[0]))
+            .peekable();
+        if spots.peek().is_none() {
+            placed.push((None, col));
+        }
+        // `#fff 10% 20%` is the colour at both places.
+        placed.extend(spots.take(2).map(|p| (Some(p), col)));
     }
-    if stops.len() < 2 {
+    if placed.len() < 2 {
         return None;
     }
     Some(BackgroundLayer::Radial {
         center,
         radius: [rx, ry],
-        stops,
+        stops: fit_stops(theme_gradient::place(&placed), false),
         is_circle,
     })
 }
 
-fn parse_stop_fraction(tok: &str) -> Option<f32> {
+/// A stop's place as a fraction of the gradient's ray of `ray` points.
+fn parse_stop_fraction(tok: &str, ray: f32) -> Option<f32> {
     let w = tok.trim();
     if let Some(n) = w.strip_suffix('%') {
         return n
@@ -643,15 +839,16 @@ fn parse_stop_fraction(tok: &str) -> Option<f32> {
             .filter(|v| v.is_finite())
             .map(|v| (v / 100.0).clamp(0.0, 2.0));
     }
-    css::length(w, EM, REF_VIEWPORT[0], REF_VIEWPORT)
+    css::length(w, EM, ray, REF_VIEWPORT)
         .filter(|px| px.is_finite())
-        .map(|px| (px / REF_VIEWPORT[0]).clamp(0.0, 2.0))
+        .map(|px| (px / ray.max(1.0)).clamp(0.0, 2.0))
 }
 
 fn parse_radial_radii(shape: &str, center: [f32; 2]) -> (f32, f32, bool) {
     let mut vals = Vec::new();
     let mut has_circle = false;
     let mut has_ellipse = false;
+    let mut px_radius = None;
     for tok in shape.split_whitespace() {
         if tok == "circle" {
             has_circle = true;
@@ -661,12 +858,15 @@ fn parse_radial_radii(shape: &str, center: [f32; 2]) -> (f32, f32, bool) {
             && let Ok(n) = p.parse::<f32>()
             && n.is_finite()
         {
-            vals.push((n / 100.0).clamp(0.1, 2.0));
+            vals.push((n / 100.0).clamp(0.02, 4.0));
         } else if let Some(px) = css::length(tok, EM, 0.0, REF_VIEWPORT)
             && px.is_finite()
             && px > 0.0
         {
-            vals.push((px / REF_VIEWPORT[0]).clamp(0.1, 2.0));
+            // The second length of an ellipse is up and down.
+            let side = REF_VIEWPORT[vals.len().min(1)];
+            px_radius = vals.is_empty().then_some(px);
+            vals.push((px / side).clamp(0.02, 4.0));
         }
     }
     let is_circle = has_circle || (!has_ellipse && vals.len() == 1);
@@ -677,7 +877,10 @@ fn parse_radial_radii(shape: &str, center: [f32; 2]) -> (f32, f32, bool) {
     let s2 = std::f32::consts::SQRT_2;
     let (rx, ry) = match vals.as_slice() {
         [x, y, ..] => (*x, *y),
-        [r] => (*r, *r),
+        [r] => match px_radius {
+            Some(px) => (*r, (px / REF_VIEWPORT[1]).clamp(0.02, 4.0)),
+            None => (*r, *r),
+        },
         [] if shape.contains("closest-side") => (dx_near.clamp(0.1, 2.0), dy_near.clamp(0.1, 2.0)),
         [] if shape.contains("closest-corner") => (
             (dx_near * s2).clamp(0.1, 2.0),

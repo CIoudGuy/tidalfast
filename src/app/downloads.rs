@@ -359,17 +359,16 @@ impl App {
                 })
                 .collect(),
         };
-        let path = self.dirs.download_queue_file();
-        if saved.items.is_empty() && !saved.paused {
-            let _ = std::fs::remove_file(&path);
-            return;
-        }
+        // An emptied queue is written too, not removed: a removal here could
+        // be overtaken by an older write still waiting.
         match serde_json::to_string(&saved) {
-            Ok(text) => {
-                if let Err(error) = fastframe_file::write_private(&path, text) {
-                    log::warn!("could not write the download queue: {error}");
-                }
-            }
+            Ok(text) => self.writer.write(
+                "the download queue",
+                self.dirs.download_queue_file(),
+                text,
+                crate::file_writer::Access::Private,
+                None,
+            ),
             Err(error) => log::warn!("could not save the download queue: {error}"),
         }
     }
@@ -1082,12 +1081,13 @@ impl App {
 
     fn save_kept_collections(&self) {
         match serde_json::to_string(&self.downloads.collections) {
-            Ok(text) => {
-                if let Err(error) = fastframe_file::write_private(&self.dirs.downloads_file(), text)
-                {
-                    log::warn!("could not write the kept downloads: {error}");
-                }
-            }
+            Ok(text) => self.writer.write(
+                "the kept downloads",
+                self.dirs.downloads_file(),
+                text,
+                crate::file_writer::Access::Private,
+                None,
+            ),
             Err(error) => log::warn!("could not save the kept downloads: {error}"),
         }
     }
@@ -1684,6 +1684,7 @@ mod tests {
             first.receive_offline(OfflineEvent::Done { uri: uri(n) });
         }
         first.flush_download_queue(true);
+        first.flush_writes();
         first.backend.shutdown();
         let root = first.dirs.state.parent().unwrap().to_path_buf();
 
@@ -1705,6 +1706,46 @@ mod tests {
         );
         assert!(second.downloads.collection(&playlist).is_some());
         second.backend.shutdown();
+    }
+
+    /// The queue and the kept list go to the file writer: the interface
+    /// thread never waits for the disk, and the newest state is what stays.
+    #[test]
+    fn download_state_is_written_behind_the_interface() {
+        let mut app = app("writer");
+        playlist(&mut app, 3);
+        app.flush_writes();
+        let queue = app.dirs.download_queue_file();
+        let kept = app.dirs.downloads_file();
+        let _ = std::fs::remove_file(&queue);
+        let _ = std::fs::remove_file(&kept);
+
+        // The writer is busy: a save that wrote here would wait for it.
+        let release = app.writer.hold();
+        app.downloads.queue_dirty = true;
+        app.flush_download_queue(true);
+        app.save_kept_collections();
+        assert!(!queue.exists(), "the queue was written on the UI thread");
+        assert!(!kept.exists(), "the kept list was written on the UI thread");
+        drop(release);
+        app.flush_writes();
+        let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap();
+        assert!(read(&queue).contains("tidal:track:3"));
+        assert!(read(&kept).contains("tidal:playlist:big"));
+
+        // Emptied while the full queue still waits: the older one must not
+        // come back.
+        let release = app.writer.hold();
+        app.downloads.queue_dirty = true;
+        app.flush_download_queue(true);
+        app.downloads.queue.clear();
+        app.downloads.paused = false;
+        app.downloads.queue_dirty = true;
+        app.flush_download_queue(true);
+        drop(release);
+        app.flush_writes();
+        assert!(!read(&queue).contains("tidal:track:"));
+        app.backend.shutdown();
     }
 
     /// A list that comes back empty does not empty a kept playlist.

@@ -694,15 +694,27 @@ const ENTRIES: &[&str] = &[
     "__page_remove_css",
 ];
 
-const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fs_bytes", "__lunaInternal", "__luna_tick", "__luna_resolve", "__luna_dom", "__page_load", "__page_ipc", "__page_eval", "__page_insert_css", "__page_remove_css"]) delete globalThis[k];"#;
+const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fs_bytes", "__zlib", "__lunaInternal", "__luna_tick", "__luna_resolve", "__luna_dom", "__page_load", "__page_ipc", "__page_eval", "__page_insert_css", "__page_remove_css"]) delete globalThis[k];"#;
 
 /// The shims a page runs, in order: the browser-ish globals, the document
 /// and the cascade (in page mode, set in between), then `page.js`.
 const PAGE_SHIMS: &[(&str, &str)] = &[
     ("prelude.js", include_str!("js/prelude.js")),
+    ("intl.js", include_str!("js/intl.js")),
+    ("encoding.js", include_str!("js/encoding.js")),
+    ("clone.js", include_str!("js/clone.js")),
+    ("streams.js", include_str!("js/streams.js")),
+    ("fetch.js", include_str!("js/fetch.js")),
+    ("crypto.js", include_str!("js/crypto.js")),
+    ("timing.js", include_str!("js/timing.js")),
+    ("shorthand.js", include_str!("js/shorthand.js")),
+    ("collections.js", include_str!("js/collections.js")),
     ("dom.js", include_str!("js/dom.js")),
+    ("tokens.js", include_str!("js/tokens.js")),
     ("css.js", include_str!("js/css.js")),
     ("webdom.js", include_str!("js/webdom.js")),
+    ("xhr.js", include_str!("js/xhr.js")),
+    ("webapi.js", include_str!("js/webapi.js")),
     ("page.js", include_str!("js/page.js")),
 ];
 
@@ -763,7 +775,7 @@ fn install(ctx: &Context, state: &Rc<State>) -> Result<Entries, String> {
                     if name == "dom.overlay" && arg.len() > MAX_OVERLAY_BYTES {
                         return json!({ "err": "the page is too large to show" }).to_string();
                     }
-                    let a: Value = serde_json::from_str(&arg).unwrap_or(Value::Null);
+                    let a: Value = super::text::from_script(&arg).unwrap_or(Value::Null);
                     match op(&s, &name, &a) {
                         Ok(v) => json!({ "ok": v }),
                         Err(e) => json!({ "err": e }),
@@ -795,6 +807,7 @@ fn install(ctx: &Context, state: &Rc<State>) -> Result<Entries, String> {
         .map_err(js)?;
         g.set("__eval", Function::new(ctx.clone(), eval_as).map_err(js)?)
             .map_err(js)?;
+        super::zlib::install(&ctx, &g).map_err(js)?;
         g.set(
             "__utf8_enc",
             Function::new(ctx.clone(), super::runtime::utf8_enc).map_err(js)?,
@@ -996,7 +1009,7 @@ fn op(s: &State, name: &str, a: &Value) -> Result<Value, String> {
 /// app's privileges fails them.
 fn op_async(s: &State, name: &str, arg: &str, id: f64) {
     if name == "page.stylesheet" {
-        let a: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+        let a: Value = super::text::from_script(arg).unwrap_or(Value::Null);
         let url = a["url"].as_str().unwrap_or_default().to_string();
         let own = s.own.clone();
         let window = s.window.id;
@@ -1032,7 +1045,7 @@ fn op_async(s: &State, name: &str, arg: &str, id: f64) {
         return;
     }
     if name == "page.invoke" {
-        let a: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+        let a: Value = super::text::from_script(arg).unwrap_or(Value::Null);
         let str_of = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or_default();
         let _ = s.luna.send(Msg::Page(FromPage::Ipc {
             window: s.window.id,
@@ -1133,9 +1146,10 @@ fn failure<'js>(ctx: &Ctx<'js>, e: CaughtError<'js>) -> String {
     match e {
         CaughtError::Exception(e) => {
             let msg = e.message().unwrap_or_else(|| "Error".into());
-            match e.stack() {
-                Some(s) if !s.is_empty() => format!("{msg}\n{s}"),
-                _ => msg,
+            let stack = e.stack().unwrap_or_default();
+            match super::caller::frames(&msg, &stack) {
+                "" => msg,
+                at => format!("{msg}\n{at}"),
             }
         }
         CaughtError::Value(v) => ctx

@@ -43,6 +43,8 @@ const INCLUDE: &str = "items,items.artists,items.albums,items.albums.coverArt,it
 pub(crate) struct V2Playlists {
     entries: HashMap<String, (Instant, std::sync::Arc<Vec<Value>>)>,
     broken: HashMap<String, Instant>,
+    /// Counts the edits: a list whose read an edit overtook is not kept.
+    edits: u64,
 }
 
 impl V2Playlists {
@@ -51,6 +53,11 @@ impl V2Playlists {
             .v2_playlists
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.edits += 1;
+        self.entries.remove(id);
     }
 
     fn insert_broken(&mut self, id: String, now: Instant) {
@@ -95,7 +102,7 @@ impl V2Playlists {
 impl TidalClient {
     /// The playlist's items were edited: forget what was read of it.
     pub(super) fn forget_playlist_read(&self, id: &str) {
-        V2Playlists::lock(self).entries.remove(id);
+        V2Playlists::lock(self).forget(id);
     }
 
     /// Whether `id` failed in v1 recently, so v2 is asked directly.
@@ -118,13 +125,14 @@ impl TidalClient {
         offset: u32,
         limit: u32,
     ) -> Result<String> {
-        let cached = {
+        let (cached, edits) = {
             let state = V2Playlists::lock(self);
-            state
+            let cached = state
                 .entries
                 .get(id)
                 .filter(|(at, _)| at.elapsed() < LIST_TTL)
-                .map(|(_, entries)| entries.clone())
+                .map(|(_, entries)| entries.clone());
+            (cached, state.edits)
         };
         let entries = match cached {
             Some(entries) => entries,
@@ -133,7 +141,9 @@ impl TidalClient {
                 let mut state = V2Playlists::lock(self);
                 let now = Instant::now();
                 state.insert_broken(id.to_string(), now);
-                state.insert_entries(id.to_string(), now, entries.clone());
+                if state.edits == edits {
+                    state.insert_entries(id.to_string(), now, entries.clone());
+                }
                 entries
             }
         };
@@ -238,15 +248,27 @@ impl TidalClient {
             ));
         }
         let url = format!("{}/playlists/{id}/relationships/items", self.openapi_base);
+        let mut sent = Ok(());
         for chunk in targets.chunks(super::REMOVE_CHUNK) {
             let body = json!({ "data": chunk });
-            self.send(Call::openapi(Method::DELETE, url.clone()).json_api(&body))
-                .await?;
+            sent = self
+                .send(Call::openapi(Method::DELETE, url.clone()).json_api(&body))
+                .await
+                .map(drop);
+            if sent.is_err() {
+                break;
+            }
         }
+        self.forget_v2_playlist(id);
+        sent
+    }
+
+    /// An edit of a playlist only v2 reads was sent. Also after an error: some
+    /// of it may be made, or all of it, when a gateway gave up waiting.
+    fn forget_v2_playlist(&self, id: &str) {
         let mut state = V2Playlists::lock(self);
         state.insert_broken(id.to_string(), Instant::now());
-        state.entries.remove(id);
-        Ok(())
+        state.forget(id);
     }
 
     /// Moves the playlist entry at `range_start` to before `insert_before`
@@ -304,12 +326,12 @@ impl TidalClient {
             json!({ "data": [moved] })
         };
         let url = format!("{}/playlists/{id}/relationships/items", self.openapi_base);
-        self.send(Call::openapi(Method::PATCH, url).json_api(&body))
-            .await?;
-        let mut state = V2Playlists::lock(self);
-        state.insert_broken(id.to_string(), Instant::now());
-        state.entries.remove(id);
-        Ok(())
+        let sent = self
+            .send(Call::openapi(Method::PATCH, url).json_api(&body))
+            .await
+            .map(drop);
+        self.forget_v2_playlist(id);
+        sent
     }
 }
 
@@ -527,6 +549,240 @@ mod tests {
         assert_eq!(minimal.is_playable, None);
         assert!(minimal.quality_tags.is_empty());
         assert_eq!(minimal.audio_quality, None);
+    }
+
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
+
+    /// A playlist that only v2 reads: `(track id, item id)` rows, and a
+    /// DELETE that takes rows out by their item id.
+    struct Server {
+        rows: Mutex<Vec<(u32, String)>>,
+        /// When set, the next read is answered with the rows as they were
+        /// when it arrived, once `release` is called.
+        hold_next: std::sync::atomic::AtomicBool,
+        /// Whether an edit is made and answered as by a gateway that gave up.
+        gives_up: std::sync::atomic::AtomicBool,
+        arrived: Notify,
+        release: Notify,
+    }
+
+    impl Server {
+        fn ids(&self) -> Vec<u32> {
+            self.rows.lock().unwrap().iter().map(|row| row.0).collect()
+        }
+
+        fn document(&self) -> String {
+            let rows = self.rows.lock().unwrap();
+            let data: Vec<Value> = rows
+                .iter()
+                .map(|(id, item)| json!({"id": id.to_string(), "type": "tracks", "meta": {"itemId": item}}))
+                .collect();
+            let included: Vec<Value> = rows
+                .iter()
+                .map(|(id, _)| json!({"id": id.to_string(), "type": "tracks", "attributes": {"title": format!("Song {id}"), "duration": "PT1M"}}))
+                .collect();
+            json!({ "data": data, "included": included }).to_string()
+        }
+
+        async fn answer(self: Arc<Self>, mut socket: tokio::net::TcpStream) {
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let body = loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&request).into_owned();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length || read == 0 {
+                        break text[end + 4..].to_string();
+                    }
+                }
+                if read == 0 {
+                    break String::new();
+                }
+            };
+            let answer = if request.starts_with(b"DELETE /playlists/p-1/items/") {
+                let text = String::from_utf8_lossy(&request);
+                let position = text["DELETE /playlists/p-1/items/".len()..]
+                    .split(['?', ' '])
+                    .next()
+                    .and_then(|number| number.parse::<usize>().ok())
+                    .unwrap();
+                self.rows.lock().unwrap().remove(position);
+                "{}".to_string()
+            } else if request.starts_with(b"DELETE ") {
+                let sent: Value = serde_json::from_str(&body).unwrap();
+                let gone: Vec<&str> = sent["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|entry| entry["meta"]["itemId"].as_str())
+                    .collect();
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .retain(|row| !gone.contains(&row.1.as_str()));
+                "{}".to_string()
+            } else {
+                let document = self.document();
+                if self
+                    .hold_next
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.arrived.notify_one();
+                    self.release.notified().await;
+                }
+                document
+            };
+            let status = if request.starts_with(b"DELETE ")
+                && self.gives_up.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                "504 Gateway Timeout"
+            } else {
+                "200 OK"
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",
+                answer.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    }
+
+    async fn playlist_server(ids: &[u32]) -> (Arc<Server>, Arc<TidalClient>) {
+        let server = Arc::new(Server {
+            rows: Mutex::new(ids.iter().map(|id| (*id, format!("item-{id}"))).collect()),
+            hold_next: false.into(),
+            gives_up: false.into(),
+            arrived: Notify::new(),
+            release: Notify::new(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let accepting = server.clone();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(accepting.clone().answer(socket));
+            }
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = TidalClient::with_bases(http, Arc::default(), &base, &base, &base);
+        let far = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let refresher = Arc::new(crate::auth::tidal::tests::FakeRefresher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail: false,
+        });
+        client.set_tokens(Some(crate::auth::tidal::TidalTokens::new(
+            crate::auth::tidal::tests::grant("tok", far),
+            refresher,
+            None,
+        )));
+        V2Playlists::lock(&client).insert_broken("p-1".into(), Instant::now());
+        (server, Arc::new(client))
+    }
+
+    async fn uris(client: &TidalClient) -> Vec<String> {
+        client
+            .playlist_tracks("p-1", 0, 100)
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|track| track.uri)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_read_that_started_before_an_edit_is_not_kept() {
+        let (server, client) = playlist_server(&[1, 2, 3]).await;
+        server
+            .hold_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let early = tokio::spawn({
+            let client = client.clone();
+            async move { uris(&client).await }
+        });
+        server.arrived.notified().await;
+        client.remove_playlist_indices("p-1", &[1]).await.unwrap();
+        server.release.notify_one();
+        assert_eq!(early.await.unwrap().len(), 3);
+        assert_eq!(uris(&client).await, ["tidal:track:1", "tidal:track:3"]);
+    }
+
+    /// A gateway that gave up answers with an error though the songs are gone:
+    /// the list is read again, not shown from before.
+    #[tokio::test]
+    async fn an_edit_that_failed_drops_the_list_too() {
+        let (server, client) = playlist_server(&[1, 2, 3]).await;
+        assert_eq!(uris(&client).await.len(), 3);
+        server
+            .gives_up
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            client
+                .remove_playlist_indices_via_v2("p-1", &[1])
+                .await
+                .is_err()
+        );
+        assert_eq!(uris(&client).await, ["tidal:track:1", "tidal:track:3"]);
+    }
+
+    #[tokio::test]
+    async fn a_plugins_edit_drops_the_list_read_before_it() {
+        let (_, client) = playlist_server(&[1, 2, 3]).await;
+        assert_eq!(uris(&client).await.len(), 3);
+        let (status, _, _) = client
+            .v1_call(
+                "DELETE",
+                "playlists/p-1/items/1",
+                &[],
+                &[],
+                Some("\"1\"".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(uris(&client).await, ["tidal:track:1", "tidal:track:3"]);
+        let body = json!({"data": [{"id": "3", "type": "tracks", "meta": {"itemId": "item-3"}}]});
+        client
+            .open_api_call(
+                "DELETE",
+                "playlists/p-1/relationships/items",
+                Vec::new(),
+                Some(body.to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(uris(&client).await, ["tidal:track:1"]);
+    }
+
+    #[tokio::test]
+    async fn removing_songs_finds_them_in_the_list_as_it_is_now() {
+        let (server, client) = playlist_server(&[1, 2, 3]).await;
+        assert_eq!(uris(&client).await.len(), 3);
+        // Another device puts a song in front of the list just read.
+        server.rows.lock().unwrap().insert(0, (9, "item-9".into()));
+        client
+            .remove_playlist_items("p-1", &["tidal:track:2".to_string()], None)
+            .await
+            .unwrap();
+        assert_eq!(server.ids(), [9, 1, 3]);
     }
 
     #[test]

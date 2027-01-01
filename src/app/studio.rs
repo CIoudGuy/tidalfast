@@ -373,10 +373,11 @@ impl App {
                 patch: draft.build_patch(),
             });
         }
+        // Kept until TIDAL takes it, so Save can send a failed one again.
         for (kind, pending) in [
-            (ProfileMediaKind::Avatar, draft.pending_avatar.take()),
-            (ProfileMediaKind::Banner, draft.pending_banner.take()),
-            (ProfileMediaKind::Logo, draft.pending_logo.take()),
+            (ProfileMediaKind::Avatar, draft.pending_avatar.clone()),
+            (ProfileMediaKind::Banner, draft.pending_banner.clone()),
+            (ProfileMediaKind::Logo, draft.pending_logo.clone()),
         ] {
             if let Some(media) = pending {
                 requests.push(StudioRequest::SetMedia {
@@ -476,9 +477,11 @@ impl App {
     }
 
     pub(super) fn handle_studio_response(&mut self, response: StudioResponse) {
+        // Edit profile's own read is of the artist alone.
+        let artist_only = matches!(response, StudioResponse::Profile(_));
         match response {
             StudioResponse::Home(result) | StudioResponse::Profile(result) => match result {
-                Ok(home) => {
+                Ok(mut home) => {
                     let artist_id = home.artist_id;
                     if let Some(draft) = self.studio.edit_draft.as_mut()
                         && !draft.is_dirty()
@@ -490,6 +493,17 @@ impl App {
                         fresh.sub_view = sub;
                         fresh.color_target = target;
                         *draft = fresh;
+                    }
+                    if artist_only {
+                        // The counts stay as the page read them; a page not
+                        // read yet is left to its own read.
+                        let Some(page) = self.studio.home.get() else {
+                            return;
+                        };
+                        home.upload_album_count = page.upload_album_count;
+                        home.upload_preview_covers = page.upload_preview_covers.clone();
+                        home.streams_28d = page.streams_28d;
+                        home.streams_28d_series = page.streams_28d_series.clone();
                     }
                     self.studio.home = Loadable::Loaded(home);
                     if matches!(self.page(), Page::Insights)
@@ -594,7 +608,17 @@ impl App {
                         self.studio.folder_listings.get_mut(&folder_id)
                         && let Some(folder) = listing.folder.as_mut()
                     {
-                        folder.name = name;
+                        folder.name = name.clone();
+                    }
+                    // The pages of the folders around it list it too.
+                    for listing in self.studio.folder_listings.values_mut() {
+                        if let Loadable::Loaded(listing) = listing {
+                            for folder in &mut listing.folders {
+                                if folder.id == folder_id {
+                                    folder.name = name.clone();
+                                }
+                            }
+                        }
                     }
                     self.studio.folder_toast = Some("Folder renamed".to_string());
                     self.load_upload_folder_items(self.studio.upload_filter, None);
@@ -605,6 +629,11 @@ impl App {
                 Ok(()) => {
                     self.studio.known_folders.remove(&folder_id);
                     self.studio.folder_listings.remove(&folder_id);
+                    for listing in self.studio.folder_listings.values_mut() {
+                        if let Loadable::Loaded(listing) = listing {
+                            listing.folders.retain(|folder| folder.id != folder_id);
+                        }
+                    }
                     if matches!(self.page(), Page::UploadFolder(open) if open == &folder_id) {
                         self.open(Page::Uploads);
                     }
@@ -634,6 +663,11 @@ impl App {
             match result {
                 Ok(new_url) => {
                     if let Some(kind) = media_kind {
+                        match kind {
+                            ProfileMediaKind::Avatar => draft.pending_avatar = None,
+                            ProfileMediaKind::Banner => draft.pending_banner = None,
+                            ProfileMediaKind::Logo => draft.pending_logo = None,
+                        }
                         let resolved = new_url.filter(|u| u.starts_with("http"));
                         if resolved.is_some() {
                             match kind {
@@ -668,5 +702,133 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::tidal::studio::{FolderListing, UploadFolder};
+    use crate::app::AppOptions;
+    use crate::model::Loadable;
+    use crate::paths::AppDirs;
+    use crate::settings::Settings;
+    use fastframe_shell::Waker;
+
+    fn app() -> App {
+        let root = crate::paths::unique_test_dir("studio-folders");
+        let mut app = App::new(
+            &Waker::default(),
+            AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app
+    }
+
+    fn folder(id: &str, name: &str) -> UploadFolder {
+        UploadFolder {
+            id: id.into(),
+            name: name.into(),
+            ..UploadFolder::default()
+        }
+    }
+
+    /// The page of a folder lists its own folders from what was read of it:
+    /// renaming or deleting one of them shows there at once.
+    #[test]
+    fn a_folder_inside_a_folder_is_renamed_and_deleted_on_its_parents_page() {
+        let mut app = app();
+        app.studio.folder_listings.insert(
+            "a".into(),
+            Loadable::Loaded(FolderListing {
+                folder: Some(folder("a", "A")),
+                folders: vec![folder("b", "B"), folder("c", "C")],
+                ..FolderListing::default()
+            }),
+        );
+        let names = |app: &App| {
+            app.studio.folder_listings["a"]
+                .get()
+                .unwrap()
+                .folders
+                .iter()
+                .map(|folder| folder.name.clone())
+                .collect::<Vec<_>>()
+        };
+        app.handle_studio_response(StudioResponse::FolderRenamed {
+            folder_id: "b".into(),
+            name: "New".into(),
+            result: Ok(()),
+        });
+        assert_eq!(names(&app), ["New", "C"]);
+        app.handle_studio_response(StudioResponse::FolderDeleted {
+            folder_id: "b".into(),
+            result: Ok(()),
+        });
+        assert_eq!(names(&app), ["C"]);
+        app.backend.shutdown();
+    }
+
+    /// Edit profile reads the artist alone; the page keeps what only its
+    /// own read knows.
+    #[test]
+    fn the_profile_read_for_editing_keeps_the_pages_counts() {
+        let mut app = app();
+        app.studio.home = Loadable::Loaded(crate::api::tidal::studio::StudioHome {
+            artist_id: 7,
+            display_name: "Old".into(),
+            upload_album_count: 3,
+            upload_preview_covers: vec!["c".into()],
+            streams_28d: 10,
+            ..Default::default()
+        });
+        app.handle_studio_response(StudioResponse::Profile(Ok(
+            crate::api::tidal::studio::StudioHome {
+                artist_id: 7,
+                display_name: "New".into(),
+                ..Default::default()
+            },
+        )));
+        let home = app.studio.home.get().unwrap();
+        assert_eq!(home.display_name, "New");
+        assert_eq!(home.upload_album_count, 3);
+        assert_eq!(home.upload_preview_covers, ["c"]);
+        assert_eq!(home.streams_28d, 10);
+        app.backend.shutdown();
+    }
+
+    /// A picture TIDAL did not take is still to be saved.
+    #[test]
+    fn a_picture_that_failed_to_save_is_still_pending() {
+        let mut app = app();
+        let mut draft =
+            crate::studio::ProfileEditDraft::from_home(&crate::api::tidal::studio::StudioHome {
+                artist_id: 7,
+                ..Default::default()
+            });
+        draft.set_pending_media(
+            ProfileMediaKind::Avatar,
+            Some((std::sync::Arc::from(vec![1u8]), "png".into())),
+            Some("bytes://a".into()),
+        );
+        app.studio.edit_draft = Some(draft);
+        app.save_profile_draft();
+        app.handle_studio_response(StudioResponse::MediaUpdated {
+            kind: ProfileMediaKind::Avatar,
+            result: Err(crate::api::ApiError::Network("down".into())),
+        });
+        let draft = app.studio.edit_draft.as_ref().unwrap();
+        assert!(draft.has_pending_media(), "Save has nothing left to send");
+        app.backend.shutdown();
     }
 }

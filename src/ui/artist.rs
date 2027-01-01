@@ -1035,7 +1035,9 @@ fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist, bio_height:
         credits: false,
         first: true,
     };
-    let fit = header_fit(ui.available_width(), true, set, false);
+    let mut fit = header_fit(ui.available_width(), true, set, false);
+    let words = [gettext(locale, "Play"), gettext(locale, "Shuffle")];
+    fit.widen_pills(ui, set, [&words[0], &words[1]]);
     let pill_rect = allocate_header(ui, &fit);
     note_controls_extent(ui, &artist.id, pill_rect);
     let btn_rect = pill_rect;
@@ -1372,7 +1374,8 @@ pub(super) fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
 /// portrait, 575 square, three times side by side and centred on the page.
 /// The middle copy is sharp and dimmed by 20 % at the top, the two beside it
 /// by 60 %; all of them fade to the page colour over the 480 points of the
-/// header, which TIDAL also blurs at its foot (not painted here).
+/// header, which TIDAL also blurs at its foot (not painted here). A native
+/// theme's page may be a gradient or a picture: there they fade out.
 pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
     let own_studio_url = (app.own_artist_id() == Some(id))
         .then(|| {
@@ -1416,6 +1419,12 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
     } else {
         480.0
     };
+    let fades_out = !custom_bg && crate::native_theme::is_active();
+    let foot = if fades_out {
+        egui::Color32::TRANSPARENT
+    } else {
+        palette.window
+    };
     let veil = Rect::from_min_size(page.min, vec2(page.width(), veil_h));
     let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(veil));
     layer.set_clip_rect(veil.intersect(ui.clip_rect()));
@@ -1428,7 +1437,7 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
             &layer,
             veil,
             egui::Color32::from_rgba_unmultiplied(12, 12, 12, 102),
-            palette.window,
+            foot,
         );
     }
     let first = page.center().x - PORTRAIT * 1.5;
@@ -1441,6 +1450,7 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
         }
         let mut copy_layer = layer.new_child(egui::UiBuilder::new().max_rect(copy));
         copy_layer.set_clip_rect(veil.intersect(copy).intersect(ui.clip_rect()));
+        let start = super::paint_list_end(&copy_layer);
         if index == 1.0 {
             widgets::paint_cover(
                 &copy_layer,
@@ -1475,11 +1485,27 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
                         widgets::CENTRED,
                     );
                 } else {
-                    widgets::paint_cover_wash(&copy_layer, &texture, copy, 0.0);
+                    // Its own black foot, or none where it fades out below.
+                    widgets::paint_cover_wash_blurred(
+                        &copy_layer,
+                        &texture,
+                        copy,
+                        if fades_out {
+                            (egui::Color32::WHITE, egui::Color32::WHITE)
+                        } else {
+                            widgets::veil_shade(0.0, egui::Color32::BLACK)
+                        },
+                        0.0,
+                        widgets::CENTRED,
+                    );
                 }
             }
         }
-        if !custom_bg {
+        if fades_out {
+            let (top, foot) = widgets::veil_shade(dim, foot);
+            let end = super::paint_list_end(&copy_layer);
+            widgets::multiply_painted(&copy_layer, start, end, veil, top, foot);
+        } else if !custom_bg {
             let shade = veil.intersect(copy);
             widgets::paint_vertical_gradient(
                 &copy_layer,
@@ -2058,7 +2084,8 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
         .artist_pages
         .get(id)
         .and_then(|page| followers_count(page, &artist));
-    let palette = app.palette;
+    let page = app.palette;
+    let palette = super::sticky::bar_palette(&page);
     let locale = app.locale;
     let bar = Rect::from_min_size(area.min, vec2(area.width(), super::sticky::BAR_HEIGHT));
     // The bar takes the pointer from the rows scrolling under it.
@@ -2072,29 +2099,12 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
     layer.set_clip_rect(bar.intersect(ui.clip_rect()));
     layer.multiply_opacity(fade);
     let ui = &mut layer;
+    if palette != page {
+        theme::apply_colors(ui, &palette);
+    }
+    app.palette = palette;
     if let Some(nt) = crate::native_theme::active() {
-        let painted = crate::native_theme::paint::paint_region_bg(
-            ui,
-            bar,
-            egui::CornerRadius::ZERO,
-            crate::native_theme::RegionKind::Topbar,
-            &nt,
-        );
-        if !painted {
-            let fill = if nt.has_canvas_bg() {
-                nt.palette.panel.gamma_multiply(0.92)
-            } else {
-                nt.palette.window
-            };
-            ui.painter().rect_filled(bar, 0.0, fill);
-        }
-        let line_stroke = crate::native_theme::paint::region_stroke(&nt)
-            .unwrap_or_else(|| egui::Stroke::new(1.0, palette.hairline()));
-        ui.painter().hline(
-            bar.x_range(),
-            bar.bottom() - line_stroke.width * 0.5,
-            line_stroke,
-        );
+        super::sticky::paint_native_bar(ui, bar, &nt, &palette);
     } else {
         ui.painter().rect_filled(bar, 0.0, palette.window);
         // TIDAL's blurred backdrop: the artist picture, blurred once and cached,
@@ -2305,6 +2315,7 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
         }
         super::collection::clear_button_style(ui);
     }
+    app.palette = page;
 }
 
 /// A button of the pinned header, TIDAL's element: a plugin's words are
@@ -3087,6 +3098,60 @@ mod tests {
             bottom.color,
             crate::theme::Palette::light().outline,
             "sticky_header bottom hairline must use palette.outline in light mode"
+        );
+    }
+
+    /// The rows scroll under the pinned header: under a theme whose top bar
+    /// is see-through and not frosted, it still has to cover them, while a
+    /// frosted top bar stays see-through.
+    #[test]
+    fn the_pinned_header_covers_the_rows_under_a_see_through_top_bar() {
+        let mut fixture = Fixture::new();
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let mut fills = |opacity: f32, blur_px: f32| {
+            let mut variant = crate::native_theme::ThemeVariant::default();
+            variant.regions.topbar = crate::native_theme::RegionGlassSpec {
+                fill: Some(egui::Color32::from_rgb(20, 20, 28)),
+                opacity,
+                blur_px,
+                saturate: 1.0,
+                brightness: 1.0,
+            };
+            let resolved =
+                crate::native_theme::resolve_variant("test:pinned".into(), &variant, true, 1);
+            fixture.app.palette = resolved.palette;
+            crate::native_theme::set(Some(std::sync::Arc::new(resolved)));
+            let mut output = fixture.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(area),
+                    ..Default::default()
+                },
+                |ui| sticky_header(&mut fixture.app, ui, area, "art0", STICKY_AFTER + 60.0),
+            );
+            output.textures_delta.clear();
+            crate::native_theme::clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.width() >= area.width()
+                            && r.rect.height() >= super::super::sticky::BAR_HEIGHT =>
+                    {
+                        Some(r.fill.a())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let clear = fills(0.0, 0.0);
+        assert!(clear.contains(&255), "nothing covers the rows: {clear:?}");
+        let faint = fills(0.6, 0.0);
+        assert!(faint.contains(&255), "rows show through: {faint:?}");
+        let frosted = fills(0.6, 14.0);
+        assert!(
+            !frosted.is_empty() && !frosted.contains(&255),
+            "a frosted bar stays see-through: {frosted:?}"
         );
     }
 

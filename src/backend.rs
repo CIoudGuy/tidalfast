@@ -1401,7 +1401,16 @@ impl Backend {
         // What threads outside the runtime block on: closed before the
         // runtime shuts down (`runtime_gate::shut_down`).
         let gate = RuntimeGate::new(runtime.handle().clone());
-        let art = ArtLoader::new(http.clone(), gate.clone(), dirs.art_cache_dir());
+        let art_http = if wait_for_proxy {
+            Http::unavailable("Restoring proxy settings".into())
+        } else if cfg!(test) {
+            Http::unavailable("tests do not use the network".into())
+        } else {
+            crate::images::build_art_client(&engine_config.proxy)
+                .map(Http::new)
+                .unwrap_or_else(Http::unavailable)
+        };
+        let art = ArtLoader::new(art_http, gate.clone(), dirs.art_cache_dir());
         let activity = Arc::new(NetActivity::default());
 
         let worker_activity = Arc::clone(&activity);
@@ -1598,6 +1607,7 @@ impl Backend {
             | ApiRequest::MoveToFolder { .. }
             | ApiRequest::CheckPlaylistDuplicates { .. }
             | ApiRequest::RemovePlaylistIndices { .. }
+            | ApiRequest::ReorderPlaylist { .. }
             | ApiRequest::UpdatePlaylist { .. }
             | ApiRequest::UpdatePlaylistCover { .. } => {
                 record(&self.playlist_add_requests, request.clone())
@@ -1949,7 +1959,8 @@ struct Worker {
     activity_dumped: bool,
     /// Offline downloads under way; dropped once finished.
     /// Running downloads by their first song.
-    offline_jobs: HashMap<String, crate::tidal_engine::OfflineJob>,
+    /// Downloads by their first song and the collection they are for.
+    offline_jobs: HashMap<(String, Option<String>), crate::tidal_engine::OfflineJob>,
     /// Shared blocking HTTP client reused across offline downloads; rebuilt
     /// only when `engine_config.proxy` changes.
     offline_client: Option<(ProxyConfig, reqwest::blocking::Client)>,
@@ -2116,8 +2127,10 @@ impl Worker {
     /// existing connection in place and is reported to the UI.
     fn apply_proxy(&mut self, proxy: ProxyConfig) -> Result<bool, String> {
         let client = crate::http::build_client(&proxy)?;
+        let art_client = crate::images::build_art_client(&proxy)?;
         let restart = self.engine_config.proxy != proxy;
         self.http.replace(client);
+        self.art.replace_http(art_client);
         self.engine_config.proxy = proxy;
         if restart {
             self.clear_offline_client();
@@ -2224,6 +2237,7 @@ impl Worker {
                 && let Err(error) = self.apply_proxy(config.clone())
             {
                 self.http.block(error.clone());
+                self.art.block_http(error.clone());
                 config = ProxyConfig::Invalid(error.clone());
                 self.engine_config.proxy = config.clone();
                 self.clear_offline_client();
@@ -3167,8 +3181,10 @@ impl Worker {
                 loaded.grant
             }
             Err(error) => {
-                self.emit(Event::Error(error.to_string()));
-                None
+                // Not an answer about the sign-in, so not a sign-out, which
+                // would forget where the account left off.
+                self.emit(Event::Auth(AuthStatus::Failed(error.to_string())));
+                return;
             }
         };
         match grant {
@@ -3588,9 +3604,10 @@ impl Worker {
         first: u32,
         quality: Option<crate::api::Quality>,
     ) {
-        let Some(key) = uris.first().cloned() else {
+        let Some(first_uri) = uris.first() else {
             return;
         };
+        let key = (first_uri.clone(), context.clone());
         let Some(store) = self.offline_store() else {
             let error = "Downloads need playback on this computer".to_string();
             self.fail_offline(&uris, &error);
@@ -3634,11 +3651,13 @@ impl Worker {
     }
 
     fn offline_cancel(&mut self, uris: &[String]) {
-        for uri in uris {
-            if let Some(job) = self.offline_jobs.remove(uri) {
+        self.offline_jobs.retain(|(uri, _), job| {
+            let stop = uris.contains(uri);
+            if stop {
                 job.cancel();
             }
-        }
+            !stop
+        });
     }
 
     fn offline_release(&mut self, uris: &[String], context: &str) {
@@ -6731,7 +6750,9 @@ mod backend_regression_tests {
             );
             worker.engine = Some(engine);
             worker.network_reachable = false;
-            worker.offline_jobs.insert("tidal:track:1".into(), job);
+            worker
+                .offline_jobs
+                .insert(("tidal:track:1".into(), None), job);
 
             // Local queue snapshot succeeds while network_reachable is false.
             let queue_response = worker
@@ -6767,6 +6788,74 @@ mod backend_regression_tests {
             cancelled,
             vec!["tidal:track:1".to_string(), "tidal:track:2".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A song several kept collections list is noted on each by a job of its
+    /// own: one job must not cancel the other, or a collection loses its note
+    /// and the song goes with the others. Cancelling the song stops them all.
+    #[test]
+    fn downloads_of_one_song_for_two_collections_both_run() {
+        let root = crate::paths::unique_test_dir("backend-offline-contexts-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let config = crate::app::engine_config(
+            &dirs,
+            &crate::settings::Settings::default(),
+            ProxyConfig::Off,
+            Arc::default(),
+        );
+        let (_release_tx, release_rx) = std::sync::mpsc::channel();
+        let catalog: Arc<dyn Catalog> = Arc::new(BlockingCatalog {
+            started: Mutex::new(None),
+            release: Mutex::new(release_rx),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine =
+            Arc::new(Engine::new(config.clone(), catalog, Arc::new(|_| {})).expect("engine"));
+        let store = engine.offline().expect("an offline store");
+        let release = store.hold_meta();
+
+        runtime.block_on(async {
+            let gate = RuntimeGate::new(tokio::runtime::Handle::current());
+            let http = Http::default();
+            let art = ArtLoader::new(http.clone(), gate.clone(), dirs.art_cache_dir());
+            let activity = Arc::new(NetActivity::default());
+            let (event_tx, _event_rx) = std::sync::mpsc::channel();
+            let (command_tx, _command_rx) = mpsc::unbounded_channel();
+            let mut worker = Worker::new(
+                gate,
+                dirs.clone(),
+                config,
+                http,
+                art,
+                activity,
+                event_tx,
+                command_tx,
+                Waker::default(),
+            );
+            worker.engine = Some(engine);
+            let song = vec!["tidal:track:1".to_string()];
+            for context in ["tidal:album:1", "tidal:playlist:p"] {
+                worker
+                    .offline_download(song.clone(), Some(context.into()), 0, None)
+                    .await;
+            }
+            assert_eq!(worker.offline_jobs.len(), 2);
+            worker.offline_cancel(&song);
+            assert!(worker.offline_jobs.is_empty());
+            worker.end_session();
+            worker.plays.shutdown().await;
+        });
+        drop(release);
+        drop(runtime);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6878,7 +6967,9 @@ mod backend_regression_tests {
             assert!(got_list && got_lossy);
 
             // 4. Command::Shutdown cancels and drains active offline_jobs.
-            worker.offline_jobs.insert("tidal:track:10".into(), job);
+            worker
+                .offline_jobs
+                .insert(("tidal:track:10".into(), None), job);
             let _ = command_tx.send(Command::Shutdown);
             worker.run(command_rx).await;
             assert!(worker.offline_jobs.is_empty());
@@ -7220,6 +7311,72 @@ mod backend_regression_tests {
                     .iter()
                     .any(|e| matches!(e, Event::Auth(AuthStatus::SignedOut)))
             );
+
+            worker.plays.shutdown().await;
+            worker.lastfm.shutdown().await;
+            worker.listenbrainz.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A credential store that does not answer at the start (a locked keyring)
+    /// is no sign-out: what a sign-out forgets, the queue to carry on with and
+    /// the recent playlists, stays for the next start.
+    #[test]
+    fn a_credential_store_that_does_not_answer_is_not_a_sign_out() {
+        let root = crate::paths::unique_test_dir("backend-credentials-locked-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let config = crate::app::engine_config(
+            &dirs,
+            &crate::settings::Settings::default(),
+            ProxyConfig::Off,
+            Arc::default(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let gate = RuntimeGate::new(tokio::runtime::Handle::current());
+            let http = Http::unavailable("test".into());
+            let art = ArtLoader::new(http.clone(), gate.clone(), dirs.art_cache_dir());
+            let (event_tx, event_rx) = std::sync::mpsc::channel();
+            let (command_tx, _command_rx) = mpsc::unbounded_channel();
+            let mut worker = Worker::new(
+                gate,
+                dirs.clone(),
+                config,
+                http,
+                art,
+                Arc::new(NetActivity::default()),
+                event_tx,
+                command_tx,
+                Waker::default(),
+            );
+            let mut answers = |result| {
+                let lease = worker.credentials.lease(CredentialSlot::Tidal);
+                worker.on_credentials_restored(lease, result);
+                event_rx
+                    .try_iter()
+                    .filter_map(|event| match event {
+                        Event::Auth(status) => Some(status),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let locked = answers(Err(crate::credentials::Error::Timeout));
+            assert!(matches!(locked[..], [AuthStatus::Failed(_)]), "{locked:?}");
+            // Nothing kept there is what a signed-out start looks like.
+            let none = answers(Ok(crate::credentials::Loaded {
+                grant: None,
+                warning: None,
+            }));
+            assert_eq!(none, [AuthStatus::SignedOut]);
 
             worker.plays.shutdown().await;
             worker.lastfm.shutdown().await;

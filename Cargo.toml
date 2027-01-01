@@ -1,7 +1,7 @@
 [package]
 name = "tidalfast"
 default-run = "tidalfast"
-version = "1.6.0-beta.1"
+version = "1.6.0-beta.2"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -90,9 +90,13 @@ fastframe-now-playing = { git = "https://github.com/crmne/fastframe", tag = "v0.
 # placeholder is drawn. gif is for Luna plugin images (oneko's sprite
 # sheet, GIF stickers); the first frame is drawn.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
-# The Luna runtime's zlib module (src/luna/runtime.rs). Already compiled for
-# reqwest's gzip support, so this adds no code to the build.
-flate2 = "1"
+# Packs and unpacks for Luna plugins (src/luna/zlib.rs): Node's `zlib` and the
+# web's `CompressionStream`. Pure Rust, and all of zlib (window sizes, gzip
+# files, dictionaries, zlib's own errors), which flate2's default backend
+# leaves out. In the lock file already, as one of flate2's backends.
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
+# Reads Brotli there. Already compiled for wuff's WOFF2 fonts.
+brotli-decompressor = { version = "5", default-features = false }
 # Drawing the taskbar thumbnail buttons' icons (src/thumbbar.rs). Already
 # compiled for the SVG icons through egui_extras and resvg, so this adds no
 # code to the build.
@@ -149,6 +153,9 @@ ring = "0.17"
 # MD5 for the Luna runtime's crypto shim (`src/luna/`).
 md-5 = "0.10"
 base64 = "0.22"
+# Text encodings beyond UTF-8 for a Luna plugin's `TextDecoder`
+# (`src/luna/text.rs`); already in the tree through symphonia.
+encoding_rs = "0.8"
 rand = "0.9"
 open = "5"
 # The system's open and save dialogs for Luna plugins (Electron's

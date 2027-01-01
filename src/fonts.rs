@@ -132,12 +132,10 @@ pub fn apply(fonts: &mut FontDefinitions) {
         };
         keys.retain(|key| key != THIN_DEFAULT);
         let at = at.min(keys.len().saturating_sub(1));
-        // Right behind Hanken, and behind the emoji face that follows it.
-        let mut after = at + 1;
-        if keys.get(after).is_some_and(|key| key == "noto_emoji") {
-            after += 1;
-        }
-        keys.insert(after.min(keys.len()), companion_key(weight));
+        // Right behind Hanken, ahead of symbol and emoji fallbacks so Greek
+        // and Cyrillic always come from Inter at the family's weight rather
+        // than a system symbol face (Segoe UI Symbol / DejaVu Sans).
+        keys.insert((at + 1).min(keys.len()), companion_key(weight));
         for key in keys.iter_mut() {
             if let Some(found) = weighted.iter().find(|w| w.name == *key) {
                 *key = weighted_key(&found.name, weight);
@@ -355,12 +353,19 @@ struct Indexed {
     axis: Option<(f32, f32)>,
 }
 
+static FAMILIES: OnceLock<std::collections::HashMap<String, Vec<Indexed>>> = OnceLock::new();
+
+/// Whether `family` is installed; none until the index is there.
+pub fn known_family(family: &str) -> Option<bool> {
+    let all = FAMILIES.get()?;
+    Some(all.contains_key(&family.trim().to_lowercase()))
+}
+
 /// Installed families by lower-case name (either family name a face
 /// gives), each with all its faces. Built once, on first use, by opening
 /// every font file's names; call it off the UI thread.
 fn family_index() -> &'static std::collections::HashMap<String, Vec<Indexed>> {
-    static INDEX: OnceLock<std::collections::HashMap<String, Vec<Indexed>>> = OnceLock::new();
-    INDEX.get_or_init(|| {
+    FAMILIES.get_or_init(|| {
         let mut all: std::collections::HashMap<String, Vec<Indexed>> =
             std::collections::HashMap::new();
         for (path, len) in font_files() {
@@ -863,6 +868,56 @@ mod tests {
                 continue;
             }
             assert!(!keys.iter().any(|key| key == THIN_DEFAULT), "{name:?}");
+        }
+    }
+
+    /// Even after `warm_symbols()` populates the system symbol face (which on
+    /// Windows is Segoe UI Symbol and on Linux DejaVu Sans — both containing
+    /// Greek letters), Greek and Cyrillic must still resolve to `inter-companion`
+    /// at every weight while symbols like `⬇` still fall back ahead of emoji.
+    #[test]
+    fn greek_and_cyrillic_stay_in_inter_companion_after_symbols_warm() {
+        warm_symbols();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let fonts = ctx.fonts(|fonts| fonts.definitions().clone());
+        for weight in WEIGHTS {
+            let family = weight.family();
+            let words = ["Ακόμα δε μπορώ", "Я помню чудное мгновенье"];
+            for word in words {
+                let faces: std::collections::BTreeSet<_> = word
+                    .chars()
+                    .filter(|c| c.is_alphabetic())
+                    .map(|c| face_of(&fonts, &family, c).expect("every letter is drawn"))
+                    .collect();
+                assert_eq!(
+                    faces,
+                    [companion_key(weight)].into(),
+                    "{word:?} at {weight:?} after warm_symbols"
+                );
+            }
+            if symbol_faces().is_some() {
+                let keys = &fonts.families[&family];
+                let companion_pos = keys
+                    .iter()
+                    .position(|k| *k == companion_key(weight))
+                    .expect("companion face present");
+                let symbol_pos = keys
+                    .iter()
+                    .position(|k| k.starts_with("luna-symbols:"))
+                    .expect("symbol face present");
+                let emoji_pos = keys
+                    .iter()
+                    .position(|k| k == "noto_emoji")
+                    .expect("emoji face present");
+                assert!(
+                    companion_pos < symbol_pos && symbol_pos < emoji_pos,
+                    "{weight:?}: expected companion < symbols < noto_emoji in {keys:?}"
+                );
+            }
         }
     }
 

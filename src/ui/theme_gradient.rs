@@ -11,7 +11,7 @@
 //! vertices, so a rounded box keeps its corners.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -33,6 +33,10 @@ const REPEAT_MARKER: (Option<[f32; 2]>, Color32) = (None, Color32::PLACEHOLDER);
 /// Maximum number of repeated cycles expanded into bands for a single
 /// `repeating-linear-gradient` paint.
 const MAX_REPEAT_CYCLES: i32 = 256;
+
+/// How many colour stops of one gradient are read: far more than a drawing has,
+/// and few enough to repeat [`MAX_REPEAT_CYCLES`] times.
+pub(crate) const MAX_STOPS: usize = 256;
 
 /// A linear gradient with an angle, stop positions, a length of its own, or
 /// a turning angle.
@@ -183,11 +187,16 @@ const MESH_CACHE_CAP: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AngledMeshKey {
-    rect: [u32; 4],
+    size: [u32; 2],
     corners: Option<CornerRadius>,
     angle: u32,
     position: [u32; 2],
     grad_hash: u64,
+}
+
+fn size_key(rect: Rect) -> [u32; 2] {
+    let q = |v: f32| (v.max(0.0) * 16.0).round().min(u32::MAX as f32) as u32;
+    [q(rect.width()), q(rect.height())]
 }
 
 fn hash_angled(g: &Angled) -> u64 {
@@ -210,6 +219,8 @@ fn hash_angled(g: &Angled) -> u64 {
     h.finish()
 }
 
+type AngledMeshEntry = (AngledMeshKey, Angled, Pos2, Arc<egui::Mesh>);
+
 thread_local! {
     static PARSE_CACHE: RefCell<Vec<(String, Option<Arc<Angled>>)>> =
         const { RefCell::new(Vec::new()) };
@@ -217,13 +228,34 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static MESH_SCRATCH: RefCell<(Vec<Pos2>, Vec<Pos2>, Vec<f32>)> =
         const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
-    static ANGLED_MESH_CACHE: RefCell<Vec<(AngledMeshKey, Angled, Arc<egui::Mesh>)>> =
+    static ANGLED_MESH_CACHE: RefCell<Vec<AngledMeshEntry>> =
         const { RefCell::new(Vec::new()) };
+    static BYPASS_MESH_CACHE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Drops cached static angled-gradient meshes when the active theme/overlay resets.
 pub fn clear_mesh_cache() {
     ANGLED_MESH_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// Runs `f` with `ANGLED_MESH_CACHE` bypassed so transient animated gradient
+/// frames (such as hover/open transitions) never allocate or evict cached
+/// static meshes.
+pub(super) fn without_mesh_cache<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BYPASS_MESH_CACHE.with(|b| b.set(self.0));
+        }
+    }
+    let prev = BYPASS_MESH_CACHE.with(|b| b.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(super) fn mesh_cache_len() -> usize {
+    ANGLED_MESH_CACHE.with(|c| c.borrow().len())
 }
 
 /// Extracts `(inner_args, repeating, webkit)` from a linear gradient function.
@@ -336,7 +368,7 @@ fn parse_linear_internal(layer: &str, allow_plain: bool) -> Option<Angled> {
             let _ = parse_stop(first);
         }
     }
-    for stop in parts {
+    for stop in parts.take(MAX_STOPS) {
         let _ = parse_stop(stop);
     }
     if picked.len() < 2 {
@@ -482,6 +514,12 @@ fn for_line_range(g: &Angled, line: f32, lo: f32, hi: f32) -> std::borrow::Cow<'
     })
 }
 
+/// Whether `g` is a repeating gradient.
+pub(crate) fn repeats(g: &Angled) -> bool {
+    let first = g.lengths.as_ref().and_then(|l| l.first());
+    first == Some(&REPEAT_MARKER)
+}
+
 /// The length of `g`'s gradient line in a box `size` points large at its
 /// own angle: CSS's, from corner to corner along the angle.
 pub fn line_length(g: &Angled, size: egui::Vec2) -> f32 {
@@ -557,7 +595,7 @@ pub fn color_at(g: &Angled, t: f32) -> Color32 {
 /// CSS's rules for stops without a position: the first is at 0, the last at
 /// 1, none goes before the one ahead of it, and a run of them is spread
 /// evenly between its neighbours.
-fn place(picked: &[(Option<f32>, Color32)]) -> Vec<(f32, Color32)> {
+pub(crate) fn place(picked: &[(Option<f32>, Color32)]) -> Vec<(f32, Color32)> {
     let last = picked.len() - 1;
     let mut at: Vec<Option<f32>> = picked.iter().map(|(at, _)| *at).collect();
     at[0] = Some(at[0].unwrap_or(0.0));
@@ -699,8 +737,9 @@ pub fn angle(value: &str) -> Option<f32> {
     None
 }
 
-/// `background-size` of `350% 355%` as factors of the box (one value is
-/// both; anything else is the box's own size).
+/// `background-size` of `350% 355%` as factors of the box. One value is the
+/// width alone: the height is `auto`, which for a gradient, with no shape of
+/// its own, is the box's. Anything else is the box's own size too.
 pub fn size_of(value: Option<&str>) -> [f32; 2] {
     let mut parts = value.unwrap_or("").split_whitespace().map(|p| {
         p.strip_suffix('%')
@@ -708,7 +747,7 @@ pub fn size_of(value: Option<&str>) -> [f32; 2] {
             .map_or(1.0, |v| (v / 100.0).clamp(0.01, 50.0))
     });
     let first = parts.next().unwrap_or(1.0);
-    [first, parts.next().unwrap_or(first)]
+    [first, parts.next().unwrap_or(1.0)]
 }
 
 /// Paints `g` in `rect` (inside its rounded `corners` when it has them)
@@ -725,18 +764,15 @@ pub fn paint(
     angle: f32,
     position: [f32; 2],
 ) {
-    let static_grad = g.spin.is_none()
+    let bypass = BYPASS_MESH_CACHE.with(Cell::get);
+    let static_grad = !bypass
+        && g.spin.is_none()
         && (angle - g.angle).abs() < 1e-4
         && (position[0] - g.position[0]).abs() < 1e-4
         && (position[1] - g.position[1]).abs() < 1e-4;
     if static_grad {
         let key = AngledMeshKey {
-            rect: [
-                rect.min.x.to_bits(),
-                rect.min.y.to_bits(),
-                rect.max.x.to_bits(),
-                rect.max.y.to_bits(),
-            ],
+            size: size_key(rect),
             corners,
             angle: angle.to_bits(),
             position: [position[0].to_bits(), position[1].to_bits()],
@@ -744,7 +780,7 @@ pub fn paint(
         };
         let hit = ANGLED_MESH_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            if let Some(idx) = cache.iter().position(|(k, cached_g, _)| {
+            if let Some(idx) = cache.iter().position(|(k, cached_g, _, _)| {
                 *k == key
                     && cached_g.size == g.size
                     && cached_g.oklab == g.oklab
@@ -752,14 +788,24 @@ pub fn paint(
                     && cached_g.lengths == g.lengths
             }) {
                 let entry = cache.remove(idx);
-                let mesh = Arc::clone(&entry.2);
+                let origin = entry.2;
+                let mesh = Arc::clone(&entry.3);
                 cache.push(entry);
-                return Some(mesh);
+                return Some((origin, mesh));
             }
             None
         });
-        if let Some(mesh) = hit {
-            painter.add(egui::Shape::Mesh(mesh));
+        if let Some((origin, cached)) = hit {
+            let delta = rect.min - origin;
+            if delta == egui::Vec2::ZERO {
+                painter.add(egui::Shape::Mesh(cached));
+            } else {
+                let mut moved = (*cached).clone();
+                for v in &mut moved.vertices {
+                    v.pos += delta;
+                }
+                painter.add(egui::Shape::mesh(moved));
+            }
             return;
         }
         if let Some(built) = mesh(rect, corners, g, angle, position) {
@@ -769,7 +815,7 @@ pub fn paint(
                 if cache.len() >= MESH_CACHE_CAP {
                     cache.remove(0);
                 }
-                cache.push((key, g.clone(), Arc::clone(&arc)));
+                cache.push((key, g.clone(), rect.min, Arc::clone(&arc)));
             });
             painter.add(egui::Shape::Mesh(arc));
         }
@@ -1258,6 +1304,18 @@ mod tests {
     }
 
     #[test]
+    fn a_repeating_gradient_of_thousands_of_stops_stays_small() {
+        let stops = ", #000, #fff".repeat(5_000);
+        let css = format!("repeating-linear-gradient(red 0{stops}, blue 2px)");
+        let g = parse_any(&css).unwrap();
+        let laid = for_line(&g, 10_000.0).stops.len();
+        assert!(
+            laid <= (MAX_STOPS + 1) * MAX_REPEAT_CYCLES as usize,
+            "{laid}"
+        );
+    }
+
+    #[test]
     fn rounded_angled_gradient_emits_smooth_aa_outer_fringe() {
         let g = parse("linear-gradient(135deg, #ff0000, #0000ff)").unwrap();
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 60.0));
@@ -1314,5 +1372,126 @@ mod tests {
             !Arc::ptr_eq(&m2, &m3),
             "clear_mesh_cache must evict entries"
         );
+    }
+
+    #[test]
+    fn angled_mesh_cache_translates_same_size_rects_without_thrashing() {
+        clear_mesh_cache();
+        let g = parse("linear-gradient(125deg, #ff0000 0%, #0000ff 100%)").unwrap();
+        let ctx = egui::Context::default();
+        let size = vec2(220.0, 64.0);
+        for i in 0..160 {
+            let rect = Rect::from_min_size(
+                pos2(24.0 + (i % 4) as f32 * 236.0, 10.3 + i as f32 * 7.13),
+                size,
+            );
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint(
+                    ui.painter(),
+                    rect,
+                    Some(CornerRadius::same(8)),
+                    &g,
+                    g.angle,
+                    g.position,
+                );
+            });
+            out.textures_delta.clear();
+            let bounds = out
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    egui::Shape::Mesh(m) => Some(m.calc_bounds()),
+                    _ => None,
+                })
+                .expect("painted translated mesh");
+            assert!(
+                (bounds.min - rect.min).length() < 1.0 && (bounds.max - rect.max).length() < 1.0,
+                "translated bounds {bounds:?} must match target {rect:?}"
+            );
+        }
+        assert_eq!(
+            mesh_cache_len(),
+            1,
+            "scrolling/repeating same-size gradient rects must reuse 1 cache entry"
+        );
+    }
+
+    #[test]
+    fn without_mesh_cache_bypasses_and_preserves_static_entries() {
+        clear_mesh_cache();
+        let static_g = parse("linear-gradient(125deg, #ff0000 0%, #0000ff 100%)").unwrap();
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(160.0, 90.0));
+        let ctx = egui::Context::default();
+        let paint_static = || {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint(
+                    ui.painter(),
+                    rect,
+                    Some(CornerRadius::same(10)),
+                    &static_g,
+                    static_g.angle,
+                    static_g.position,
+                );
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    egui::Shape::Mesh(m) => Some(m),
+                    _ => None,
+                })
+                .expect("static mesh")
+        };
+        let first = paint_static();
+        assert_eq!(mesh_cache_len(), 1);
+        without_mesh_cache(|| {
+            for i in 0..160u8 {
+                let transient = Angled {
+                    stops: vec![(0.0, Color32::from_rgb(i, 40, 200)), (1.0, BLUE)],
+                    angle: 125.0,
+                    spin: None,
+                    size: [1.0, 1.0],
+                    position: [0.0, 0.0],
+                    lengths: None,
+                    oklab: false,
+                };
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    paint(
+                        ui.painter(),
+                        rect,
+                        Some(CornerRadius::same(10)),
+                        &transient,
+                        transient.angle,
+                        transient.position,
+                    );
+                });
+                out.textures_delta.clear();
+            }
+        });
+        assert_eq!(
+            mesh_cache_len(),
+            1,
+            "without_mesh_cache must not insert transient entries"
+        );
+        let second = paint_static();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "static mesh entry must survive transient animated paints"
+        );
+    }
+
+    #[test]
+    fn one_background_size_value_is_the_width_only() {
+        // A gradient has no shape of its own: `auto` high is the box's height.
+        assert_eq!(size_of(Some("200%")), [2.0, 1.0]);
+        assert_eq!(size_of(Some("200% auto")), [2.0, 1.0]);
+        assert_eq!(size_of(Some("350% 355%")), [3.5, 3.55]);
+        let diagonal =
+            parse_any("linear-gradient(135deg, #000 0%, #fff 100%)").expect("a gradient");
+        let sized = Angled {
+            size: size_of(Some("400%")),
+            ..diagonal
+        };
+        assert_eq!(line_length(&sized, vec2(100.0, 100.0)).round(), 354.0);
     }
 }

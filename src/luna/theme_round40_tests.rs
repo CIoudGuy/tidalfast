@@ -166,7 +166,7 @@ fn a_bar_whose_before_a_theme_hides_keeps_tidals_glass() {
         dom_anchors::keys::FOOTER,
     );
     pd::test_overlay(Some((*o).clone()));
-    let bar = pd::footer_under_glass(egui::Color32::from_gray(10), egui::Color32::BLACK);
+    let bar = pd::footer_under_glass(egui::Color32::from_gray(10), &crate::theme::Palette::dark());
     pd::test_overlay(None);
     // TIDAL's glass over the theme's grey 10: 30 + 10 / 4.
     assert!(bar.r().abs_diff(32) <= 1, "{bar:?}");

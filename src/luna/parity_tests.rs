@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-fn files_with(entries: &[(&str, String)]) -> Files {
+pub(super) fn files_with(entries: &[(&str, String)]) -> Files {
     let files: Files = Arc::default();
     for (k, v) in entries {
         files
@@ -308,7 +308,7 @@ fn install_outcomes_and_the_local_dev_store() {
         ("/Wip.json", plugin_json("Wip", "0.1.0", "w1")),
         ("/Wip.mjs", SIMPLE.to_string()),
     ]);
-    let base = serve(files);
+    let base = serve(files.clone());
     let dir = temp_dir("devstore");
     let mut cfg = config(&dir);
     cfg.dev_store = Some(base.clone());
@@ -324,6 +324,19 @@ fn install_outcomes_and_the_local_dev_store() {
     let o = &s.install_outcomes[0];
     assert_eq!(o.url, format!("{base}/Missing"));
     assert!(o.result.is_err());
+
+    // Reloading the dev store asks it again and saves no store.
+    files.lock().unwrap().insert(
+        "/store.json".into(),
+        br#"{"name":"Renamed","plugins":["Wip.mjs"]}"#.to_vec(),
+    );
+    luna.refresh_dev_store();
+    let s = wait_until(&luna, 20, |s| {
+        s.dev_store
+            .as_ref()
+            .is_some_and(|d| d.name.as_deref() == Some("Renamed [DEV]"))
+    });
+    assert!(s.stores.is_empty(), "{:?}", s.stores);
     luna.shutdown();
 
     // A dev store that does not answer is simply not listed.
@@ -607,6 +620,94 @@ fn lastfm_is_refused_and_an_imported_copy_is_disabled_with_the_reason() {
     let p = plugin(&s, "LastFM").unwrap();
     assert!(!p.enabled);
     assert!(matches!(&p.status, PluginStatus::Failed(m) if m.contains("Last.fm API key")));
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An update the user asked for reports how it ended, as an install does, so
+/// a card waiting on it can stop waiting. Background updates and live reload
+/// report nothing.
+#[test]
+fn an_asked_for_update_reports_how_it_ended() {
+    let files = files_with(&[
+        ("/Up.json", plugin_json("Up", "1.0.0", "a1")),
+        ("/Up.mjs", SIMPLE.to_string()),
+    ]);
+    let base = serve(files.clone());
+    let dir = temp_dir("askedupdate");
+    let luna = Luna::start(config(&dir), Arc::new(MockHost::default())).unwrap();
+    let url = format!("{base}/Up");
+    let publish = |version: &str, hash: &str| {
+        files.lock().unwrap().insert(
+            "/Up.json".into(),
+            plugin_json("Up", version, hash).into_bytes(),
+        );
+    };
+    let version = |luna: &Luna, v: &str| {
+        wait_until(luna, 20, |s| {
+            plugin(s, "Up").is_some_and(|p| p.version.as_deref() == Some(v))
+        })
+    };
+    let last = |s: &LunaSnapshot| s.install_outcomes.last().unwrap().seq;
+    luna.install(&format!("{url}.mjs"));
+    let s = wait_until(&luna, 20, |s| !s.install_outcomes.is_empty());
+    let seen = last(&s);
+
+    publish("1.1.0", "a2");
+    luna.update(&url);
+    let s = version(&luna, "1.1.0");
+    let o = s.install_outcomes.last().unwrap();
+    assert!(o.seq > seen, "no outcome for the update: {o:?}");
+    assert_eq!(
+        (o.url.as_str(), &o.result),
+        (url.as_str(), &Ok("Up".into()))
+    );
+
+    // The server no longer has it.
+    let seen = o.seq;
+    files.lock().unwrap().remove("/Up.json");
+    luna.update(&url);
+    let s = wait_until(&luna, 20, |s| last(s) > seen);
+    assert!(s.install_outcomes.last().unwrap().result.is_err());
+
+    // A package that lost its name.
+    let seen = last(&s);
+    files
+        .lock()
+        .unwrap()
+        .insert("/Up.json".into(), br#"{"hash":"a3"}"#.to_vec());
+    luna.update(&url);
+    let s = wait_until(&luna, 20, |s| last(s) > seen);
+    assert!(s.install_outcomes.last().unwrap().result.is_err());
+
+    // Live reload and the update check say nothing.
+    let seen = last(&s);
+    luna.set_live_reload("Up", true);
+    publish("1.2.0", "a4");
+    version(&luna, "1.2.0");
+    luna.set_live_reload("Up", false);
+    wait_until(&luna, 5, |s| !plugin(s, "Up").unwrap().live_reload);
+    publish("1.3.0", "a5");
+    luna.check_updates();
+    let s = version(&luna, "1.3.0");
+    assert_eq!(last(&s), seen, "{:?}", s.install_outcomes);
+
+    // The new code cannot be saved.
+    let code = super::storage::Storage::new(dir.clone()).code_path("Up");
+    std::fs::remove_file(&code).unwrap();
+    std::fs::create_dir_all(&code).unwrap();
+    publish("1.4.0", "a6");
+    luna.update(&url);
+    let s = wait_until(&luna, 20, |s| last(s) > seen);
+    assert!(s.install_outcomes.last().unwrap().result.is_err());
+
+    // It was uninstalled before the new build arrived.
+    let seen = last(&s);
+    luna.uninstall("Up");
+    luna.update(&url);
+    let s = wait_until(&luna, 20, |s| last(s) > seen);
+    assert!(s.install_outcomes.last().unwrap().result.is_err());
+    assert!(plugin(&s, "Up").is_none());
     luna.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

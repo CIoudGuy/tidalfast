@@ -411,6 +411,33 @@ fn the_index_reads_back_from_the_cache_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Previews of an older importer are made anew, though the themes have not
+/// changed; when each plugin was first seen stays known.
+#[test]
+fn older_previews_are_made_anew() {
+    let dir = crate::paths::unique_test_dir("store-index-older");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("store-index.json");
+    let first = CATALOG[0].url();
+    let data = theme_css(":root{--bg:#101010;--text:#eeeeee;--accent:#00aaff}");
+    let etag = Some("e".into());
+    let cache = Cache {
+        version: 4,
+        fetched_at: Some(5),
+        themes_fetched_at: Some(5),
+        css: HashMap::from([(first, Cached { etag, data })]),
+        stores_seen: HashMap::from([("https://s".into(), 7)]),
+        ..Cache::default()
+    };
+    write_cache(&path, &cache);
+    let read = read_cache(&path);
+    assert!(read.css.is_empty() && read.themes_fetched_at.is_none());
+    assert!(index_of(&read).themes.iter().all(|t| t.preview.is_none()));
+    assert_eq!((read.version, read.fetched_at), (CACHE_VERSION, Some(5)));
+    assert_eq!(read.stores_seen["https://s"], 7);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn popular_is_ordered_by_stars_then_newest_then_name_then_url() {
     let d = |stars| PluginDates {
@@ -768,4 +795,20 @@ fn a_theme_author_object_gives_its_link_and_picture() {
         t.author_avatar.as_deref(),
         Some("https://github.com/NickOates.png?size=80")
     );
+}
+
+/// A first look while GitHub refuses the release (the hourly limit) does not
+/// fix the plugins' dates: the next refresh gives each its own file's date.
+#[test]
+fn dates_guessed_without_a_release_give_way_to_the_releases_own() {
+    let t0 = parse_rfc3339("2026-10-01T00:00:00Z").unwrap();
+    let store = github_store(&["a"]);
+    let mut cache = Cache::default();
+    let mut down = fake(FakeMode::RateLimited, &[]);
+    assert!(!fetch_both(&mut down, &mut cache, &store, t0));
+    let mut up = fake(FakeMode::Up, &[("a", 1)]);
+    assert!(fetch_both(&mut up, &mut cache, &store, t0 + 5 * 3600));
+    let dates = index_of(&cache).dates(&store.plugins[0].url);
+    assert_eq!(dates.updated, parse_rfc3339("2026-09-30T00:00:00Z"));
+    assert_eq!(dates.added, None, "it was there at the first look");
 }

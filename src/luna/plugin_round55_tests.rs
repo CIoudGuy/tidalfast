@@ -173,8 +173,8 @@ R.done = true;
 /// components and the hooks take React's arguments; useImperativeHandle
 /// hands the ref its handle, useActionState runs the action with the last
 /// state, the compiler runtime's cache keeps its slots, `<Activity
-/// mode="hidden">` draws nothing, memo's compare is null by default and
-/// PureComponent is marked pure.
+/// mode="hidden">` keeps its elements out of sight, memo's compare is null by
+/// default and PureComponent is marked pure.
 #[test]
 fn react_is_reacts_19_surface() {
     let (r, ..) = run(
@@ -223,7 +223,11 @@ R.done = true;
     assert_eq!(r["children"], "ab", "{r}");
     assert_eq!(r["handle"], "hi", "{r}");
     assert_eq!(r["sameCache"], true, "{r}");
-    assert_eq!(r["html"], "<div><b>child</b><span>3</span></div>", "{r}");
+    assert_eq!(
+        r["html"],
+        "<div><b>child</b><span>3</span><u style=\"display: none !important;\">hidden</u></div>",
+        "{r}"
+    );
 }
 
 /// @luna/ui's components are React.memo objects as TIDAL's are

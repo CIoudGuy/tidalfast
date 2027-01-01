@@ -144,6 +144,10 @@ const FOLLOW_TIMEOUT: Duration = Duration::from_secs(15);
 /// Length of each side of an interrupted-track fade.
 const INTERRUPT_FADE: Duration = Duration::from_millis(20);
 
+/// The longest a seek waits for that fade: a device that has stopped asking
+/// for sound never finishes it.
+const SEEK_FADE_WAIT: Duration = Duration::from_millis(150);
+
 /// How long Play takes to come up, and Pause and Stop to go down.
 const TRANSPORT_FADE: Duration = Duration::from_millis(50);
 
@@ -249,14 +253,30 @@ impl AudioControl {
         match event {
             OutputEvent::TrackChanged => self.track_changed(),
             OutputEvent::Seeked => {
-                let (sink, exclusive_interrupt) = {
+                let (sink, envelope, exclusive_interrupt) = {
                     let target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
-                    (target.sink.upgrade(), target.exclusive_interrupt.clone())
+                    (
+                        target.sink.upgrade(),
+                        target.envelope.clone(),
+                        target.exclusive_interrupt.clone(),
+                    )
                 };
                 if let Some(flush) = exclusive_interrupt {
                     flush();
                 }
                 if let Some(sink) = sink {
+                    // Cut off mid wave the old sound would click: take it
+                    // down first, then discard it.
+                    if let Some(envelope) = envelope
+                        && !sink.empty()
+                        && !sink.is_paused()
+                    {
+                        envelope.fade_out();
+                        let deadline = Instant::now() + SEEK_FADE_WAIT;
+                        while !envelope.silent() && !sink.empty() && Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
                     sink.stop();
                 }
                 self.clear_drain();
@@ -1942,6 +1962,60 @@ mod tests {
             "discarded audio must retain backpressure until the new load reaches the decoder"
         );
         assert!(sink.output.is_none());
+    }
+
+    /// A seek while the music plays takes the old sound down over its short
+    /// ramp: cut off mid wave, it would click.
+    #[test]
+    fn a_seek_fades_the_old_sound_out_instead_of_cutting_it() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        let (sink, output) = rodio::Sink::new();
+        let sink = Arc::new(sink);
+        let interrupt = Envelope::open(DEFAULT_RATE, INTERRUPT_FADE);
+        control.register(&sink, Arc::clone(&interrupt));
+        // Five seconds at full scale, so every sample is its gain.
+        let frames = 5 * DEFAULT_RATE;
+        sink.append(TransitionSource::new(
+            rodio::buffer::SamplesBuffer::new(
+                NUM_CHANNELS,
+                DEFAULT_RATE,
+                vec![1.0; frames as usize * CHANNELS],
+            ),
+            interrupt,
+            Envelope::open(DEFAULT_RATE, TRANSPORT_FADE),
+            Queued::new(),
+            frames,
+        ));
+        // The device, taking a few milliseconds of sound at a time.
+        let done = Arc::new(AtomicBool::new(false));
+        let device = {
+            let done = Arc::clone(&done);
+            thread::spawn(move || {
+                let mut output = output;
+                let mut heard = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    heard.extend(output.by_ref().take(441 * CHANNELS));
+                    thread::sleep(Duration::from_millis(2));
+                }
+                heard.extend(output.take(441 * CHANNELS));
+                heard
+            })
+        };
+        thread::sleep(Duration::from_millis(30));
+
+        control.handle_event(OutputEvent::Seeked);
+        thread::sleep(Duration::from_millis(30));
+        done.store(true, Ordering::SeqCst);
+
+        let heard = device.join().unwrap();
+        assert_eq!(heard.first(), Some(&1.0));
+        assert_eq!(heard.last(), Some(&0.0));
+        let step = heard
+            .chunks(CHANNELS)
+            .zip(heard.chunks(CHANNELS).skip(1))
+            .map(|(a, b)| (a[0] - b[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.01, "the level jumped by {step}");
     }
 
     #[test]

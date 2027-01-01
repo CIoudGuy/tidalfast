@@ -5,19 +5,25 @@
 //! captures `@property` initial values and `@keyframes` animated custom-property
 //! ranges, and expands CSS nesting in O(n) time without regex backtracking.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ui::plugin_slots::css;
 
-use super::targets::{
-    ParsedPass, Pseudo, ScrollbarPart, Target, classify_scrollbar, classify_targets, media_holds,
-    media_uses_color_scheme,
-};
+use super::conditions::{container_holds, media_holds, media_uses_color_scheme, supports_holds};
+use super::looks::{Finder, Matched, NO_LAYER, Stray, accepts};
+use super::selector;
+use super::targets::{ParsedPass, Pseudo, ScrollbarPart, Target, classify_scrollbar};
+use super::typeface::FontFace;
 
 /// Reference desktop viewport used for `@media` length & aspect-ratio checks.
 pub(super) const REF_VIEWPORT: [f32; 2] = [1400.0, 900.0];
 const MAX_NESTING_DEPTH: usize = 8;
 const MAX_EXPANDED_SELECTORS: usize = 64;
+/// How much selector text nested rules and `:is()` may be spelled out to, for
+/// a few bytes of either can stand for gigabytes.
+pub(super) const MAX_SPELLED_OUT: usize = 8 << 20;
 
 /// Structural CSS mutation counters collected for honest compatibility badges.
 #[derive(Clone, Debug, Default)]
@@ -27,53 +33,174 @@ pub(super) struct Telemetry {
     pub negative_offset_count: u32,
     pub display_none_count: u32,
     pub keyframes_count: u32,
-    pub font_face_count: u32,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct PropertyDef {
     pub initial_value: String,
+    pub inherits: bool,
+}
+
+/// One style rule with the conditions it hangs on that need the whole sheet.
+#[derive(Clone, Debug)]
+struct Rule {
+    selector: Rc<str>,
+    body: String,
+    /// The number of its layer.
+    layer: Option<usize>,
+    /// The numbers of its `@container` conditions.
+    containers: Vec<usize>,
+}
+
+/// What a walk through the sheet carries into nested blocks.
+#[derive(Clone, Debug, Default)]
+struct Scope {
+    parent: Option<Rc<str>>,
+    /// Whether `parent` is the root of an `@scope`.
+    scoped: bool,
+    layer: Option<usize>,
+    containers: Vec<usize>,
+    depth: usize,
+}
+
+/// Everything a walk through the sheet gathers.
+#[derive(Debug, Default)]
+struct Sheet {
+    rules: Vec<Rule>,
+    font_faces: Vec<FontFace>,
+    keyframes: Vec<(HashSet<String>, bool)>,
+    layers: Layers,
+    containers: Vec<String>,
+    /// How much selector text nested rules have been spelled out to.
+    spelled_out: usize,
+}
+
+impl Sheet {
+    /// Whether there is room for `text` more bytes of a nested rule's selector.
+    fn afford(&mut self, text: usize) -> bool {
+        let sum = self.spelled_out + text;
+        let fits = sum <= MAX_SPELLED_OUT;
+        if fits {
+            self.spelled_out = sum;
+        }
+        fits
+    }
+}
+
+/// The `@layer`s in the order the sheet first names them, each with the one it
+/// sits in.
+#[derive(Debug, Default)]
+struct Layers {
+    within: Vec<Option<usize>>,
+    by_name: HashMap<(Option<usize>, String), usize>,
+}
+
+impl Layers {
+    /// The number of the layer `name` inside `within`. `a.b` is `b` in `a`, and
+    /// one without a name is new each time.
+    fn enter(&mut self, within: Option<usize>, name: &str) -> Option<usize> {
+        let mut at = within;
+        for part in name.split('.').map(str::trim) {
+            let new = self.within.len();
+            let id = if part.is_empty() {
+                new
+            } else {
+                *self.by_name.entry((at, part.to_string())).or_insert(new)
+            };
+            if id == new {
+                self.within.push(at);
+            }
+            at = Some(id);
+        }
+        at
+    }
+
+    /// The strength of each layer: later ones win, and the rules of a layer win
+    /// over those of the layers inside it.
+    fn ranks(&self) -> Vec<i32> {
+        // A layer's number is above that of the one it sits in, so what each
+        // holds is counted from the back and its place dealt out from the front.
+        let mut size = vec![1; self.within.len()];
+        for (i, within) in self.within.iter().enumerate().rev() {
+            if let Some(w) = within {
+                size[*w] += size[i];
+            }
+        }
+        let mut free = vec![0; self.within.len()];
+        let mut free_outside = 0;
+        let mut ranks = Vec::with_capacity(self.within.len());
+        for (i, within) in self.within.iter().enumerate() {
+            let next = within.map_or(&mut free_outside, |w| &mut free[w]);
+            let from = *next;
+            *next += size[i];
+            free[i] = from;
+            ranks.push(from + size[i] - 1);
+        }
+        ranks
+    }
 }
 
 /// Parses `css_text` for one color scheme (`light` = false for Dark, true for Light).
-pub(super) fn parse_pass(css_text: &str, light: bool) -> ParsedPass {
+pub(super) fn parse_pass(css_text: &str, light: bool, finder: &mut Finder) -> ParsedPass {
     let stripped = strip_comments(css_text);
     let mut pass = ParsedPass {
         has_light_dark: stripped.to_ascii_lowercase().contains("light-dark("),
         ..ParsedPass::default()
     };
-    let mut rules = Vec::new();
-    let mut font_faces: Vec<String> = Vec::new();
-    let mut keyframes: Vec<(Vec<String>, bool)> = Vec::new();
-    walk_rules(
-        &stripped,
-        light,
-        None,
-        0,
-        &mut pass,
-        &mut rules,
-        &mut font_faces,
-        &mut keyframes,
-    );
-    pass.styled = !rules.is_empty();
+    let mut sheet = Sheet::default();
+    walk_rules(&stripped, light, &Scope::default(), &mut pass, &mut sheet);
+    pass.styled = !sheet.rules.is_empty();
+    let ranks = sheet.layers.ranks();
+    let root_vars = if sheet.containers.is_empty() {
+        HashMap::new()
+    } else {
+        root_vars(&sheet.rules)
+    };
+    let holds: Vec<bool> = sheet
+        .containers
+        .iter()
+        .map(|c| container_holds(c, &|name| root_vars.get(name).cloned()))
+        .collect();
+    let Sheet {
+        rules,
+        font_faces,
+        keyframes,
+        ..
+    } = sheet;
 
     let mut seen_rules: HashSet<(String, String)> = HashSet::with_capacity(rules.len());
     let mut used_fonts: Vec<String> = Vec::new();
-    let mut used_var_refs = String::new();
+    let mut used_vars: HashSet<String> = HashSet::new();
+    let mut matched = Matched::default();
 
-    for (selector, body) in &rules {
-        let norm_key = (normalize_ws(selector), normalize_ws(body));
-        if !seen_rules.insert(norm_key) {
+    for (order, rule) in rules.iter().enumerate() {
+        if !rule.containers.iter().all(|c| holds[*c]) {
             continue;
         }
-        let decls = parse_declarations(body);
-        record_telemetry(selector, &decls, &mut pass.telemetry);
+        let layer = rule.layer.map_or(NO_LAYER, |l| ranks[l]);
+        let (selector, body) = (&*rule.selector, &rule.body);
+        let parts = selector::split_outside(selector, ',');
+        // One selector no browser can read spoils the whole rule.
+        if !parts.iter().all(|p| finder.find(p, light).reads()) {
+            continue;
+        }
+        let mut decls = parse_declarations(body);
+        decls.retain(|(k, v, _)| accepts(k, v));
+        // A rule written twice counts once for the badge, but its second copy
+        // still wins over what stands between the two.
+        if seen_rules.insert((normalize_ws(selector), normalize_ws(body))) {
+            record_telemetry(selector, &decls, &mut pass.telemetry);
+        }
         let sel_low = selector.to_ascii_lowercase();
         let is_lyrics_or_license = sel_low.contains("lyrics") || sel_low.contains("_license");
         for (k, v, _) in &decls {
-            if v.contains("var(--") {
-                used_var_refs.push_str(v);
-                used_var_refs.push(' ');
+            if !keyframes.is_empty() {
+                for rest in v.split("var(").skip(1) {
+                    let name = rest.find([')', ',']).map_or("", |end| &rest[..end]);
+                    if !used_vars.contains(name) {
+                        used_vars.insert(name.to_string());
+                    }
+                }
             }
             if !is_lyrics_or_license && (k == "font-family" || k.starts_with("--font")) {
                 used_fonts.push(v.to_ascii_lowercase());
@@ -82,14 +209,40 @@ pub(super) fn parse_pass(css_text: &str, light: bool) -> ParsedPass {
 
         let mut target_hits: Vec<(Target, Pseudo)> = Vec::new();
         let mut sb_hits: Vec<ScrollbarPart> = Vec::new();
-        for part in css::split_top_iter(selector, ',') {
+        let decls = Arc::new(decls);
+        for part in parts {
             if let Some(sb) = classify_scrollbar(part) {
                 if !sb_hits.contains(&sb) {
                     sb_hits.push(sb);
                 }
                 continue;
             }
-            for hit in classify_targets(part) {
+            // What a selector is called decides only when it finds nothing on
+            // TIDAL's page: a class of a build the page does not know.
+            let found = finder.find(part, light);
+            matched.by_mode |= finder.differs(&found, part, light);
+            if !found.hits.is_empty() {
+                matched.add(&found, layer, order as u32, &decls);
+                continue;
+            }
+            let guesses = finder.guesses(&found, part);
+            if guesses.is_empty() {
+                continue;
+            }
+            let strays = [light, !light].map(|l| finder.stray(part, l));
+            for &hit in guesses {
+                let [fits, in_other_mode] = strays.map(|stray| match stray {
+                    Stray::Unknown => true,
+                    Stray::Unmet => false,
+                    Stray::Elsewhere => matches!(
+                        hit.0,
+                        Target::Menu | Target::TopbarFallback | Target::NowPlayingBg
+                    ),
+                });
+                matched.by_mode |= fits != in_other_mode;
+                if !fits {
+                    continue;
+                }
                 if !target_hits.contains(&hit) {
                     target_hits.push(hit);
                 }
@@ -103,14 +256,14 @@ pub(super) fn parse_pass(css_text: &str, light: bool) -> ParsedPass {
                 ScrollbarPart::Thumb => &mut pass.scrollbar_thumb,
                 ScrollbarPart::ThumbHover => &mut pass.scrollbar_thumb_hover,
             };
-            for (k, v, important) in &decls {
+            for (k, v, important) in decls.iter() {
                 slot.add(k, v, *important);
             }
         }
 
         for (target, pseudo) in target_hits {
             let slot = pass.targets.entry((target, pseudo)).or_default();
-            for (k, v, important) in &decls {
+            for (k, v, important) in decls.iter() {
                 if pseudo == Pseudo::Base {
                     if target == Target::Main {
                         if k == "scrollbar-width" {
@@ -131,26 +284,15 @@ pub(super) fn parse_pass(css_text: &str, light: bool) -> ParsedPass {
         }
     }
 
-    // Count only `@font-face` families actually referenced by chrome rules.
-    let mut counted_fonts: HashSet<String> = HashSet::new();
-    for fam in font_faces {
-        if !fam.is_empty()
-            && counted_fonts.insert(fam.clone())
-            && used_fonts.iter().any(|u| u.contains(&fam))
-        {
-            pass.telemetry.font_face_count += 1;
-        }
-    }
+    pass.matched = Rc::new(matched);
+    pass.font_faces = font_faces;
+    pass.used_fonts = used_fonts;
 
     // Count only `@keyframes` that affect real non-decorative chrome or
     // actively referenced animated custom properties (filtering gradient spin
     // / bounce / unused star animations).
     for (anim_vars, has_non_decorative) in keyframes {
-        let anim_var_referenced = anim_vars.iter().any(|v| {
-            used_var_refs.contains(&format!("var({v})"))
-                || used_var_refs.contains(&format!("var({v},"))
-        });
-        if has_non_decorative || anim_var_referenced {
+        if has_non_decorative || !anim_vars.is_disjoint(&used_vars) {
             pass.telemetry.keyframes_count += 1;
         }
     }
@@ -218,13 +360,18 @@ pub(super) fn strip_comments(css_text: &str) -> String {
             continue;
         }
         let ch = css_text[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
+        // The mark some editors put before a file is no part of its text.
+        if ch != '\u{feff}' {
+            out.push(ch);
+        }
         i += ch.len_utf8();
     }
     out
 }
 
-fn block_end(bytes: &[u8], from: usize) -> usize {
+/// Where the block that opens before `from` closes, or the end of the text.
+/// Brackets in quotes are text.
+pub(super) fn block_end(bytes: &[u8], from: usize, [open, close]: &[u8; 2]) -> usize {
     let mut depth = 1usize;
     let mut i = from;
     let mut quote = 0u8;
@@ -241,8 +388,8 @@ fn block_end(bytes: &[u8], from: usize) -> usize {
         } else {
             match b {
                 b'"' | b'\'' => quote = b,
-                b'{' => depth += 1,
-                b'}' => {
+                _ if b == *open => depth += 1,
+                _ if b == *close => {
                     depth -= 1;
                     if depth == 0 {
                         return i;
@@ -256,90 +403,133 @@ fn block_end(bytes: &[u8], from: usize) -> usize {
     bytes.len()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The custom properties the sheet gives the page's root, as written.
+fn root_vars(rules: &[Rule]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for r in rules.iter().filter(|r| r.containers.is_empty()) {
+        let root = selector::split_outside(&r.selector, ',')
+            .iter()
+            .any(|s| matches!(*s, ":root" | "html" | "body" | "*" | ":host"));
+        if root && r.body.contains("--") {
+            for (k, v, _) in parse_declarations(&r.body) {
+                if k.starts_with("--") {
+                    out.insert(k, v);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn walk_rules(
     css_text: &str,
     light: bool,
-    parent: Option<&str>,
-    depth: usize,
+    scope: &Scope,
     pass: &mut ParsedPass,
-    out: &mut Vec<(String, String)>,
-    font_faces: &mut Vec<String>,
-    keyframes: &mut Vec<(Vec<String>, bool)>,
+    sheet: &mut Sheet,
 ) {
-    if depth > MAX_NESTING_DEPTH {
+    if scope.depth > MAX_NESTING_DEPTH {
         return;
     }
+    let inner = Scope {
+        depth: scope.depth + 1,
+        ..scope.clone()
+    };
     let bytes = css_text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let Some(open) = find_next_delim(css_text, i) else {
-            break;
-        };
+    let (mut i, mut from) = (0usize, 0usize);
+    while let Some(open) = find_next_delim(css_text, from) {
+        if i == from {
+            i = open - css_text[i..open].trim_start().len();
+        }
+        let prelude = css_text[i..open].trim_end();
         if bytes[open] != b'{' {
-            i = open + 1;
+            from = open + 1;
+            // Only a statement ends here. A stray `}` or `;` is read as part
+            // of the next rule's selector, which spoils that rule.
+            if bytes[open] == b';' && prelude.starts_with('@') {
+                i = from;
+                // `@layer base, theme;` only sets the order.
+                if let Some(rest) = css::strip_prefix_ignore_ascii_case(prelude, "@layer")
+                    && rest.starts_with(char::is_whitespace)
+                {
+                    for name in rest.split(',') {
+                        sheet.layers.enter(scope.layer, name);
+                    }
+                }
+            }
             continue;
         }
-        let prelude = css_text[i..open].trim();
-        let end = block_end(bytes, open + 1);
+        let end = block_end(bytes, open + 1, b"{}");
         let body = &css_text[open + 1..end.min(css_text.len())];
         i = (end + 1).min(css_text.len());
+        from = i;
 
         if let Some(at) = prelude.strip_prefix('@') {
-            let (name, cond) = at
-                .split_once(|c: char| c.is_whitespace())
-                .unwrap_or((at, ""));
+            let split = at
+                .find(|c: char| c.is_whitespace() || c == '(')
+                .unwrap_or(at.len());
+            let (name, cond) = (&at[..split], at[split..].trim());
+            // Conditions may sit inside a rule and hold bare declarations.
+            let walk = |scope: &Scope, pass: &mut ParsedPass, sheet: &mut Sheet| match &scope.parent
+            {
+                Some(parent) if sheet.afford(parent.len()) => {
+                    walk_body(body, light, scope, parent, pass, sheet);
+                }
+                Some(_) => {}
+                None => walk_rules(body, light, scope, pass, sheet),
+            };
             match name.to_ascii_lowercase().as_str() {
                 "media" => {
                     if media_uses_color_scheme(cond) {
                         pass.has_color_scheme_media = true;
                     }
                     if media_holds(cond, light) {
-                        walk_rules(
-                            body,
-                            light,
-                            parent,
-                            depth + 1,
-                            pass,
-                            out,
-                            font_faces,
-                            keyframes,
-                        );
+                        walk(&inner, pass, sheet);
                     }
                 }
-                "supports" if !cond.trim_start().to_ascii_lowercase().starts_with("not") => {
-                    walk_rules(
-                        body,
-                        light,
-                        parent,
-                        depth + 1,
-                        pass,
-                        out,
-                        font_faces,
-                        keyframes,
-                    );
+                "supports" => {
+                    if supports_holds(cond) {
+                        walk(&inner, pass, sheet);
+                    }
                 }
-                "layer" | "scope" | "document" | "-moz-document" | "container" => {
-                    walk_rules(
-                        body,
-                        light,
-                        parent,
-                        depth + 1,
-                        pass,
-                        out,
-                        font_faces,
-                        keyframes,
-                    );
+                "container" => {
+                    let mut inner = inner.clone();
+                    inner.containers.push(sheet.containers.len());
+                    sheet.containers.push(cond.to_string());
+                    walk(&inner, pass, sheet);
                 }
-                "property" => parse_property_rule(cond.trim(), body, &mut pass.properties),
+                "layer" => {
+                    let inner = Scope {
+                        layer: sheet.layers.enter(scope.layer, cond),
+                        ..inner.clone()
+                    };
+                    walk(&inner, pass, sheet);
+                }
+                "document" | "-moz-document" => walk(&inner, pass, sheet),
+                "scope" => {
+                    let root = cond.strip_prefix('(').and_then(|_| {
+                        let end = css::matching_paren(cond, 0)?;
+                        Some(Rc::from(format!(":where({})", &cond[1..end])))
+                    });
+                    match root {
+                        Some(root) => {
+                            let inner = Scope {
+                                parent: Some(Rc::clone(&root)),
+                                scoped: true,
+                                ..inner.clone()
+                            };
+                            walk_body(body, light, &inner, &root, pass, sheet);
+                        }
+                        None => walk(&inner, pass, sheet),
+                    }
+                }
+                "property" => parse_property_rule(cond, body, &mut pass.properties),
                 "keyframes" | "-webkit-keyframes" => {
                     let info = scan_keyframe_vars(body, &mut pass.animated_vars);
-                    keyframes.push(info);
+                    sheet.keyframes.push(info);
                 }
                 "font-face" => {
-                    if let Some(fam) = parse_font_face_family(body) {
-                        font_faces.push(fam);
-                    }
+                    sheet.font_faces.extend(FontFace::parse(body));
                 }
                 _ => {}
             }
@@ -348,72 +538,80 @@ fn walk_rules(
         if prelude.is_empty() {
             continue;
         }
-        let selector = combine_selector(parent, prelude);
-        let mut own_decls = String::new();
-        let bb = body.as_bytes();
-        let (mut k, mut start, mut quote) = (0usize, 0usize, 0u8);
-        while k < bb.len() {
-            let b = bb[k];
-            if quote != 0 {
-                if b == b'\\' && k + 1 < bb.len() {
-                    k += 2;
-                    continue;
-                }
-                if b == quote {
-                    quote = 0;
-                }
-                k += 1;
-                continue;
-            }
-            match b {
-                b'"' | b'\'' => quote = b,
-                b'{' => {
-                    let pre_start = body[..k]
-                        .rfind([';', '}'])
-                        .map_or(start, |p| p + 1)
-                        .max(start);
-                    own_decls.push_str(&body[start..pre_start]);
-                    let e = block_end(bb, k + 1);
-                    let nested = &body[pre_start..(e + 1).min(body.len())];
-                    walk_rules(
-                        nested,
-                        light,
-                        Some(&selector),
-                        depth + 1,
-                        pass,
-                        out,
-                        font_faces,
-                        keyframes,
-                    );
-                    k = (e + 1).min(body.len());
-                    start = k;
-                    continue;
-                }
-                _ => {}
-            }
-            k += 1;
+        // The parser takes `:scope` for any element and gives it its weight.
+        let root = if scope.scoped { "&:scope" } else { ":root" };
+        let prelude = prelude.replace(":scope", root);
+        let selector: Rc<str> = combine_selector(scope.parent.as_deref(), &prelude, sheet).into();
+        if selector.is_empty() {
+            continue;
         }
-        own_decls.push_str(&body[start.min(body.len())..]);
-        if !own_decls.trim().is_empty() {
-            out.push((selector, own_decls));
-        }
+        let inner = Scope {
+            parent: Some(Rc::clone(&selector)),
+            scoped: false,
+            ..inner.clone()
+        };
+        walk_body(body, light, &inner, &selector, pass, sheet);
     }
 }
 
-fn parse_font_face_family(body: &str) -> Option<String> {
-    for (k, v, _) in parse_declarations(body) {
-        if k == "font-family" {
-            let fam = v
-                .trim()
-                .trim_matches(|c| matches!(c, '"' | '\''))
-                .trim()
-                .to_ascii_lowercase();
-            if !fam.is_empty() {
-                return Some(fam);
+/// The inside of a style rule: its own declarations and the rules nested in
+/// it.
+fn walk_body(
+    body: &str,
+    light: bool,
+    scope: &Scope,
+    selector: &Rc<str>,
+    pass: &mut ParsedPass,
+    sheet: &mut Sheet,
+) {
+    let mut own_decls = String::new();
+    let mut nested = Vec::new();
+    let bb = body.as_bytes();
+    let (mut k, mut start, mut quote) = (0usize, 0usize, 0u8);
+    while k < bb.len() {
+        let b = bb[k];
+        if quote != 0 {
+            if b == b'\\' && k + 1 < bb.len() {
+                k += 2;
+                continue;
             }
+            if b == quote {
+                quote = 0;
+            }
+            k += 1;
+            continue;
         }
+        match b {
+            b'"' | b'\'' => quote = b,
+            b'{' => {
+                let pre_start = body[..k]
+                    .rfind([';', '}'])
+                    .map_or(start, |p| p + 1)
+                    .max(start);
+                own_decls.push_str(&body[start..pre_start]);
+                let e = block_end(bb, k + 1, b"{}");
+                nested.push(&body[pre_start..(e + 1).min(body.len())]);
+                k = (e + 1).min(body.len());
+                start = k;
+                continue;
+            }
+            _ => {}
+        }
+        k += 1;
     }
-    None
+    own_decls.push_str(&body[start.min(body.len())..]);
+    if !own_decls.trim().is_empty() {
+        sheet.rules.push(Rule {
+            selector: Rc::clone(selector),
+            body: own_decls,
+            layer: scope.layer,
+            containers: scope.containers.clone(),
+        });
+    }
+    // Nested rules come after the declarations they are written among.
+    for rule in nested {
+        walk_rules(rule, light, scope, pass, sheet);
+    }
 }
 
 fn find_next_delim(s: &str, from: usize) -> Option<usize> {
@@ -441,20 +639,29 @@ fn find_next_delim(s: &str, from: usize) -> Option<usize> {
     None
 }
 
-fn combine_selector(parent: Option<&str>, prelude: &str) -> String {
+fn combine_selector(parent: Option<&str>, prelude: &str, sheet: &mut Sheet) -> String {
     let Some(parent) = parent else {
         return prelude.to_string();
     };
     let mut out = Vec::new();
-    for child in css::split_top_iter(prelude, ',') {
-        let child = child.trim();
+    // Splitting the parent for each rule in it counts too.
+    if !sheet.afford(parent.len()) {
+        return String::new();
+    }
+    for child in selector::split_outside(prelude, ',') {
         if child.is_empty() {
+            // Kept, for it spoils the rule.
+            out.push(String::new());
             continue;
         }
-        for p in css::split_top_iter(parent, ',') {
-            let p = p.trim();
+        for p in selector::split_outside(parent, ',') {
             if p.is_empty() {
+                out.push(String::new());
                 continue;
+            }
+            let copies = child.matches('&').count().max(1);
+            if !sheet.afford(child.len() + copies * p.len()) {
+                return out.join(", ");
             }
             if child.contains('&') {
                 out.push(child.replace('&', p));
@@ -473,24 +680,27 @@ fn parse_property_rule(name: &str, body: &str, props: &mut BTreeMap<String, Prop
     if !name.starts_with("--") || name.contains(char::is_whitespace) {
         return;
     }
-    for (k, v, _) in parse_declarations(body) {
-        if k == "initial-value" && !v.trim().is_empty() {
-            props.insert(
-                name.to_string(),
-                PropertyDef {
-                    initial_value: v.trim().to_string(),
-                },
-            );
-            break;
-        }
+    let decls = parse_declarations(body);
+    let get = |name: &str| {
+        let (_, v, _) = decls.iter().rfind(|(k, ..)| k == name)?;
+        Some(v.trim())
+    };
+    if let Some(initial) = get("initial-value") {
+        props.insert(
+            name.to_string(),
+            PropertyDef {
+                initial_value: initial.to_string(),
+                inherits: get("inherits") != Some("false"),
+            },
+        );
     }
 }
 
 fn scan_keyframe_vars(
     body: &str,
     animated: &mut BTreeMap<String, (f32, f32, bool)>,
-) -> (Vec<String>, bool) {
-    let mut anim_vars: Vec<String> = Vec::new();
+) -> (HashSet<String>, bool) {
+    let mut anim_vars: HashSet<String> = HashSet::new();
     let mut has_non_decorative = false;
     let bytes = body.as_bytes();
     let mut i = 0usize;
@@ -498,7 +708,7 @@ fn scan_keyframe_vars(
         let Some(open) = body[i..].find('{').map(|p| p + i) else {
             break;
         };
-        let end = block_end(bytes, open + 1);
+        let end = block_end(bytes, open + 1, b"{}");
         let stop_body = &body[open + 1..end.min(body.len())];
         i = (end + 1).min(body.len());
         for (k, v, _) in parse_declarations(stop_body) {
@@ -528,8 +738,8 @@ fn scan_keyframe_vars(
                 || kl.contains("deg")
                 || kl.contains("spin")
                 || v.trim().to_ascii_lowercase().ends_with("deg");
-            if !is_angle_var && !anim_vars.contains(&k) {
-                anim_vars.push(k.clone());
+            if !is_angle_var {
+                anim_vars.insert(k.clone());
             }
             let vt = v.trim();
             let (num_str, is_pct) = match vt.strip_suffix('%') {
@@ -554,25 +764,83 @@ fn scan_keyframe_vars(
 }
 
 pub(super) fn parse_declarations(body: &str) -> Vec<(String, String, bool)> {
-    css::split_top_iter(body, ';')
-        .filter_map(|decl| {
-            let (k, v) = decl.split_once(':')?;
-            let k = k.trim();
-            if k.is_empty() || k.contains(['{', '}', ' ', '\n', '\r', '\t']) {
-                return None;
+    let mut out = Vec::new();
+    for decl in selector::split_outside(body, ';') {
+        let Some((k, v)) = decl.split_once(':') else {
+            continue;
+        };
+        let k = k.trim();
+        if k.is_empty() || k.contains(['{', '}', ' ', '\n', '\r', '\t']) {
+            continue;
+        }
+        let (val, important) = split_important(v.trim());
+        if k.starts_with("--") {
+            out.push((k.to_string(), val.to_string(), important));
+        } else if !val.is_empty() {
+            let key = k.to_ascii_lowercase();
+            match physical(&key, val) {
+                Some(sides) => out.extend(sides.into_iter().map(|(k, v)| (k, v, important))),
+                None => out.push((key, val.to_string(), important)),
             }
-            let (val, important) = split_important(v.trim());
-            if val.is_empty() {
-                return None;
-            }
-            let key = if k.starts_with("--") {
-                k.to_string()
-            } else {
-                k.to_ascii_lowercase()
-            };
-            Some((key, val.to_string(), important))
-        })
-        .collect()
+        }
+    }
+    out
+}
+
+/// What a logical property (`margin-inline`, `border-block-start`) is on a
+/// page written from left to right.
+fn physical(key: &str, val: &str) -> Option<Vec<(String, String)>> {
+    const EDGES: [(&str, &str); 4] = [
+        ("block-start", "top"),
+        ("block-end", "bottom"),
+        ("inline-start", "left"),
+        ("inline-end", "right"),
+    ];
+    const CORNERS: [(&str, &str); 4] = [
+        ("start-start", "top-left"),
+        ("start-end", "top-right"),
+        ("end-start", "bottom-left"),
+        ("end-end", "bottom-right"),
+    ];
+    let one = |k: String| Some(vec![(k, val.to_string())]);
+    match key {
+        "inline-size" => return one("width".into()),
+        "block-size" => return one("height".into()),
+        _ => {}
+    }
+    let head = ["margin-", "padding-", "inset-", "border-"]
+        .into_iter()
+        .find(|h| key.starts_with(h))?;
+    let rest = &key[head.len()..];
+    // `inset-block-start` is `top`.
+    let head = head.trim_start_matches("inset-");
+    for (logical, side) in EDGES.into_iter().chain(CORNERS) {
+        if let Some(tail) = rest.strip_prefix(logical) {
+            return one(format!("{head}{side}{tail}"));
+        }
+    }
+    let (tail, sides) = match (rest.strip_prefix("inline"), rest.strip_prefix("block")) {
+        (Some(tail), _) => (tail, ["left", "right"]),
+        (_, Some(tail)) => (tail, ["top", "bottom"]),
+        _ => return None,
+    };
+    // Two values are the two sides'; a whole border is one.
+    let whole = head == "border-" && tail.is_empty();
+    let words: Vec<&str> = css::words_iter(val).collect();
+    let of = |i: usize| match words.as_slice() {
+        [a, b] if !whole => [a, b][i].to_string(),
+        _ => val.to_string(),
+    };
+    Some(
+        (0..2)
+            .map(|i| (format!("{head}{}{tail}", sides[i]), of(i)))
+            .collect(),
+    )
+}
+
+/// The words of a value, as many as any property takes.
+pub(super) fn words(value: &str) -> impl Iterator<Item = &str> {
+    css::words_iter(value).take(32)
 }
 
 pub(super) fn split_important(v: &str) -> (&str, bool) {

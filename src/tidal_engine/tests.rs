@@ -2038,3 +2038,139 @@ fn seeking_within_buffered_dash_reuses_download_and_still_caches() {
     );
     engine.shutdown();
 }
+
+/// Plays an album of these streams through with a long crossfade, and gives
+/// back every packet the output was handed, with its rate.
+fn crossfaded(songs: Vec<Vec<u8>>) -> Vec<(u32, Vec<f64>)> {
+    struct Album(Vec<String>);
+    impl Album {
+        fn all(&self) -> Vec<LocalTrack> {
+            (1..=self.0.len() as u32).map(track).collect()
+        }
+    }
+    impl Catalog for Album {
+        fn context_tracks(&self, _: &str) -> Result<Vec<LocalTrack>> {
+            Ok(self.all())
+        }
+        fn tracks(&self, uris: &[String]) -> Result<Vec<LocalTrack>> {
+            Ok(self
+                .all()
+                .into_iter()
+                .filter(|track| uris.contains(&track.uri))
+                .collect())
+        }
+        fn stream(&self, id: &str, quality: Quality) -> Result<StreamInfo> {
+            Ok(StreamInfo {
+                urls: vec![self.0[id.parse::<usize>()? - 1].clone()],
+                mime: "audio/wav".into(),
+                codec: "pcm".into(),
+                quality,
+                ..StreamInfo::default()
+            })
+        }
+        fn autoplay(&self, _: &str) -> Result<Vec<LocalTrack>> {
+            Ok(Vec::new())
+        }
+    }
+    /// The packets an output got: the rate and the samples of each.
+    type Heard = Arc<Mutex<Vec<(u32, Vec<f64>)>>>;
+    struct Recorded(Heard);
+    impl crate::sink::AudioSink for Recorded {
+        fn start(&mut self) -> crate::sink::OutputResult<()> {
+            Ok(())
+        }
+        fn stop(&mut self) -> crate::sink::OutputResult<()> {
+            Ok(())
+        }
+        fn write(&mut self, packet: crate::sink::Packet) -> crate::sink::OutputResult<()> {
+            std::thread::sleep(Duration::from_secs_f64(
+                packet.frames() as f64 / f64::from(packet.rate),
+            ));
+            lock(&self.0).push((packet.rate, packet.samples));
+            Ok(())
+        }
+    }
+    let servers: Vec<Server> = songs.into_iter().map(|song| serve(song, None)).collect();
+    let catalog = Arc::new(Album(
+        servers.iter().map(|server| server.url.clone()).collect(),
+    ));
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let make_sink: SinkFactory = Arc::new({
+        let heard = Arc::clone(&heard);
+        move || Box::new(Recorded(Arc::clone(&heard))) as Box<dyn crate::sink::AudioSink>
+    });
+    let (sender, states) = mpsc::channel();
+    let sender = Mutex::new(sender);
+    let notify: Notify = Arc::new(move |event| {
+        if let EngineEvent::State(state) = event {
+            let _ = lock(&sender).send(state);
+        }
+    });
+    let engine = Engine::with_outputs(
+        EngineConfig {
+            crossfade_ms: 12_000,
+            autoplay: false,
+            ..config()
+        },
+        catalog,
+        notify,
+        exclusive::tests::capture(|_| true, Arc::default()),
+        Some(make_sink),
+    )
+    .unwrap();
+    engine
+        .command(PlayerCommand::Load(LoadSpec {
+            context_uri: Some("tidal:album:1".into()),
+            play: true,
+            ..LoadSpec::default()
+        }))
+        .unwrap();
+    until(&states, |state| state.playback == Playback::Playing);
+    until(&states, |state| state.playback == Playback::Stopped);
+    drop(engine);
+    std::mem::take(&mut *lock(&heard))
+}
+
+/// A silent song.
+fn quiet_wav(rate: u32, seconds: f32) -> Vec<u8> {
+    let mut song = wav(rate, seconds);
+    song[44..].fill(0);
+    song
+}
+
+/// A crossfade into a song shorter than the overlap starts as late as that
+/// song allows: the fading one is heard to its end, even as the last but one.
+#[test]
+fn a_song_is_heard_to_its_end_before_a_last_song_shorter_than_the_crossfade() {
+    let heard = crossfaded(vec![wav(decode::RATE, 3.0), quiet_wav(decode::RATE, 0.3)]);
+    let samples = heard.iter().flat_map(|(_, samples)| samples);
+    let last_loud = samples
+        .enumerate()
+        .filter(|(_, sample)| sample.abs() > 0.01)
+        .map(|(at, _)| at / 2)
+        .last()
+        .unwrap_or(0);
+    let seconds = last_loud as f64 / f64::from(decode::RATE);
+    assert!(seconds > 2.5, "the first song stopped after {seconds} s");
+}
+
+/// A short song in the middle must not leave the one before it still fading
+/// when the next starts: at another sample rate that would play it fast and
+/// high under the new one.
+#[test]
+fn a_crossfade_still_running_does_not_reach_a_song_at_another_rate() {
+    // A long loud song, a very short one, then silence at another rate.
+    let heard = crossfaded(vec![
+        wav(decode::RATE, 3.0),
+        wav(decode::RATE, 0.3),
+        quiet_wav(48_000, 0.5),
+    ]);
+    let last: Vec<f64> = heard
+        .iter()
+        .filter(|(rate, _)| *rate == 48_000)
+        .flat_map(|(_, samples)| samples.iter().copied())
+        .collect();
+    assert!(!last.is_empty(), "the last song never played");
+    let loudest = last.iter().fold(0.0f64, |loudest, s| loudest.max(s.abs()));
+    assert_eq!(loudest, 0.0, "the first song is mixed into the last");
+}

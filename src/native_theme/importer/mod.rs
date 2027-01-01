@@ -6,12 +6,32 @@
 //! glass, WCAG contrast guarantees, and honest compatibility badges.
 
 mod background;
+mod boxes;
+#[cfg(test)]
+mod cascade_tests;
 mod chrome;
+mod conditions;
+#[cfg(test)]
+mod edit_tests;
 mod extract;
+mod header;
+#[cfg(test)]
+mod hostile_tests;
+mod looks;
+mod page;
 mod parse;
+mod parts;
+#[cfg(test)]
+mod pill_tests;
+#[cfg(test)]
+mod reach_tests;
+mod selector;
+#[cfg(test)]
+mod sweep;
 mod targets;
 #[cfg(test)]
 mod tests;
+mod typeface;
 
 use egui::Color32;
 use serde_json::Value;
@@ -23,6 +43,7 @@ use super::schema::{
 };
 
 use extract::extract_variant;
+use looks::Finder;
 use parse::{Telemetry, parse_pass};
 
 #[derive(Clone, Debug, Default)]
@@ -55,6 +76,9 @@ pub fn prepare_stylesheet(
         None => expanded_main,
     }
 }
+
+/// The note on a stylesheet that styles nothing.
+pub const NO_RULES: &str = "Stylesheet contained no active CSS rules";
 
 /// Compiles a TidaLuna/Neptune CSS stylesheet into a sanitized [`NativeTheme`]
 /// and an [`ImportReport`] describing fidelity and contrast adjustments.
@@ -91,8 +115,9 @@ pub fn import_css(
                 .filter(|a| !a.is_empty())
         });
 
-    let dark_pass = parse_pass(css, false);
-    let light_pass = parse_pass(css, true);
+    let mut finder = Finder::default();
+    let dark_pass = parse_pass(css, false, &mut finder);
+    let light_pass = parse_pass(css, true, &mut finder);
 
     let (dark_variant, dark_meta, dark_warnings) = extract_variant(&dark_pass, false);
     let (light_variant, light_meta, light_warnings) = extract_variant(&light_pass, true);
@@ -129,13 +154,13 @@ pub fn import_css(
             }
         }
         (false, false) => {
-            warnings.push("Stylesheet contained no active CSS rules".into());
+            warnings.push(NO_RULES.into());
             (ThemeMode::Dark, Some(dark_variant), None)
         }
     };
 
     let telemetry = merge_telemetry(&dark_pass.telemetry, &light_pass.telemetry);
-    let badge = classify_compat(&telemetry);
+    let badge = classify_compat(&telemetry, dark_meta.part_fonts || light_meta.part_fonts);
 
     let theme = NativeTheme {
         schema: SCHEMA_VERSION,
@@ -149,6 +174,7 @@ pub fn import_css(
         light,
         compat: badge.clone(),
         builtin: false,
+        hand_edited: false,
     }
     .sanitized();
     let report = ImportReport { badge, warnings };
@@ -162,11 +188,10 @@ fn merge_telemetry(a: &Telemetry, b: &Telemetry) -> Telemetry {
         negative_offset_count: a.negative_offset_count.max(b.negative_offset_count),
         display_none_count: a.display_none_count.max(b.display_none_count),
         keyframes_count: a.keyframes_count.max(b.keyframes_count),
-        font_face_count: a.font_face_count.max(b.font_face_count),
     }
 }
 
-fn classify_compat(tel: &Telemetry) -> CompatBadge {
+fn classify_compat(tel: &Telemetry, part_fonts: bool) -> CompatBadge {
     let mut notes = Vec::new();
     if tel.abs_fixed_count > 4 || tel.negative_offset_count > 3 || tel.display_none_count > 4 {
         notes.push("Layout positions simplified to prevent overlap".into());
@@ -177,8 +202,8 @@ fn classify_compat(tel: &Telemetry) -> CompatBadge {
     if tel.keyframes_count > 0 {
         notes.push("Keyframed CSS animations converted to static GPU theme".into());
     }
-    if tel.font_face_count > 0 {
-        notes.push("External @font-face uses built-in native fonts".into());
+    if part_fonts {
+        notes.push("Fonts of single parts left out".into());
     }
     if notes.is_empty() {
         CompatBadge::ExactCssImport
@@ -386,8 +411,9 @@ body { background-color: #eef6f7; }
         assert!(v.override_now_playing_bg);
         assert!(
             matches!(
-                v.now_playing_bg,
-                Some(BackgroundSpec::LinearGradient { .. })
+                &v.now_playing_bg,
+                Some(BackgroundSpec::Layered { layers, .. })
+                    if matches!(layers.first(), Some(BackgroundLayer::Linear { .. }))
             ),
             "nowPlayingContainer must not wipe now_playing_bg: {:?}",
             v.now_playing_bg
@@ -559,7 +585,11 @@ body {
         assert_eq!(fv.background, BackgroundSpec::Solid(Color32::BLACK));
         assert!(matches!(
             fv.now_playing_bg,
-            Some(BackgroundSpec::LinearGradient { ref stops, .. }) if stops.len() == 2
+            Some(BackgroundSpec::Layered { ref layers, .. })
+                if matches!(
+                    layers.first(),
+                    Some(BackgroundLayer::Linear { stops, .. }) if stops.len() == 2
+                )
         ));
     }
 }

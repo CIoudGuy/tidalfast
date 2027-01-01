@@ -27,32 +27,26 @@ fn dep_results(dir: &Path) -> Value {
     .unwrap_or(Value::Null)
 }
 
-/// A plugin that uses two other plugins' exports is unloaded with them
-/// when they reload (an update), and loaded again once both have loaded,
-/// as TidaLuna 1.20.7-beta's `loadExports` does: the first to finish
-/// leaves it to the other while that one is still loading (else it fails
-/// with "Cannot find module ... in luna.core.modules"). It stayed unloaded.
-#[test]
-fn a_plugin_using_two_plugins_loads_again_once_both_reloaded() {
-    let files: Files = Arc::default();
-    let put = |name: &str, hash: &str, body: String| {
-        let file = name.trim_start_matches("@t61/").to_string();
-        files.lock().unwrap().insert(
-            format!("/{file}.json"),
-            json!({ "name": name, "hash": hash })
-                .to_string()
-                .into_bytes(),
-        );
-        files
-            .lock()
-            .unwrap()
-            .insert(format!("/{file}.mjs"), body.into_bytes());
-    };
-    put("@t61/a", "a1", library(1, 0));
-    put("@t61/b", "b1", library(1, 0));
+fn put(files: &Files, name: &str, hash: &str, body: String) {
+    let file = name.trim_start_matches("@t61/").to_string();
+    let mut files = files.lock().unwrap();
+    files.insert(
+        format!("/{file}.json"),
+        json!({ "name": name, "hash": hash })
+            .to_string()
+            .into_bytes(),
+    );
+    files.insert(format!("/{file}.mjs"), body.into_bytes());
+}
+
+/// The plugins `a` and `b`, and `c`, which uses both and says so.
+fn two_libraries_and_their_user(files: &Files, folder: &str) -> (Luna, PathBuf) {
+    put(files, "@t61/a", "a1", library(1, 0));
+    put(files, "@t61/b", "b1", library(1, 0));
     let a = external("@t61/a", "@t61/c");
     let b = external("@t61/b", "@t61/c");
     put(
+        files,
         "@t61/c",
         "c1",
         format!(
@@ -60,7 +54,7 @@ fn a_plugin_using_two_plugins_loads_again_once_both_reloaded() {
         ),
     );
     let base = serve(files.clone());
-    let dir = temp_dir("deps");
+    let dir = temp_dir(folder);
     let luna = Luna::start(config(&dir), Arc::new(MockHost::default())).unwrap();
     for name in ["a", "b", "c"] {
         luna.install(&format!("{base}/{name}.json"));
@@ -70,6 +64,45 @@ fn a_plugin_using_two_plugins_loads_again_once_both_reloaded() {
         });
     }
     wait_until(&luna, 10, |_| dep_results(&dir)["seen"] == "1/1");
+    (luna, dir)
+}
+
+/// A library whose update cannot be installed (its package has no name, or
+/// another plugin's) is not waited for: the plugin that uses it and another
+/// that did update loads again. It stayed off until the next start.
+#[test]
+fn a_library_that_cannot_update_is_not_waited_for() {
+    for (folder, package) in [
+        ("deps-nameless", json!({ "hash": "a2" })),
+        ("deps-taken", json!({ "name": "@t61/b", "hash": "a2" })),
+    ] {
+        let files: Files = Arc::default();
+        let (luna, dir) = two_libraries_and_their_user(&files, folder);
+        files
+            .lock()
+            .unwrap()
+            .insert("/a.json".into(), package.to_string().into_bytes());
+        put(&files, "@t61/b", "b2", library(2, 1500));
+        luna.check_updates();
+        wait_until(&luna, 20, |s| {
+            dep_results(&dir)["seen"] == "1/2"
+                && plugin(s, "@t61/c").is_some_and(|p| p.status == PluginStatus::Running)
+        });
+        luna.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A plugin that uses two other plugins' exports is unloaded with them
+/// when they reload (an update), and loaded again once both have loaded,
+/// as TidaLuna 1.20.7-beta's `loadExports` does: the first to finish
+/// leaves it to the other while that one is still loading (else it fails
+/// with "Cannot find module ... in luna.core.modules"). It stayed unloaded.
+#[test]
+fn a_plugin_using_two_plugins_loads_again_once_both_reloaded() {
+    let files: Files = Arc::default();
+    let put = |name: &str, hash: &str, body: String| put(&files, name, hash, body);
+    let (luna, dir) = two_libraries_and_their_user(&files, "deps");
     // Both libraries are updated; `b` takes a while to load.
     put("@t61/a", "a2", library(2, 0));
     put("@t61/b", "b2", library(2, 1500));

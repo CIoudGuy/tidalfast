@@ -89,7 +89,7 @@ fn surface_fill(palette: &Palette) -> Color32 {
         } else {
             Color32::from_white_alpha(135)
         }
-    } else if palette.dark {
+    } else if palette.tidal_dark() {
         Color32::from_rgb(0x18, 0x18, 0x1b)
     } else {
         palette.panel
@@ -103,8 +103,10 @@ fn selected_pill_fill(palette: &Palette) -> Color32 {
         } else {
             Color32::from_white_alpha(185)
         }
-    } else if palette.dark {
+    } else if palette.tidal_dark() {
         Color32::from_rgb(0x2b, 0x2b, 0x30)
+    } else if palette.themed {
+        palette.surface_active
     } else {
         Color32::from_rgb(0xe2, 0xe2, 0xe7)
     }
@@ -1361,7 +1363,7 @@ fn top_list(
             if response.secondary_clicked() || egui::Popup::is_id_open(ui.ctx(), menu_id) {
                 if tab == LocalTab::Tracks {
                     let playable = playable_from_top_entry(app, entry, art_url.as_deref());
-                    egui::Popup::context_menu(&response)
+                    widgets::context_popup(&response)
                         .id(menu_id)
                         .frame(widgets::menu_frame(&palette))
                         .show(|ui| {
@@ -1372,7 +1374,7 @@ fn top_list(
                     let title = entry.name.clone();
                     let subtitle = entry.subtitle.clone();
                     let image = art_url;
-                    egui::Popup::context_menu(&response)
+                    widgets::context_popup(&response)
                         .id(menu_id)
                         .frame(widgets::menu_frame(&palette))
                         .show(|ui| {
@@ -1563,7 +1565,7 @@ fn recent_list(app: &mut App, ui: &mut egui::Ui, width: f32, recent: &[RecentLis
             let menu_id = ui.make_persistent_id(("local-recent-menu", index, item.start_ms));
             if response.secondary_clicked() || egui::Popup::is_id_open(ui.ctx(), menu_id) {
                 let playable = playable_from_recent(app, item, art_url.as_deref());
-                egui::Popup::context_menu(&response)
+                widgets::context_popup(&response)
                     .id(menu_id)
                     .frame(widgets::menu_frame(&palette))
                     .show(|ui| {

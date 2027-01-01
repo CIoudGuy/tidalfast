@@ -245,11 +245,9 @@ fn a_themes_submenu_box_is_laid_into_submenu_frames() {
                 .fixed_pos(egui::pos2(100.0, 100.0))
                 .show(&ctx, |ui| {
                     pd::note_menu_fill(palette.menu_bg());
-                    egui::Frame::new()
-                        .fill(pd::SUBMENU_BOX_MARK)
-                        .show(ui, |ui| {
-                            ui.allocate_exact_size(egui::vec2(200.0, 120.0), egui::Sense::hover());
-                        });
+                    pd::marked(egui::Frame::new(), pd::SUBMENU_BOX_MARK).show(ui, |ui| {
+                        ui.allocate_exact_size(egui::vec2(200.0, 120.0), egui::Sense::hover());
+                    });
                 });
             pd::end_frame(&ctx);
         });
@@ -269,7 +267,7 @@ fn a_themes_submenu_box_is_laid_into_submenu_frames() {
     assert!(
         !flat
             .iter()
-            .any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == pd::SUBMENU_BOX_MARK)),
+            .any(|s| matches!(s, egui::Shape::Rect(r) if pd::mark_opacity(r, pd::SUBMENU_BOX_MARK).is_some())),
         "the mark is replaced"
     );
     let gradient = flat.iter().any(|s| match s {

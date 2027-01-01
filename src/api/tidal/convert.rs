@@ -487,7 +487,9 @@ fn share_url(url: Option<String>) -> ExternalUrls {
 /// "Title (Version)", as TIDAL's own apps show a remaster or a live take.
 fn titled(title: String, version: Option<String>) -> String {
     match version.filter(|version| !version.trim().is_empty()) {
-        Some(version) if !title.contains(version.trim()) => {
+        // TIDAL's rule: left off only where the title already has it in
+        // brackets, so "Livewire" still says "(Live)".
+        Some(version) if !title.contains(&format!("({})", version.trim())) => {
             format!("{title} ({})", version.trim())
         }
         _ => title,
@@ -869,5 +871,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(album(visual_album).total_tracks, Some(14));
+    }
+
+    #[test]
+    fn a_version_inside_a_word_of_the_title_is_still_shown() {
+        let named = |title: &str, version: &str| titled(title.into(), Some(version.into()));
+        assert_eq!(named("Livewire", "Live"), "Livewire (Live)");
+        assert_eq!(named("Editors", "Edit"), "Editors (Edit)");
+        assert_eq!(named("Song (Live)", "Live"), "Song (Live)");
     }
 }

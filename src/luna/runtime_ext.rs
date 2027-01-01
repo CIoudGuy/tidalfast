@@ -162,6 +162,14 @@ impl Inner {
         self.dirty = true;
     }
 
+    /// An install of `url`, or an update of it the user asked for, ended.
+    /// Background updates and reloads report nothing.
+    pub(super) fn settled(&mut self, url: &str, update: bool, result: Result<String, String>) {
+        if !update || self.asked_updates.remove(url) {
+            self.outcome(url.to_string(), result);
+        }
+    }
+
     pub(super) fn finish_transfer(&mut self, result: Result<String, String>) {
         if let Err(e) = &result {
             self.log(None, LogLevel::Error, e.clone());
@@ -214,6 +222,10 @@ impl Inner {
     }
 
     fn sync_theme_cache(&self) {
+        #[cfg(test)]
+        if super::super::themes::test_cache_held() {
+            return;
+        }
         super::super::themes::sync_cached_themes(&self.themes, |css| {
             let (name, _desc, author) = theme_manifest(css);
             (name, author.name)
@@ -241,7 +253,7 @@ impl Engine {
     }
 
     fn apply_saved_themes(&self) {
-        let native_mode = super::super::themes::native_theme_mode();
+        let native_mode = self.inner.borrow().native_themes();
         let list: Vec<(String, Option<String>, bool)> = {
             let mut i = self.inner.borrow_mut();
             let mut backfilled = false;
@@ -377,7 +389,7 @@ impl Engine {
     // ----------------------------------------------------------------- themes
 
     fn apply_theme(&self, url: &str, css: Option<String>) {
-        if css.is_some() && super::super::themes::native_theme_mode() {
+        if css.is_some() && self.inner.borrow().native_themes() {
             return;
         }
         self.host_call("theme", json!({ "url": url, "css": css }));
@@ -387,7 +399,8 @@ impl Engine {
         self.host_call("theme", json!({ "clear_all": true }));
     }
 
-    fn queue_native_import(&self, url: &str, css: String, user_initiated: bool) {
+    /// Hands the app a theme to convert, `on` when it becomes the one in use.
+    fn queue_native_import(&self, url: &str, css: String, user_initiated: bool, on: bool) {
         let (name, author) = {
             let i = self.inner.borrow();
             i.themes
@@ -405,12 +418,47 @@ impl Engine {
             css,
             name,
             author,
-            enabled: true,
+            enabled: on,
             user_initiated,
         });
     }
 
+    /// Fetches a theme's CSS again. Whether it is in use stays as it is.
+    pub(super) fn reload_theme(&self, url: &str) {
+        let known = super::super::themes::find_installed(&self.inner.borrow().themes, url).cloned();
+        let url = match known {
+            Some(u) => u,
+            None => {
+                // Validate an unknown `source_url` before inserting it into `themes` / saving.
+                let canonical = super::super::themes::canonical_url(url);
+                let refused =
+                    if !(canonical.starts_with("https://") || canonical.starts_with("http://")) {
+                        Some(format!("Not a theme URL: {url}"))
+                    } else if !super::is_secure_source(&canonical) {
+                        Some(super::insecure_source_error(&canonical))
+                    } else {
+                        None
+                    };
+                if let Some(e) = refused {
+                    super::super::themes::queue_failed_theme(url, &e);
+                    self.inner.borrow_mut().log(None, LogLevel::Error, e);
+                    return;
+                }
+                let mut i = self.inner.borrow_mut();
+                i.themes
+                    .insert(canonical.clone(), json!({ "enabled": false }));
+                i.save_themes();
+                canonical
+            }
+        };
+        self.fetch(&url, true);
+    }
+
     pub(super) fn fetch_theme(&self, url: &str) {
+        self.fetch(url, false);
+    }
+
+    fn fetch(&self, url: &str, reload: bool) {
         {
             let mut i = self.inner.borrow_mut();
             if !i.themes.contains_key(url) {
@@ -419,10 +467,11 @@ impl Engine {
             // A theme added over plain HTTP before HTTPS was required keeps
             // its saved CSS but is not fetched again.
             if !super::is_secure_source(url) {
-                i.theme_state.insert(
-                    url.to_string(),
-                    (false, Some(super::insecure_source_error(url))),
-                );
+                let e = super::insecure_source_error(url);
+                if super::super::themes::take_user_initiated_theme(url) || reload {
+                    super::super::themes::queue_failed_theme(url, &e);
+                }
+                i.theme_state.insert(url.to_string(), (false, Some(e)));
                 i.dirty = true;
                 return;
             }
@@ -478,21 +527,22 @@ impl Engine {
                 result,
                 url: u,
                 base,
+                reload,
             }
         });
     }
 
     pub(super) fn install_theme(&self, url: &str) {
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            self.inner
-                .borrow_mut()
-                .log(None, LogLevel::Error, format!("Not a theme URL: {url}"));
-            return;
-        }
-        if !super::is_secure_source(url) {
-            self.inner
-                .borrow_mut()
-                .log(None, LogLevel::Error, super::insecure_source_error(url));
+        let refused = if !(url.starts_with("https://") || url.starts_with("http://")) {
+            Some(format!("Not a theme URL: {url}"))
+        } else if !super::is_secure_source(url) {
+            Some(super::insecure_source_error(url))
+        } else {
+            None
+        };
+        if let Some(e) = refused {
+            super::super::themes::queue_failed_theme(url, &e);
+            self.inner.borrow_mut().log(None, LogLevel::Error, e);
             return;
         }
         // The same theme by another link (a GitHub page, jsDelivr, `main`
@@ -526,9 +576,12 @@ impl Engine {
         url: String,
         result: Result<String, String>,
         found_base: Option<(String, String)>,
+        reload: bool,
     ) {
-        let user_initiated = super::super::themes::take_user_initiated_theme(&url);
-        let apply = {
+        let user_initiated = super::super::themes::take_user_initiated_theme(&url) || reload;
+        // A theme the app converted is off here, and is converted again.
+        let native = self.inner.borrow().native_themes();
+        let (on, apply) = {
             let mut i = self.inner.borrow_mut();
             // A colourway applies over its base, and is one theme to the
             // user: the base installed already, else the one found in the
@@ -592,22 +645,26 @@ impl Engine {
                         return;
                     }
                     i.save_themes();
-                    on.then_some(applied).flatten()
+                    let wanted = on || (native && reload);
+                    (on, wanted.then_some(applied).flatten())
                 }
                 Err(e) => {
+                    if user_initiated {
+                        super::super::themes::queue_failed_theme(&url, &e);
+                    }
                     i.log(
                         None,
                         LogLevel::Error,
                         format!("Failed to load theme {url}: {e}"),
                     );
                     i.theme_state.insert(url.clone(), (false, Some(e)));
-                    None
+                    (false, None)
                 }
             }
         };
         if let Some(css) = apply {
-            if super::super::themes::native_theme_mode() {
-                self.queue_native_import(&url, css, user_initiated);
+            if native {
+                self.queue_native_import(&url, css, user_initiated, on);
             } else {
                 self.apply_theme(&url, Some(css));
             }
@@ -657,9 +714,9 @@ impl Engine {
         }
         match (on, css) {
             (true, Some(css)) => {
-                if super::super::themes::native_theme_mode() {
+                if self.inner.borrow().native_themes() {
                     if !needs_companion {
-                        self.queue_native_import(&resolved_url, css, user_initiated);
+                        self.queue_native_import(&resolved_url, css, user_initiated, true);
                     }
                 } else {
                     self.apply_theme(&resolved_url, Some(css));
@@ -904,7 +961,8 @@ impl Engine {
             return Err(invalid());
         }
         let bytes = std::fs::read(path).map_err(|e| format!("Failed to import settings: {e}"))?;
-        let data: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        let data: Value = serde_json::from_slice(json).map_err(|_| invalid())?;
         if data["version"].as_u64() != Some(1) || !data["stores"].is_object() {
             return Err(invalid());
         }

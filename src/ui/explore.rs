@@ -361,6 +361,7 @@ fn pill_row(app: &mut App, ui: &mut egui::Ui, links: &[PageLink]) {
     let row = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(width, PILL_HEIGHT));
     let target_id = ui.id().with("pill-target");
     super::plugin_dom::cloud_row(row);
+    let painted = super::paint_list_end(ui);
     let output = ui
         .scope(|ui| {
             ui.style_mut().always_scroll_the_only_direction = true;
@@ -387,6 +388,7 @@ fn pill_row(app: &mut App, ui: &mut egui::Ui, links: &[PageLink]) {
     let max_offset = (output.content_size.x - output.inner_rect.width()).max(0.0);
     if let Some(target) = widgets::horizontal_scroll_arrows(
         ui,
+        painted,
         &palette,
         &gettext(app.locale, "Previous"),
         &gettext(app.locale, "Next"),
@@ -407,7 +409,7 @@ fn pill_row(app: &mut App, ui: &mut egui::Ui, links: &[PageLink]) {
 
 /// One of Explore's grey pills: 15-point semibold, 20 in from each side.
 fn pill(ui: &mut egui::Ui, palette: &Palette, label: &str) -> egui::Response {
-    let default_ink = if palette.dark {
+    let default_ink = if palette.tidal_dark() {
         Color32::from_gray(234)
     } else {
         palette.text
@@ -435,7 +437,9 @@ fn pill(ui: &mut egui::Ui, palette: &Palette, label: &str) -> egui::Response {
                 let over = wash + egui::Rgba::from(fill) * (1.0 - wash.a());
                 (fill, Color32::from(over))
             }
-            None if palette.dark => (Color32::from_gray(50), Color32::from_gray(64)),
+            None if palette.tidal_dark() => (Color32::from_gray(50), Color32::from_gray(64)),
+            // TIDAL's fill is white at 20 %, those greys on its black page.
+            None if palette.dark => (Color32::from_white_alpha(51), Color32::from_white_alpha(64)),
             None => (palette.surface, palette.surface_hover),
         };
         let fill = crate::motion::color(

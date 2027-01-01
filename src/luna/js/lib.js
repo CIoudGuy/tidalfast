@@ -1788,12 +1788,45 @@
 	// call show(); the buttons shown are sent back to the host as menu entries.
 	const menuButtons = new Map();
 	let buttonSeq = 1;
+	// Luna's `contextMenu` is the list in TIDAL's menu.
+	const MENU_LIST = '[data-type="list-container__context-menu"]';
 	const fakeMenu = () => {
-		const el = document.createElement("div");
+		const el = document.createElement("ul");
 		el.setAttribute("data-type", "list-container__context-menu");
 		return el;
 	};
 	let shown = [];
+	// What plugins do to their elements while the menu shows their rows: other
+	// words, a colour, how far a download is.
+	const rowWatch = new MutationObserver(() => {
+		for (const s of [...shown]) menuButtons.get(s.id)?._sync();
+	});
+	const showRows = (rows) => {
+		if (!rows.length) rowWatch.disconnect();
+		shown = rows;
+		callOp("context_menu.items", { items: shown });
+	};
+	const BLOCKS = /^(div|p|ul|ol|li|section|header|footer|h[1-6])$/;
+	// An element's words as they are drawn, each block in it on a line.
+	const linesOf = (el) => {
+		const lines = [""];
+		const read = (n) => {
+			for (const c of n.childNodes) {
+				if (c.nodeType === 3) lines[lines.length - 1] += c.data;
+				else if (c.nodeType !== 1 || c.localName === "svg" || c.localName === "style" || c.style?.display === "none") continue;
+				else if (c.localName === "br") lines.push("");
+				else {
+					const block = BLOCKS.test(c.localName);
+					if (block) lines.push("");
+					read(c);
+					if (block) lines.push("");
+				}
+			}
+		};
+		read(el);
+		const said = lines.map((l) => l.replace(/\s+/g, " ").trim());
+		return said.filter((l) => l !== "").join("\n");
+	};
 	class ContextMenuButton {
 		constructor(plugin) {
 			this.id = buttonSeq++;
@@ -1822,7 +1855,7 @@
 		set text(t) {
 			this._text = String(t);
 			if (this._element !== undefined) this._element.innerText = this._text;
-			this._sync(this._text);
+			this._sync();
 		}
 		// What the native menu draws of the element: text, colour, visibility,
 		// disabled state, optional inline SVG icon, and optional progress fill.
@@ -1837,7 +1870,7 @@
 			const disabled = !!el && (el.disabled === true || el.getAttribute?.("aria-disabled") === "true" || parent?.disabled === true || parent?.getAttribute?.("aria-disabled") === "true" || st?.pointerEvents === "none" || pst?.pointerEvents === "none" || (Number.isFinite(op) && op > 0 && op <= 0.55));
 			const svgEl = el?.querySelector?.("svg") ?? parent?.querySelector?.("svg") ?? null;
 			const rawSvg = typeof svgEl?.outerHTML === "string" && svgEl.outerHTML.includes("<svg") ? svgEl.outerHTML.slice(0, 16384) : null;
-			let progress = typeof this._progress === "number" && Number.isFinite(this._progress) ? Math.max(0, Math.min(1, this._progress)) : null;
+			let progress = el ? (L.css?.barShare?.(el) ?? null) : null;
 			if (progress === null && el) {
 				const attr = el.getAttribute?.("data-progress") ?? parent?.getAttribute?.("data-progress");
 				if (attr !== null && attr !== undefined && attr !== "") {
@@ -1862,11 +1895,15 @@
 			}
 			return { color, hidden, disabled, iconSvg: rawSvg, progress };
 		}
-		// What the native menu shows for this button: its text, which the plugin
-		// may also have changed on the element itself.
-		_sync(text) {
+		// The words of its row: a plugin may have put its own in the element.
+		_words() {
+			return (this._element && linesOf(this._element)) || this._text;
+		}
+		// What the native menu shows for this button.
+		_sync() {
 			const s = shown.find((x) => x.id === this.id);
 			if (!s) return;
+			const text = this._words();
 			const look = this._look();
 			if (s.text === text && s.color === look.color && s.hidden === look.hidden && s.disabled === look.disabled && s.iconSvg === look.iconSvg && s.progress === look.progress) return;
 			s.text = text;
@@ -1887,28 +1924,20 @@
 			} else if (this._element.style.display === "none") {
 				this._element.style.display = "";
 			}
-			const look = this._look();
-			const existing = shown.find((x) => x.id === this.id);
-			if (existing) {
-				existing.text = this._text;
-				Object.assign(existing, look);
-			} else {
-				shown.push({ id: this.id, plugin: this.plugin ?? null, text: this._text, ...look });
-			}
-			callOp("context_menu.items", { items: shown });
+			const el = this._element;
+			rowWatch.observe(el, { attributes: true, childList: true, characterData: true, subtree: true });
+			if (el.parentElement) rowWatch.observe(el.parentElement, { attributes: true, childList: true });
+			const row = { id: this.id, plugin: this.plugin ?? null, text: this._words(), ...this._look() };
+			const at = shown.findIndex((x) => x.id === this.id);
+			showRows(at < 0 ? [...shown, row] : shown.with(at, row));
 			// The plugin styles and words its element after show() returns.
-			L.internalTimeout(() => {
-				const t = this._element?.innerText ?? this._element?.textContent;
-				if (typeof t === "string" && t !== "" && t !== this._text) this._text = t;
-				this._sync(this._text);
-			}, 0);
-			return this._element;
+			L.internalTimeout(() => this._sync(), 0);
+			return el;
 		}
 		hide() {
 			if (this._element) this._element.style.display = "none";
-			const before = shown.length;
-			shown = shown.filter((x) => x.id !== this.id);
-			if (shown.length !== before) callOp("context_menu.items", { items: shown });
+			const others = shown.filter((x) => x.id !== this.id);
+			if (others.length !== shown.length) showRows(others);
 		}
 		onClick(cb) {
 			this._onClick = cb;
@@ -1930,14 +1959,15 @@
 			u?.add(() => {
 				ContextMenu.buttons.delete(b);
 				menuButtons.delete(b.id);
+				b.hide();
 			});
 			return b;
 		}
 		static async getCurrent() {
 			// Return the real native menu immediately when mounted, otherwise
 			// return the active detached menu (whose children are adopted via
-			// MutationObserver as soon as `[data-test="contextmenu"]` mounts).
-			const el = document.querySelector('[data-test="contextmenu"]');
+			// MutationObserver as soon as the real one mounts).
+			const el = document.querySelector(MENU_LIST);
 			if (el) {
 				adoptMenuChildren(ContextMenu._current, el);
 				ContextMenu._current = el;
@@ -1994,13 +2024,14 @@
 	// arg: { kind: "track" | "tracks" | "album" | "playlist" | "artist" | "mix" | "add_to" | "user_profile", ids: [...] }
 	L.contextMenuOpen = ({ kind, ids }) => {
 		stopMenuAdopt();
-		shown = [];
+		L.menuCloseSaid = false;
+		showRows([]);
 		const fake = fakeMenu();
 		ContextMenu._current = fake;
 		if (typeof MutationObserver === "function" && document.body) {
 			const tryAdopt = () => {
 				if (ContextMenu._current !== fake) return true;
-				const real = document.querySelector('[data-test="contextmenu"]');
+				const real = document.querySelector(MENU_LIST);
 				if (!real) return false;
 				adoptMenuChildren(fake, real);
 				ContextMenu._current = real;
@@ -2018,7 +2049,6 @@
 				};
 			}
 		}
-		callOp("context_menu.items", { items: shown });
 		const coerceId = (v) => (v !== undefined && v !== null && /^\d+$/.test(String(v)) ? Number(v) : v);
 		const id = ids?.[0];
 		const numId = coerceId(id);
@@ -2041,15 +2071,20 @@
 		} catch (err) {
 			L.reportError(err);
 		}
+	};
+	// The menu closed, by a click beside it or a row's, on another page. Not
+	// told twice when a plugin's own `contextMenu/CLOSE` closed it.
+	L.contextMenuClosed = () => {
 		stopMenuAdopt();
 		ContextMenu._current = null;
-		L.hostDispatch("contextMenu/CLOSE", "null");
+		if (shown.length) showRows([]);
+		if (L.menuCloseSaid) L.menuCloseSaid = false;
+		else L.hostDispatch("contextMenu/CLOSE", "null");
 	};
 	L.contextMenuDrop = (plugin) => {
 		for (const [id, b] of menuButtons) if (b.plugin === plugin) menuButtons.delete(id);
-		const before = shown.length;
-		shown = shown.filter((s) => s.plugin !== plugin);
-		if (shown.length !== before) callOp("context_menu.items", { items: shown });
+		const others = shown.filter((s) => s.plugin !== plugin);
+		if (others.length !== shown.length) showRows(others);
 	};
 
 	// ---------------------------------------------------------------- StyleTag

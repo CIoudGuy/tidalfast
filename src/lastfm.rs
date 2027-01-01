@@ -1271,21 +1271,22 @@ impl Actor {
                     self.consecutive_failures = 0;
                     self.retry_after_ms = 0;
                 }
-                Err(error) => match error {
-                    LastFmError::Api { .. } | LastFmError::Http(_) => {
-                        log::warn!(
-                            "Last.fm love/unlove rejected for {} - {}; dropping: {}",
-                            next.artist,
-                            next.track,
-                            error.user_message()
-                        );
-                        self.pending_loves.remove(0);
-                    }
-                    other => {
-                        self.handle_api_failure(&other, now);
-                        break;
-                    }
-                },
+                Err(error)
+                    if matches!(error, LastFmError::Api { .. })
+                        || error.is_permanent_submission_error() =>
+                {
+                    log::warn!(
+                        "Last.fm love/unlove rejected for {} - {}; dropping: {}",
+                        next.artist,
+                        next.track,
+                        error.user_message()
+                    );
+                    self.pending_loves.remove(0);
+                }
+                Err(error) => {
+                    self.handle_api_failure(&error, now);
+                    break;
+                }
             }
         }
     }
@@ -2513,6 +2514,70 @@ mod tests {
             "retry must honor Retry-After: 1s, gap={:?}",
             times[2].duration_since(times[1])
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refusal that is not about the song (a proxy's 403) is tried again,
+    /// as a scrobble is.
+    #[tokio::test]
+    async fn a_love_refused_by_the_way_there_is_sent_again() {
+        let server = spawn_mock(|_, form, _| match form.get("method").map(String::as_str) {
+            Some("track.love") => (403, "<html>blocked</html>".into()),
+            _ => (200, r#"{}"#.into()),
+        })
+        .await;
+        let dir = crate::paths::unique_test_dir("lastfm-love-403-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let scrobbler = LastFmScrobbler::spawn_with(
+            dir.join("lastfm_queue.json"),
+            Http::new(reqwest::Client::new()),
+            format!("{}/2.0/", server.url),
+            None,
+            Duration::from_millis(10),
+            Duration::from_secs(2),
+            true,
+            "k".into(),
+            ScrobbleOptions {
+                sync_loved: true,
+                ..ScrobbleOptions::default()
+            },
+            true,
+            |_| {},
+        );
+        scrobbler.set_secret(Some("s".into()));
+        scrobbler.set_session(Some(LastFmSession {
+            username: "u".into(),
+            key: "sk".into(),
+        }));
+        scrobbler.sync_love(
+            vec![ArtistRef {
+                name: "A".into(),
+                ..Default::default()
+            }],
+            "T".into(),
+            true,
+        );
+        let loves = || {
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, f)| f.get("method").map(String::as_str) == Some("track.love"))
+                .count()
+        };
+        let wait = |wanted: usize| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while loves() < wanted && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            loves()
+        };
+        assert_eq!(wait(1).await, 1);
+        // Turning it on again ends the wait after a failure.
+        scrobbler.set_enabled(true);
+        assert_eq!(wait(2).await, 2);
+        scrobbler.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

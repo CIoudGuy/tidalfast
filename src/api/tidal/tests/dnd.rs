@@ -50,6 +50,41 @@ async fn removing_playlist_indices_deletes_from_the_end() {
     );
 }
 
+/// A gateway error can follow a write TIDAL already made. Making it again
+/// another way would take out, move or add one song more.
+#[tokio::test]
+async fn an_edit_answered_by_a_gateway_error_is_not_made_again() {
+    let etag = "ETag: \"7\"\r\n";
+    let page = r#"{"limit":1,"offset":0,"totalNumberOfItems":3,"items":[]}"#;
+    // What a second try through openapi would go on to read.
+    let list = r#"{"data":[{"id":"1","type":"tracks","meta":{"itemId":"a"}},{"id":"2","type":"tracks","meta":{"itemId":"b"}},{"id":"3","type":"tracks","meta":{"itemId":"c"}}],"included":[{"id":"1","type":"tracks","attributes":{"title":"A"}},{"id":"2","type":"tracks","attributes":{"title":"B"}},{"id":"3","type":"tracks","attributes":{"title":"C"}}]}"#;
+    let mut repeated = Vec::new();
+    for edit in ["remove", "move", "add"] {
+        let (base, seen) = script(vec![
+            reply("200 OK", etag, page),
+            reply("504 Gateway Timeout", "", "{}"),
+            reply("200 OK", "", list),
+            reply("200 OK", "", "{}"),
+        ])
+        .await;
+        let client = client(&base, refresher());
+        let result = match edit {
+            "remove" => client.remove_playlist_indices("p-1", &[1]).await,
+            "move" => client.reorder_playlist("p-1", 2, 0, None).await,
+            _ => {
+                client
+                    .add_playlist_items("p-1", &["tidal:track:9".to_string()], None)
+                    .await
+            }
+        };
+        let requests = seen.lock().unwrap().len();
+        if result.is_ok() || requests != 2 {
+            repeated.push(format!("{edit}: {requests} requests, {result:?}"));
+        }
+    }
+    assert!(repeated.is_empty(), "{repeated:#?}");
+}
+
 #[tokio::test]
 async fn dropping_an_album_lists_its_songs_page_by_page() {
     let (base, seen) = script(vec![reply(

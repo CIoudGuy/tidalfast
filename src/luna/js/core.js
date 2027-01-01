@@ -189,8 +189,16 @@
 			}
 		}
 	};
+	// oby wraps plain objects and arrays; a Date, a Map or an instance of a
+	// class is handed out itself (its methods do not work on a proxy).
+	const proxied = (v) => {
+		if (v === null || typeof v !== "object") return false;
+		if (Array.isArray(v)) return true;
+		const proto = Object.getPrototypeOf(v);
+		return proto === null || Object.getPrototypeOf(proto) === null;
+	};
 	const reactive = (target, save) => {
-		if (target === null || typeof target !== "object") return target;
+		if (!proxied(target)) return target;
 		if (proxies.has(target)) return proxies.get(target);
 		const p = new Proxy(target, {
 			get(t, k, r) {
@@ -232,550 +240,9 @@
 	// A store's plain object (what its proxy wraps).
 	const unwrap = (v) => (v !== null && typeof v === "object" ? (proxyRaws.get(v) ?? v) : v);
 
-	// ---------------------------------------------------------------- IndexedDB facade
-	// `ReactiveStore.idbStore` is idb-keyval's `UseStore`: `store(mode, (objectStore)
-	// => ...)`, which is what `get(key, rs.idbStore)`, `set`, `update`, `keys`,
-	// `entries`, `getMany`, `setMany`, `del` and `clear` call. The object store
-	// here is a facade over the same files `ReactiveStore.get/set` use
-	// (`storage/<store>.json`: atomic writes, 16 MB a store), so both see the same
-	// data. Values that are not plain JSON (undefined, null, NaN, Date, Map, Set,
-	// typed arrays, circular references, ...) are kept as structured-clone trees;
-	// keys that are not strings (numbers, dates, arrays, binary) are kept
-	// under an encoded name and come back as they went in, in IndexedDB's order.
-	const CLONE_TAG = "__lunaClone";
-	const isPlain = (v, depth = 0) => {
-		if (depth > 64) return false;
-		switch (typeof v) {
-			case "string":
-			case "boolean":
-				return true;
-			case "number":
-				return Number.isFinite(v) && !Object.is(v, -0);
-		}
-		if (v === null || typeof v !== "object") return false;
-		if (Array.isArray(v)) {
-			if (Object.keys(v).length !== v.length) return false;
-			for (let i = 0; i < v.length; i++) if (!isPlain(v[i], depth + 1)) return false;
-			return true;
-		}
-		const proto = Object.getPrototypeOf(v);
-		if (proto !== Object.prototype && proto !== null) return false;
-		if (Object.getOwnPropertySymbols(v).length !== 0 || v === g) return false;
-		for (const k of Object.keys(v)) if (k === CLONE_TAG || !isPlain(v[k], depth + 1)) return false;
-		return true;
-	};
-	const storeValue = (v) => (isPlain(v) ? JSON.parse(JSON.stringify(v)) : { [CLONE_TAG]: L.clone.toTree(v) });
-	const loadValue = (v) => (v !== null && typeof v === "object" && !Array.isArray(v) && CLONE_TAG in v && Object.keys(v).length === 1 ? L.clone.fromTree(v[CLONE_TAG]) : (v ?? undefined));
-	const dataError = (msg, name = "DataError") => new DOMException(msg, name);
-	// 0 number, 1 date, 2 string, 3 binary, 4 array: IndexedDB's order of key types.
-	const keyRank = (k) => (typeof k === "number" ? 0 : k instanceof Date ? 1 : typeof k === "string" ? 2 : Array.isArray(k) ? 4 : 3);
-	const toBytes = (k) => (k instanceof ArrayBuffer ? new Uint8Array(k) : new Uint8Array(k.buffer, k.byteOffset, k.byteLength));
-	const validKey = (k, depth = 0) => {
-		if (typeof k === "string") return true;
-		if (typeof k === "number") return !Number.isNaN(k);
-		if (k instanceof Date) return !Number.isNaN(k.getTime());
-		if (k instanceof ArrayBuffer || ArrayBuffer.isView(k)) return true;
-		return Array.isArray(k) && depth < 16 && k.every((x) => validKey(x, depth + 1));
-	};
-	const compareKeys = (a, b) => {
-		const ra = keyRank(a), rb = keyRank(b);
-		if (ra !== rb) return ra < rb ? -1 : 1;
-		switch (ra) {
-			case 0:
-				return a < b ? -1 : a > b ? 1 : 0;
-			case 1:
-				return a.getTime() - b.getTime();
-			case 2:
-				return a < b ? -1 : a > b ? 1 : 0;
-			case 3: {
-				const x = toBytes(a), y = toBytes(b);
-				for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
-				return x.length - y.length;
-			}
-			default:
-				for (let i = 0; i < Math.min(a.length, b.length); i++) {
-					const c = compareKeys(a[i], b[i]);
-					if (c !== 0) return c;
-				}
-				return a.length - b.length;
-		}
-	};
-	// A key as the name it has in the file: strings stay as they are.
-	const encodeKey = (k) => {
-		if (!validKey(k)) throw dataError("The parameter is not a valid key.");
-		if (typeof k === "string") return k.startsWith("\u0000") ? `\u0000s${k}` : k;
-		if (typeof k === "number") return `\u0000n${Object.is(k, -0) ? "-0" : String(k)}`;
-		if (k instanceof Date) return `\u0000d${k.getTime()}`;
-		if (Array.isArray(k)) return `\u0000a${JSON.stringify(k.map(encodeKey))}`;
-		return `\u0000b${Buffer.from(toBytes(k)).toString("base64")}`;
-	};
-	const decodeKey = (s) => {
-		if (!s.startsWith("\u0000")) return s;
-		const rest = s.slice(2);
-		switch (s[1]) {
-			case "s":
-				return rest;
-			case "n":
-				return rest === "-0" ? -0 : Number(rest);
-			case "d":
-				return new Date(Number(rest));
-			case "a":
-				return JSON.parse(rest).map(decodeKey);
-			default: {
-				const b = Buffer.from(rest, "base64");
-				return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
-			}
-		}
-	};
-	// A key range: a bare key is the range of just itself; { lower, upper,
-	// lowerOpen, upperOpen } (what IDBKeyRange carries) bounds one.
-	const isRange = (r) => r !== null && typeof r === "object" && ("lower" in r || "upper" in r) && !Array.isArray(r) && !(r instanceof Date) && !ArrayBuffer.isView(r) && !(r instanceof ArrayBuffer);
-	const inRange = (range, key) => {
-		if (range === undefined || range === null) return true;
-		if (isRange(range)) {
-			if (range.lower !== undefined) {
-				const c = compareKeys(key, range.lower);
-				if (c < 0 || (c === 0 && range.lowerOpen)) return false;
-			}
-			if (range.upper !== undefined) {
-				const c = compareKeys(key, range.upper);
-				if (c > 0 || (c === 0 && range.upperOpen)) return false;
-			}
-			return true;
-		}
-		return compareKeys(key, range) === 0;
-	};
-	const idbEvent = (type, target) => ({ type, target, currentTarget: target, bubbles: false, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} });
-	class IdbRequest {
-		constructor(source, transaction) {
-			this.source = source;
-			this.transaction = transaction;
-			this.readyState = "pending";
-			this.result = undefined;
-			this.error = null;
-			this.onsuccess = null;
-			this.onerror = null;
-			this._l = { success: new Set(), error: new Set() };
-		}
-		addEventListener(type, fn) {
-			this._l[type]?.add(fn);
-		}
-		removeEventListener(type, fn) {
-			this._l[type]?.delete(fn);
-		}
-		_fire(type) {
-			const ev = idbEvent(type, this);
-			const handler = type === "success" ? this.onsuccess : this.onerror;
-			if (typeof handler === "function") handler.call(this, ev);
-			for (const fn of [...this._l[type]]) fn.call(this, ev);
-			return ev;
-		}
-	}
-	class IdbTransaction {
-		constructor(db, mode) {
-			this.db = db;
-			this.mode = mode;
-			this.error = null;
-			this.durability = "default";
-			this.objectStoreNames = ["_"];
-			this.oncomplete = this.onerror = this.onabort = null;
-			this._l = { complete: new Set(), error: new Set(), abort: new Set() };
-			this._queue = [];
-			this._undo = new Map();
-			this._scheduled = false;
-			this._done = false;
-		}
-		addEventListener(type, fn) {
-			this._l[type]?.add(fn);
-		}
-		removeEventListener(type, fn) {
-			this._l[type]?.delete(fn);
-		}
-		objectStore() {
-			return this.db._objectStore(this);
-		}
-		commit() {}
-		_emit(type) {
-			const ev = idbEvent(type, this);
-			const handler = this[`on${type}`];
-			if (typeof handler === "function") handler.call(this, ev);
-			for (const fn of [...this._l[type]]) fn.call(this, ev);
-			return ev;
-		}
-		// Queue one operation; it runs, with its callbacks, on a timer, in order.
-		_request(source, run, write) {
-			if (this._done) throw new DOMException("The transaction has finished.", "TransactionInactiveError");
-			if (write && this.mode === "readonly") throw new DOMException("The transaction is read-only.", "ReadOnlyError");
-			const req = new IdbRequest(source, this);
-			this._enqueue(req, run);
-			return req;
-		}
-		_enqueue(req, run) {
-			req.readyState = "pending";
-			this._queue.push({ req, run });
-			this._schedule();
-		}
-		_schedule() {
-			if (this._scheduled) return;
-			this._scheduled = true;
-			L.internalTimeout(() => {
-				this._scheduled = false;
-				this._drain();
-			}, 0);
-		}
-		_drain() {
-			while (this._queue.length !== 0 && !this._done) {
-				const { req, run } = this._queue.shift();
-				let ev;
-				try {
-					req.result = run(req);
-					req.readyState = "done";
-					ev = req._fire("success");
-				} catch (err) {
-					req.readyState = "done";
-					req.error = err instanceof Error && err.name !== "Error" ? err : new DOMException(String(err?.message ?? err), "UnknownError");
-					req.result = undefined;
-					try {
-						ev = req._fire("error");
-					} catch (e) {
-						L.reportError(e);
-					}
-					// An error nobody handled aborts the transaction.
-					if (!ev?.defaultPrevented) return void this._abort(req.error);
-				}
-			}
-			if (this._queue.length === 0 && !this._done) {
-				// A callback may still add a request; complete on the next turn if it did not.
-				L.internalTimeout(() => {
-					if (this._queue.length === 0 && !this._done) {
-						this._done = true;
-						this._emit("complete");
-					} else this._schedule();
-				}, 0);
-			}
-		}
-		_abort(error) {
-			if (this._done) return;
-			this._done = true;
-			this.error = error ?? null;
-			for (const [store, keys] of this._undo) for (const [key, before] of keys) before === undefined ? callOp("storage.del", { store, key }) : callOp("storage.set", { store, key, value: before });
-			for (const { req } of this._queue.splice(0)) {
-				req.readyState = "done";
-				req.error = new DOMException("The transaction was aborted.", "AbortError");
-				try {
-					req._fire("error");
-				} catch (e) {
-					L.reportError(e);
-				}
-			}
-			if (error) this._emit("error");
-			this._emit("abort");
-		}
-		abort() {
-			this._abort(null);
-		}
-	}
-	class IdbObjectStore {
-		constructor(db, transaction) {
-			this._db = db;
-			this.transaction = transaction;
-			this.name = "_";
-			this.keyPath = null;
-			this.autoIncrement = false;
-			this.indexNames = [];
-		}
-		get _name() {
-			return this._db.idbName;
-		}
-		_keys() {
-			return (callOp("storage.keys", { store: this._name }) ?? []).map(decodeKey).sort(compareKeys);
-		}
-		_read(key) {
-			return loadValue(callOp("storage.get", { store: this._name, key: encodeKey(key) }));
-		}
-		_remember(name) {
-			const undo = this.transaction._undo;
-			if (!undo.has(this._name)) undo.set(this._name, new Map());
-			const m = undo.get(this._name);
-			if (!m.has(name)) m.set(name, callOp("storage.get", { store: this._name, key: name }) ?? undefined);
-		}
-		_write(key, value) {
-			const name = encodeKey(key);
-			this._remember(name);
-			try {
-				callOp("storage.set", { store: this._name, key: name, value: storeValue(value) });
-			} catch (e) {
-				const m = /^QuotaExceededError/.exec(String(e?.message));
-				throw m ? new DOMException(String(e.message), "QuotaExceededError") : e;
-			}
-		}
-		_put(value, key, add) {
-			if (key === undefined && typeof this.keyPath === "string" && value && typeof value === "object") {
-				key = this.keyPath.split(".").reduce((o, k) => (o == null ? undefined : o[k]), value);
-			}
-			if (key === undefined) throw dataError("Evaluating the object store's key path did not yield a value.");
-			return this.transaction._request(this, () => {
-				if (add && (callOp("storage.keys", { store: this._name }) ?? []).includes(encodeKey(key))) throw new DOMException("A mutation operation in the transaction failed because a key constraint was not satisfied.", "ConstraintError");
-				this._write(key, value);
-				return key;
-			}, true);
-		}
-		put(value, key) {
-			return this._put(value, key, false);
-		}
-		add(value, key) {
-			return this._put(value, key, true);
-		}
-		delete(range) {
-			if (range === undefined) throw dataError("The parameter is not a valid key.");
-			return this.transaction._request(this, () => {
-				for (const k of isRange(range) ? this._keys().filter((x) => inRange(range, x)) : [range]) {
-					const name = encodeKey(k);
-					this._remember(name);
-					callOp("storage.del", { store: this._name, key: name });
-				}
-			}, true);
-		}
-		clear() {
-			return this.transaction._request(this, () => {
-				for (const k of this._keys()) {
-					const name = encodeKey(k);
-					this._remember(name);
-					callOp("storage.del", { store: this._name, key: name });
-				}
-			}, true);
-		}
-		get(range) {
-			if (range === undefined) throw dataError("The parameter is not a valid key.");
-			return this.transaction._request(this, () => {
-				if (!isRange(range)) return this._read(range);
-				const k = this._keys().find((x) => inRange(range, x));
-				return k === undefined ? undefined : this._read(k);
-			});
-		}
-		getKey(range) {
-			return this.transaction._request(this, () => this._keys().find((k) => inRange(range, k)));
-		}
-		getAll(range, count) {
-			return this.transaction._request(this, () => this._keys().filter((k) => inRange(range, k)).slice(0, count ?? undefined).map((k) => this._read(k)));
-		}
-		getAllKeys(range, count) {
-			return this.transaction._request(this, () => this._keys().filter((k) => inRange(range, k)).slice(0, count ?? undefined));
-		}
-		count(range) {
-			return this.transaction._request(this, () => this._keys().filter((k) => inRange(range, k)).length);
-		}
-		_cursor(range, direction, withValue) {
-			let keys = this._keys().filter((k) => inRange(range, k));
-			if (direction === "prev" || direction === "prevunique") keys = keys.reverse();
-			let at = -1;
-			const store = this;
-			const req = this.transaction._request(this, (r) => step(r));
-			const step = (r) => {
-				at++;
-				if (at >= keys.length) return null;
-				const key = keys[at];
-				const cursor = {
-					source: store,
-					direction: direction ?? "next",
-					request: r,
-					key,
-					primaryKey: key,
-					...(withValue ? { value: store._read(key) } : {}),
-					continue() {
-						store.transaction._enqueue(r, () => step(r));
-					},
-					advance(n) {
-						at += n - 1;
-						cursor.continue();
-					},
-					delete() {
-						return store.delete(key);
-					},
-					update(v) {
-						return store.put(v, key);
-					},
-				};
-				return cursor;
-			};
-			return req;
-		}
-		openCursor(range, direction) {
-			return this._cursor(range, direction, true);
-		}
-		openKeyCursor(range, direction) {
-			return this._cursor(range, direction, false);
-		}
-		createIndex() {
-			throw new DOMException("Indexes are not available in Tidalfast's plugin stores.", "InvalidStateError");
-		}
-		index() {
-			throw new DOMException("Indexes are not available in Tidalfast's plugin stores.", "NotFoundError");
-		}
-	}
-	// What `ReactiveStore#idbStore` is: idb-keyval's `UseStore` for one store.
-	const makeIdbStore = (rs) => {
-		const db = { idbName: rs.idbName, _objectStore: (tx) => new IdbObjectStore(db, tx) };
-		return (mode, callback) => {
-			if (mode !== "readonly" && mode !== "readwrite") return Promise.reject(new TypeError(`The provided value '${mode}' is not a valid enum value of type IDBTransactionMode.`));
-			return Promise.resolve().then(() => callback(new IdbTransaction(db, mode).objectStore()));
-		};
-	};
-	// Expose standard globalThis.indexedDB backed by the same persistent store engine.
-	L.idbInRange = (key, range) => inRange(key, range);
-	if (typeof g.indexedDB === "undefined") {
-		const IDB_META_STORE = "@luna/idb-meta";
-		const idbMeta = () => {
-			const raw = callOp("storage.get", { store: IDB_META_STORE, key: "databases" });
-			return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-		};
-		const saveIdbMeta = (meta) => {
-			try {
-				callOp("storage.set", { store: IDB_META_STORE, key: "databases", value: meta });
-			} catch {}
-		};
-		const makeStoreNameList = (names) => {
-			const arr = [...names];
-			arr.contains = (n) => arr.includes(n);
-			arr.item = (i) => arr[i] ?? null;
-			return arr;
-		};
-		const makeIdbDb = (name, version, stores) => {
-			const storeSet = new Set(stores);
-			const db = {
-				name,
-				version,
-				get objectStoreNames() {
-					return makeStoreNameList(storeSet);
-				},
-				onabort: null,
-				onclose: null,
-				onerror: null,
-				onversionchange: null,
-				createObjectStore(storeName, opts = {}) {
-					const sn = String(storeName);
-					storeSet.add(sn);
-					const meta = idbMeta();
-					meta[name] = { version: db.version, stores: [...storeSet] };
-					saveIdbMeta(meta);
-					const storeDb = { idbName: `idb:${name}:${sn}`, _objectStore: (tx) => new IdbObjectStore(storeDb, tx) };
-					const tx = new IdbTransaction(storeDb, "readwrite");
-					const os = tx.objectStore();
-					os.keyPath = opts?.keyPath ?? null;
-					os.autoIncrement = !!opts?.autoIncrement;
-					return os;
-				},
-				deleteObjectStore(storeName) {
-					const sn = String(storeName);
-					storeSet.delete(sn);
-					const backing = `idb:${name}:${sn}`;
-					for (const k of callOp("storage.keys", { store: backing }) ?? []) {
-						callOp("storage.del", { store: backing, key: k });
-					}
-					const meta = idbMeta();
-					meta[name] = { version: db.version, stores: [...storeSet] };
-					saveIdbMeta(meta);
-				},
-				transaction(storeNames, mode = "readonly") {
-					const list = Array.isArray(storeNames) ? storeNames.map(String) : [String(storeNames)];
-					const first = list[0];
-					if (first && !storeSet.has(first)) {
-						throw new DOMException(`No objectStore named ${first} in this database.`, "NotFoundError");
-					}
-					const makeStoreDb = (sn) => {
-						const sdb = { idbName: `idb:${name}:${sn}`, _objectStore: (t) => new IdbObjectStore(sdb, t) };
-						return sdb;
-					};
-					const primary = makeStoreDb(first ?? "default");
-					const tx = new IdbTransaction(primary, mode === "versionchange" ? "readwrite" : mode);
-					tx.db = db;
-					tx.objectStoreNames = makeStoreNameList(list);
-					tx.objectStore = (sn) => {
-						const targetName = sn ? String(sn) : first;
-						if (!targetName || !storeSet.has(targetName)) throw new DOMException(`No objectStore named ${targetName} in this database.`, "NotFoundError");
-						return new IdbObjectStore(makeStoreDb(targetName), tx);
-					};
-					return tx;
-				},
-				close() {},
-				addEventListener() {},
-				removeEventListener() {},
-			};
-			return db;
-		};
-		const okReq = (req, val) => {
-			req.result = val;
-			req.error = null;
-			req.readyState = "done";
-			req._fire("success");
-		};
-		const failReq = (req, err) => {
-			req.error = err;
-			req.readyState = "done";
-			req._fire("error");
-		};
-		g.indexedDB = {
-			open(name, version) {
-				const dbName = String(name);
-				const req = new IdbRequest(null, null);
-				req.onupgradeneeded = null;
-				req.onblocked = null;
-				req._l.upgradeneeded = new Set();
-				req._l.blocked = new Set();
-				Promise.resolve().then(() => {
-					const meta = idbMeta();
-					const existing = meta[dbName];
-					const oldVersion = existing?.version ?? 0;
-					const targetVersion = version === undefined ? Math.max(1, oldVersion) : Number(version);
-					if (!Number.isInteger(targetVersion) || targetVersion < 1) {
-						failReq(req, new TypeError("IDBFactory.open: version must be a positive integer"));
-						return;
-					}
-					if (oldVersion > targetVersion) {
-						failReq(req, new DOMException("The requested version is less than the existing version.", "VersionError"));
-						return;
-					}
-					const db = makeIdbDb(dbName, targetVersion, existing?.stores ?? []);
-					if (targetVersion > oldVersion) {
-						meta[dbName] = { version: targetVersion, stores: [...db.objectStoreNames] };
-						saveIdbMeta(meta);
-						req.result = db;
-						req.readyState = "done";
-						const ev = Object.assign(idbEvent("upgradeneeded", req), { oldVersion, newVersion: targetVersion });
-						req.onupgradeneeded?.(ev);
-						for (const fn of [...(req._l.upgradeneeded ?? [])]) fn.call(req, ev);
-					}
-					okReq(req, db);
-				});
-				return req;
-			},
-			deleteDatabase(name) {
-				const dbName = String(name);
-				const req = new IdbRequest(null, null);
-				Promise.resolve().then(() => {
-					const meta = idbMeta();
-					const existing = meta[dbName];
-					for (const sn of existing?.stores ?? []) {
-						const backing = `idb:${dbName}:${sn}`;
-						for (const k of callOp("storage.keys", { store: backing }) ?? []) {
-							callOp("storage.del", { store: backing, key: k });
-						}
-					}
-					delete meta[dbName];
-					saveIdbMeta(meta);
-					okReq(req, undefined);
-				});
-				return req;
-			},
-			async databases() {
-				const meta = idbMeta();
-				return Object.entries(meta).map(([name, info]) => ({ name, version: info?.version ?? 1 }));
-			},
-			cmp(a, b) {
-				return compareKeys(a, b);
-			},
-		};
-	}
+	// ---------------------------------------------------------------- stores
+	// Their files are IndexedDB's too (js/idb.js).
+	const { loadValue, settingsValue, storeFor } = L.idb;
 	class ReactiveStore {
 		static Storages = {};
 		static async getPluginStorage(pluginName, defaultValue) {
@@ -788,25 +255,28 @@
 		}
 		constructor(name) {
 			this.idbName = name;
-			// idb-keyval's store handle upstream; here the same call shape over the
-			// store's file (see the IndexedDB facade above).
-			this.idbStore = makeIdbStore(this);
+			this.idbStore = storeFor(name);
 			this.trace = coreTrace.withSource(`.ReactiveStore[${name}]`).trace;
 			this.reactiveCache = {};
 			this.saveTimers = {};
 		}
 		async getReactive(key, defaultValue = {}) {
 			if (key in this.reactiveCache) return this.reactiveCache[key];
-			const stored = callOp("storage.get", { store: this.idbName, key });
-			const raw = stored ?? structuredClone(defaultValue);
+			const stored = loadValue(callOp("storage.get", { store: this.idbName, key }));
+			const raw = stored ?? L.copyValue(defaultValue);
 			const save = () => {
 				if (this.saveTimers[key]) return;
+				const plugin = L.currentPlugin();
 				this.saveTimers[key] = L.internalTimeout(() => {
 					delete this.saveTimers[key];
-					callOp("storage.set", { store: this.idbName, key, value: raw });
+					try {
+						callOp("storage.set", { store: this.idbName, key, value: settingsValue(raw) });
+					} catch (err) {
+						L.runAs(plugin, () => this.trace.err.withContext("Failed to set", key)(err));
+					}
 				}, 0);
 			};
-			if (stored === null || stored === undefined) save();
+			if (stored === undefined) save();
 			return (this.reactiveCache[key] = reactive(raw, save));
 		}
 		async ensure(key, defaultValue, awaitSet = false) {
@@ -819,16 +289,16 @@
 			return value;
 		}
 		async get(key) {
-			if (key in this.reactiveCache) return structuredClone(unwrap(this.reactiveCache[key]));
+			if (key in this.reactiveCache) return L.copyValue(unwrap(this.reactiveCache[key]));
 			return loadValue(callOp("storage.get", { store: this.idbName, key }));
 		}
 		async set(key, value) {
-			callOp("storage.set", { store: this.idbName, key, value: unwrap(value) });
+			callOp("storage.set", { store: this.idbName, key, value: settingsValue(unwrap(value)) });
 			if (key in this.reactiveCache) {
 				const raw = unwrap(this.reactiveCache[key]);
 				if (raw && typeof raw === "object" && value && typeof value === "object") {
 					for (const k of Object.keys(raw)) if (!(k in value)) delete raw[k];
-					Object.assign(raw, structuredClone(unwrap(value)));
+					Object.assign(raw, L.copyValue(unwrap(value)));
 				} else delete this.reactiveCache[key];
 			}
 			return value;
@@ -1455,6 +925,7 @@
 		if (devLog.redux !== null) logRedux(action.type, action.payload);
 		const who = L.pluginFromStack();
 		if (!runInterceptors(action.type, action.payload, offerBack ? undefined : who)) return { type: "NOOP" };
+		if (action.type === "contextMenu/CLOSE") L.menuCloseSaid = true;
 		try {
 			editQueue(action.type, action.payload);
 		} catch {}
@@ -1523,6 +994,7 @@
 		setTimeout(again, 700);
 	};
 	g.__luna_dispatch = (type, json) => {
+		L.turn = undefined;
 		invalidate();
 		const payload = json === undefined || json === "" ? undefined : JSON.parse(json);
 		if (devLog.redux !== null) logRedux(type, payload);
@@ -2062,6 +1534,7 @@
 		}
 	};
 	g.__luna_ipc = (channel, json) => {
+		L.turn = undefined;
 		const decoded = json ? (L.node?.ipcDecode ? L.node.ipcDecode(json, true) : JSON.parse(json)) : [];
 		return ipcEmit(channel, ...(Array.isArray(decoded) ? decoded : [decoded]));
 	};
@@ -2155,6 +1628,9 @@
 	};
 	const nativeExports = {};
 	const pluginNativeExports = new Map();
+	// What each plugin registered, for a channel it kept from its last run:
+	// TidaLuna's native modules stay registered until the app closes.
+	const pluginNativeCode = new Map();
 	const lookupNative = (fileName, caller) => {
 		if (caller) {
 			const own = pluginNativeExports.get(caller);
@@ -2328,14 +1804,27 @@
 		if (caller) return caller;
 		throw new Error("Native code can only be registered by a plugin's own code");
 	};
+	const setOf = (map, plugin) => {
+		let own = map.get(plugin);
+		if (!own) map.set(plugin, (own = new Map()));
+		return own;
+	};
+	const startNative = async (plugin, fileName, code) => {
+		const exports = await L.node.loadNative(plugin, fileName, code, nativeViewFor(plugin));
+		setOf(pluginNativeExports, plugin).set(fileName, exports);
+		return exports;
+	};
 	const registerNative = async (fileName, code) => {
 		const plugin = nativeOwner();
-		const exports = await L.node.loadNative(plugin, fileName, code, nativeViewFor(plugin));
-		let own = pluginNativeExports.get(plugin);
-		if (!own) pluginNativeExports.set(plugin, (own = new Map()));
-		own.set(fileName, exports);
-		const channel = `__LunaNative.${fileName}`;
-		return channel;
+		await startNative(plugin, fileName, code);
+		setOf(pluginNativeCode, plugin).set(fileName, { code });
+		return `__LunaNative.${fileName}`;
+	};
+	const restartNative = async (plugin, fileName) => {
+		const kept = pluginNativeCode.get(plugin)?.get(fileName);
+		if (!kept) return undefined;
+		kept.starting ??= startNative(plugin, fileName, kept.code).finally(() => delete kept.starting);
+		return kept.starting;
 	};
 	g.__ipcRenderer = {
 		async invoke(channel, ...args) {
@@ -2345,7 +1834,7 @@
 				const fileName = channel.slice("__LunaNative.".length);
 				const caller = L.pluginFromStack() ?? L.running;
 				const [exportName, ...rest] = args;
-				const exp = lookupNative(fileName, caller);
+				const exp = lookupNative(fileName, caller) ?? (await restartNative(caller, fileName));
 				if (exp === undefined) throw new Error(`Native module ${fileName} is not registered`);
 				const fn = exp[exportName];
 				if (typeof fn !== "function") throw new Error(`[Luna.native] (${fileName}).${exportName} is not a function`);
@@ -2960,6 +2449,7 @@
 	const loadPlugin = async ({ name, spec, url, pkg }) => {
 		const token = ++loadSeq;
 		loadTokens[name] = token;
+		stopped.delete(name);
 		const current = () => loadTokens[name] === token;
 		const plugin = (LunaPlugin.plugins[url] ??= new LunaPlugin(name, { enabled: true, url, package: pkg, liveReload: false, installed: true, hideSettings: false }));
 		plugin.store.package = pkg;
@@ -2975,6 +2465,7 @@
 			importing[name] = token;
 			let ns;
 			try {
+				L.turn = name;
 				ns = await import(spec);
 			} finally {
 				if (importing[name] === token) delete importing[name];
@@ -3011,7 +2502,7 @@
 			plugin.loadError._ = msg;
 			updatingPlugins.delete(name);
 			await unloadPlugin({ name, quiet: true });
-			status(name, "error", { error: msg, stack: err?.stack ?? null });
+			status(name, "error", { error: msg, stack: err?.stack ? L.frames(err) : null });
 		}
 	};
 	// TidaLuna's `pendingDependencyOf` (1.20.7-beta): another enabled plugin
@@ -3059,12 +2550,56 @@
 		delete settingsRoots[name];
 		for (const dep of plugin?.dependants ?? []) if (dep.name !== name && modules[dep.name]) await unloadPlugin({ name: dep.name });
 		const unloads = ns?.unloads instanceof Set ? ns.unloads : plugin?._unloads;
-		await unloadSet(unloads);
-		unloads?.clear();
+		// A set of the plugin's own making may fail: it is stopped all the same.
+		try {
+			await unloadSet(unloads);
+			unloads?.clear();
+		} catch (err) {
+			L.reportError(err);
+		}
+		// Its own code hears of the connections that close now.
+		L.turn = name;
 		sweepPlugin(name);
+		if (!reloading) stopFor(name);
 		delete modules[name];
 		if (reloading) status(name, "reloading");
 		else if (!quiet) status(name, "unloaded");
+	};
+	// Plugins whose code was stopped. An answer such a plugin was waiting for
+	// may come later still, and its code go on from there: what it adds then
+	// (its stylesheet put back, a timer) goes as the rest did.
+	const stopped = new Map();
+	const sweeping = new Set();
+	// Some seconds later that is over too: what it opened since then is
+	// closed, and it begins nothing more (`BEGINS` in prelude.js). One turned
+	// off while it loads first gets to where its unloads are known, if that
+	// does not take too long.
+	const LAST_STEPS = 10000;
+	L.isOver = (name) => stopped.get(name)?.over === true;
+	const stopFor = (name) => {
+		const stop = { over: false };
+		stopped.set(name, stop);
+		const end = (waits) =>
+			L.internalTimeout(async () => {
+				if (stopped.get(name) !== stop) return;
+				if (waits > 0 && (importing[name] || pendingDiscards[name])) return end(waits - 1);
+				stop.over = true;
+				status(name, "over");
+				// After the other timers of this round: its own code hears of
+				// the connections that close now.
+				await undefined;
+				L.turn = name;
+				L.endOwn(name);
+			}, LAST_STEPS);
+		end(3);
+	};
+	L.lateWork = (name) => {
+		if (!stopped.has(name) || sweeping.has(name)) return;
+		sweeping.add(name);
+		L.internalTimeout(() => {
+			sweeping.delete(name);
+			if (stopped.has(name)) sweepPlugin(name);
+		}, 0);
 	};
 	// Safety net: anything the plugin left behind.
 	const sweepPlugin = (name) => {
@@ -3077,6 +2612,7 @@
 		L.contextMenuDrop?.(name);
 		L.node?.closeAll?.(name);
 		L.wsCloseAll?.(name);
+		L.sweepXhr?.(name);
 		L.node?.dropShortcuts?.(name);
 		L.node?.dropIpcMain?.(name);
 		pluginNativeExports.delete(name);
@@ -3084,6 +2620,7 @@
 		L.sweepWorkers?.(name);
 		L.sweepBlobs?.(name);
 		L.sweepObserve?.(name);
+		L.dropPerformanceObservers?.(name);
 		L.sweepImageOverrides?.(name);
 		L.clearTidalFetches?.(name);
 		L.domFlagReset(name);
@@ -3101,6 +2638,7 @@
 	};
 	const themeTags = {};
 	g.__luna_host = (kind, json) => {
+		L.turn = undefined;
 		const arg = json ? JSON.parse(json) : {};
 		switch (kind) {
 			case "load":
@@ -3176,6 +2714,7 @@
 					}
 				}
 				if (Array.isArray(arg.local) && arg.local.length) L.forgetLocalStorage?.(arg.local);
+				if (Array.isArray(arg.stores) && arg.stores.length) L.forgetIdbStores?.(arg.stores);
 				return;
 			}
 			case "render_settings":
@@ -3187,12 +2726,12 @@
 			case "settings_input": {
 				const root = settingsRoots[arg.name];
 				if (!root) {
-					if (L.customTabInput?.(arg.name, arg.id, arg.value)) return;
+					if (L.customTabInput?.(arg.name, arg.id, arg.value, arg.field)) return;
 					throw new Error(`${arg.name} has no settings`);
 				}
 				// The card closed before the input arrived.
 				if (!root.mounted) return;
-				const r = root.input(arg.id, arg.value);
+				const r = root.input(arg.id, arg.value, arg.field);
 				if (r instanceof Promise) r.catch(L.reportError).finally(() => root.invalidate());
 				root.invalidate();
 				return;

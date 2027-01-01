@@ -887,7 +887,7 @@ fn tidals_bar_glass_lies_over_a_themes_bar_fill() {
             dom_anchors::keys::FOOTER,
         );
         pd::test_overlay(Some((*o).clone()));
-        let c = pd::footer_under_glass(fill, egui::Color32::BLACK);
+        let c = pd::footer_under_glass(fill, &crate::theme::Palette::dark());
         pd::test_overlay(None);
         luna.shutdown();
         c
@@ -941,7 +941,7 @@ fn a_theme_that_clears_the_bars_after_keeps_its_fill() {
     );
     let fill = egui::Color32::from_rgba_unmultiplied(0xff, 0x90, 0xba, 230);
     pd::test_overlay(Some((*o).clone()));
-    let c = pd::footer_under_glass(fill, egui::Color32::BLACK);
+    let c = pd::footer_under_glass(fill, &crate::theme::Palette::dark());
     pd::test_overlay(None);
     luna.shutdown();
     assert_eq!(c, fill);

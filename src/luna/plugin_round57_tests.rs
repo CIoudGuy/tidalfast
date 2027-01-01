@@ -206,3 +206,247 @@ fn the_volume_range_box_is_the_popup_not_the_speaker() {
         "open: the popup's box"
     );
 }
+
+/// An `on*` handler is told what it is on (`e.target.result` is how a
+/// FileReader is read), stands among the listeners where it was set, and one
+/// that throws stops no other. Expected values are Edge's.
+#[test]
+fn handlers_are_told_their_target() {
+    let (r, ..) = run(
+        "Compat",
+        r#"
+R.reader = await new Promise((done) => {
+	const f = new FileReader();
+	const log = [];
+	f.addEventListener("load", () => log.push("a"));
+	f.onload = (e) => log.push(e.target === f && e.target.result);
+	f.addEventListener("load", () => log.push("b"));
+	f.onloadend = () => done(log.join());
+	f.readAsText(new Blob(["x"]));
+});
+const c = new AbortController();
+const log = [];
+c.signal.addEventListener("abort", () => log.push("a"));
+c.signal.onabort = (e) => {
+	log.push(e.target === c.signal);
+	throw new Error("in onabort");
+};
+c.signal.addEventListener("abort", () => log.push("b"));
+c.abort();
+R.signal = log.join();
+R.port = await new Promise((done) => {
+	const { port1, port2 } = new MessageChannel();
+	const log = [];
+	port2.addEventListener("message", () => log.push("a"));
+	port2.onmessage = (e) => {
+		log.push(e.target === port2, e.data);
+		done(log.join());
+	};
+	port1.postMessage(1);
+});
+R.done = true;
+"#,
+    );
+    assert_eq!(r["reader"], "a,x,b", "{r}");
+    assert_eq!(r["signal"], "a,true,b", "{r}");
+    assert_eq!(r["port"], "a,true,1", "{r}");
+}
+
+/// `url.searchParams` is one object for the URL's whole life: what is added
+/// to it after another part of the URL changed is in the URL.
+#[test]
+fn search_params_stay_the_urls_own() {
+    let (r, ..) = run(
+        "Compat",
+        r#"
+const url = new URL("https://a.b/?x=1");
+const query = url.searchParams;
+url.pathname = "/api";
+query.set("y", "2");
+const after = url.href;
+url.search = "?z=3";
+const read = query.toString();
+url.href = "https://c.d/?w=4";
+query.append("v", "5");
+R.url = [after, read, url.href, url.searchParams === query].join(" ");
+R.done = true;
+"#,
+    );
+    assert_eq!(
+        r["url"], "https://a.b/api?x=1&y=2 z=3 https://c.d/?w=4&v=5 true",
+        "{r}"
+    );
+}
+
+/// A stream of text in another encoding than UTF-8 is decoded piece by piece,
+/// not from its start at every piece: 4 MB in pieces of 4 kB took many
+/// seconds. A character cut between two pieces still comes out whole.
+#[test]
+fn legacy_text_streams_without_starting_over() {
+    let (r, ..) = run(
+        "Compat",
+        r#"
+const piece = new Uint8Array(4096).fill(0xe9);
+const latin = new TextDecoder("latin1");
+const began = performance.now();
+let length = 0;
+for (let i = 0; i < 1024; i++) length += latin.decode(piece, { stream: true }).length;
+R.latin = [length + latin.decode().length, performance.now() - began < 4000].join();
+const bytewise = (label, bytes) => {
+	const d = new TextDecoder(label);
+	let out = "";
+	for (const b of bytes) out += d.decode(new Uint8Array([b]), { stream: true });
+	return out + d.decode();
+};
+R.cut = [
+	bytewise("shift_jis", [0x93, 0xfa, 0x0a, 0x96, 0x7b, 0x20, 0x93, 0xfa]),
+	bytewise("gb18030", [0x81, 0x30, 0x81, 0x30, 0x0a, 0xd6, 0xd0]),
+	bytewise("iso-2022-jp", [0x1b, 0x24, 0x42, 0x46, 0x7c, 0x4b, 0x5c, 0x1b, 0x28, 0x42, 0x0a, 0x61]),
+	bytewise("euc-kr", [0xc7, 0xd1, 0x0a, 0xc7]),
+].join("|");
+R.done = true;
+"#,
+    );
+    assert_eq!(r["latin"], "4194304,true", "{r}");
+    assert_eq!(r["cut"], "日\n本 日|\u{80}\n中|日本\na|한\n\u{fffd}", "{r}");
+}
+
+/// A `data:` address of some megabytes, as a canvas gives its picture, is
+/// fetched. Each byte of it was first put into a list, which ran the runtime
+/// out of memory.
+#[test]
+fn a_large_data_address_is_fetched() {
+    let (r, ..) = run(
+        "Compat",
+        r#"
+const data = btoa("x".repeat(12 << 20));
+const bytes = await (await fetch("data:image/png;base64," + data)).arrayBuffer();
+R.large = [bytes.byteLength, new Uint8Array(bytes)[bytes.byteLength - 1]].join();
+R.escapes = [
+	await (await fetch("data:,a%20b%zz%4%41%")).text(),
+	await (await fetch("data:;base64,aGk%3D")).text(),
+	await (await fetch("data:;base64, aG k=")).text(),
+].join("|");
+R.done = true;
+"#,
+    );
+    assert_eq!(r["large"], "12582912,120", "{r}");
+    assert_eq!(r["escapes"], "a b%zz%4A%|hi|hi", "{r}");
+}
+
+/// Each IndexedDB request's event is a task of its own: what one's promise
+/// goes on to do, listening to the next request among it, comes first.
+#[test]
+fn a_database_request_may_be_listened_to_after_the_one_before() {
+    let (r, ..) = run(
+        "Compat",
+        r#"
+const got = (req) => new Promise((done) => (req.onsuccess = () => done(req.result)));
+const open = indexedDB.open("later");
+open.onupgradeneeded = () => open.result.createObjectStore("s");
+const db = await got(open);
+const store = db.transaction("s", "readwrite").objectStore("s");
+store.put("A", "a");
+store.put("B", "b");
+const a = store.get("a");
+const b = store.get("b");
+R.both = await Promise.race([
+	(async () => (await got(a)) + (await got(b)))(),
+	new Promise((done) => setTimeout(() => done("never told"), 3000)),
+]);
+R.done = true;
+"#,
+    );
+    assert_eq!(r["both"], "AB", "{r}");
+}
+
+/// Each timer is a task of its own: what its promises go on to do comes
+/// before the next timer, though both came due meanwhile.
+#[test]
+fn a_timers_promises_come_before_the_next_timer() {
+    let (r, ..) = run(
+        "Compat",
+        r#"
+const log = [];
+setTimeout(() => Promise.resolve().then(() => log.push("one's promise")), 1);
+setTimeout(() => log.push("two"), 1);
+const until = performance.now() + 20;
+while (performance.now() < until);
+await new Promise((done) => setTimeout(done, 5));
+R.order = log.join();
+R.done = true;
+"#,
+    );
+    assert_eq!(r["order"], "one's promise,two", "{r}");
+}
+
+/// Aborting a fetch cuts its answer's body off for as long as it is not read,
+/// though all of it came along with the answer. Expected values are Edge's.
+#[test]
+fn an_abort_after_the_answer_cuts_its_body_off() {
+    let (r, ..) = run(
+        "Compat",
+        r#"
+const cases = {
+	before: (res, c) => (c.abort(), res.text()),
+	during: (res, c) => {
+		const text = res.text();
+		c.abort();
+		return text;
+	},
+	stream: (res, c) => (c.abort(), res.body.getReader().read().then((r) => r.done)),
+	reason: (res, c) => (c.abort(new RangeError("mine")), res.json()),
+	after: async (res, c) => {
+		const text = await res.text();
+		c.abort();
+		return text;
+	},
+};
+const out = [];
+for (const url of ["data:text/plain,hello", "https://fake.test/hello"])
+	for (const [name, go] of Object.entries(cases)) {
+		const c = new AbortController();
+		const res = await fetch(url, { signal: c.signal });
+		out.push(await go(res, c).then((v) => `${name}: ${typeof v}`, (e) => `${name}: ${e.name}`));
+	}
+R.out = out.join();
+R.done = true;
+"#,
+    );
+    let each =
+        "before: AbortError,during: AbortError,stream: AbortError,reason: RangeError,after: string";
+    assert_eq!(r["out"], format!("{each},{each}"), "{r}");
+}
+
+/// A copy has the holes, the names and the own `__proto__` of what it was
+/// made from, whatever the object calls itself. Expected values are Edge's.
+#[test]
+fn a_structured_clone_is_a_faithful_copy() {
+    let (r, ..) = run(
+        "Compat",
+        r#"
+const holes = [1, , 3];
+holes.name = "n";
+const h = structuredClone(holes);
+const own = structuredClone(JSON.parse('{"__proto__": {"x": 1}, "y": 2}'));
+const loop = { list: [] };
+loop.list.push(loop, new Date(5), new Map([[loop, new Set([1])]]));
+const l = structuredClone(loop);
+class Kind {
+	z = 1;
+}
+const k = structuredClone(new Kind());
+R.out = [
+	[h.length, 1 in h, h.name],
+	[Object.keys(own).join("+"), Object.getPrototypeOf(own) === Object.prototype, own.y],
+	[l !== loop, l.list[0] === l, l.list[1].getTime(), l.list[2].get(l).has(1)],
+	[k instanceof Kind, k.z, structuredClone({ [Symbol.toStringTag]: "Date", v: 1 }).v],
+].join(" ");
+R.done = true;
+"#,
+    );
+    assert_eq!(
+        r["out"], "3,false,n __proto__+y,true,2 true,true,5,true false,1,1",
+        "{r}"
+    );
+}

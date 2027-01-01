@@ -301,6 +301,32 @@ setTimeout(() => {
     assert_eq!(r["done"], "[\"a\",1]", "{r}");
 }
 
+/// A worker's script may be a blob of any type, and most plugins give theirs
+/// none; only a module has to be one of JavaScript.
+#[test]
+fn a_worker_runs_a_script_blob_of_any_type() {
+    let (luna, _host, dir) = start(
+        r#"
+const ask = (type, options) =>
+	new Promise((done) => {
+		const w = new Worker(URL.createObjectURL(new Blob(["postMessage('ran')"], { type })), options);
+		w.onmessage = (e) => done(e.data);
+		w.onerror = () => done("refused");
+	});
+R.log = [
+	await ask(""),
+	await ask("text/plain"),
+	await ask("text/javascript"),
+	await ask("", { type: "module" }),
+	await ask("text/javascript", { type: "module" }),
+].join();
+"#,
+    );
+    let r = results_until(&luna, &dir, 20, |r| !r["log"].is_null());
+    finish(luna, dir);
+    assert_eq!(r["log"], "ran,ran,ran,refused,ran");
+}
+
 /// `localStorage` and `sessionStorage` are Chromium's Storage objects: the
 /// methods live on `Storage.prototype`, each stored item is a property of
 /// the object (`localStorage.k`, `"k" in localStorage`, `Object.keys`,

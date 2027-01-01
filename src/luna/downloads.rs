@@ -121,11 +121,13 @@ fn stop_where(runtime: RuntimeId, stops: impl Fn(&str) -> bool) {
 /// Cuts off the downloads of `runtime`'s `plugin` and deletes the bodies
 /// it has not taken.
 pub fn stop_plugin(runtime: RuntimeId, plugin: &str) {
+    super::fetch::stop_plugin(runtime, plugin);
     stop_where(runtime, |p| p == plugin);
 }
 
 /// `runtime` stopped: what is left of its downloads goes.
 pub fn stop_runtime(runtime: RuntimeId) {
+    super::fetch::stop_runtime(runtime);
     stop_where(runtime, |_| true);
 }
 
@@ -153,7 +155,11 @@ fn claim(runtime: RuntimeId, plugin: Option<&str>, token: &str) -> Option<Spoole
 /// The body a fetch kept under `token` for `runtime`'s `plugin`, read whole
 /// and the file deleted. A token is the plugin's own: another plugin gets
 /// nothing.
+/// A body still arriving (`super::fetch`) gives what is here so far.
 pub fn take(runtime: RuntimeId, plugin: Option<&str>, token: &str) -> Result<Vec<u8>, String> {
+    if let Some(bytes) = super::fetch::take(runtime, token) {
+        return Ok(bytes);
+    }
     let body = claim(runtime, plugin, token)
         .ok_or("TypeError: the response body is gone (read twice, or its plugin stopped)")?;
     let bytes = std::fs::read(&body.path).map_err(|e| format!("TypeError: {e}"));
@@ -164,6 +170,9 @@ pub fn take(runtime: RuntimeId, plugin: Option<&str>, token: &str) -> Result<Vec
 /// The response that held `token` is gone unread (collected, or its fetch
 /// was aborted): its file goes.
 pub fn release(runtime: RuntimeId, plugin: Option<&str>, token: &str) {
+    if super::fetch::release(runtime, token) {
+        return;
+    }
     if let Some(b) = claim(runtime, plugin, token) {
         let _ = std::fs::remove_file(b.path);
     }
@@ -312,7 +321,7 @@ fn stopped() -> String {
 }
 
 /// An unguessable name for a body file.
-fn token() -> String {
+pub(super) fn token() -> String {
     let mut bytes = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()

@@ -139,6 +139,9 @@ pub enum Picked {
 pub struct TrackList {
     pub tracks: Vec<UploadTrack>,
     pub loading: bool,
+    /// Asked for again while being read: the answer on its way is from
+    /// before the change, so it is read once more.
+    pub stale: bool,
     pub error: Option<String>,
 }
 

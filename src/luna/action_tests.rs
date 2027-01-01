@@ -3102,11 +3102,12 @@ lib.redux.actions["contextMenu/OPEN_MEDIA_ITEM"]({ id: 555, position: [120, 240]
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Sandboxed `fs.promises.open(path, "r")` (`FileHandle.read`/`stat`/`close`)
-/// refuses write flags and sandbox escapes, and `fs.createReadStream` streams
-/// exact `{ start, end, highWaterMark }` byte ranges in chunks.
+/// `fs.promises.open` in a plugin's own folder: a `FileHandle` reads, writes
+/// where it stands or where it is told, and refuses a file outside; and
+/// `fs.createReadStream` streams exact `{ start, end, highWaterMark }` byte
+/// ranges in chunks.
 #[test]
-fn fs_promises_open_read_only_and_ranged_create_read_stream() {
+fn fs_file_handles_and_ranged_create_read_stream() {
     let code = r#"
 (async () => {
 	const run = await native("fsrange.js", `
@@ -3123,12 +3124,12 @@ fn fs_promises_open_read_only_and_ranged_create_read_stream() {
 			const r2 = await fh.read(Buffer.alloc(8), 0, 8, 200);
 			await fh.close();
 
-			let writeErr = "";
-			try {
-				await fs.promises.open("sample.bin", "w");
-			} catch (e) {
-				writeErr = String(e.message || e);
-			}
+			const out = await fs.promises.open("written.bin", "w+");
+			await out.write(Buffer.from([1, 2, 3]));
+			await out.write(Buffer.from([9]), 0, 1, 1);
+			const back = Buffer.alloc(3);
+			await out.read(back, 0, 3, 0);
+			await out.close();
 			let escapeErr = "";
 			try {
 				await fs.promises.open("../outside.bin", "r");
@@ -3148,7 +3149,8 @@ fn fs_promises_open_read_only_and_ranged_create_read_stream() {
 				bytesRead: r1.bytesRead,
 				slice: [...buf.subarray(2, 8)],
 				eofRead: r2.bytesRead,
-				writeErr,
+				written: [...back],
+				kept: [...fs.readFileSync("written.bin")],
 				escapeErr,
 				chunkCount: chunks.length,
 				streamBytes: chunks.flat(),
@@ -3165,10 +3167,8 @@ fn fs_promises_open_read_only_and_ranged_create_read_stream() {
     assert_eq!(got["bytesRead"], json!(6));
     assert_eq!(got["slice"], json!([10, 11, 12, 13, 14, 15]));
     assert_eq!(got["eofRead"], json!(0));
-    assert!(
-        got["writeErr"].as_str().unwrap_or("").contains("read-only"),
-        "{got}"
-    );
+    assert_eq!(got["written"], json!([1, 9, 3]), "{got}");
+    assert_eq!(got["kept"], json!([1, 9, 3]), "{got}");
     assert!(
         got["escapeErr"].as_str().unwrap_or("").contains("EACCES"),
         "{got}"

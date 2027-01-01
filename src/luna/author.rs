@@ -82,12 +82,17 @@ pub fn parse(v: &Value) -> Author {
 /// Repairs accidental repeated schemes such as `https://https://github.com/...`.
 pub fn https_url(s: &str) -> Option<String> {
     let mut trimmed = s.trim();
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    // `get`, not a slice: other than ASCII, byte 8 may be inside a letter.
+    let starts = |s: &str, scheme: &str| {
+        s.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    };
+    if starts(trimmed, "https://") {
         loop {
             let rest = &trimmed[8..];
-            if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("https://") {
+            if starts(rest, "https://") {
                 trimmed = rest;
-            } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("http://") {
+            } else if starts(rest, "http://") {
                 let mut fixed = String::with_capacity(8 + rest.len() - 7);
                 fixed.push_str("https://");
                 fixed.push_str(&rest[7..]);
@@ -691,5 +696,13 @@ mod tests {
         assert_eq!(format_plugin_display_name("@user/qr-share"), "QR Share");
         assert_eq!(format_plugin_display_name("@user/lunatic-ui"), "Lunatic UI");
         assert_eq!(format_plugin_display_name("@otomir23/oneko"), "Oneko");
+    }
+
+    #[test]
+    fn a_link_with_other_than_ascii_text_is_no_link_and_no_crash() {
+        assert_eq!(https_url("GitHub\u{306e}\u{30da}\u{30fc}\u{30b8}"), None);
+        assert_eq!(https_url("https://abcdefg\u{e9}"), None);
+        let a = parse(&serde_json::json!({ "name": "x", "url": "GitHub\u{306e}" }));
+        assert_eq!((a.name.as_deref(), a.url), (Some("x"), None));
     }
 }

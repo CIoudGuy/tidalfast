@@ -141,6 +141,8 @@ pub struct AnchorLook {
     /// The box's `backdrop-filter`, drawn under its fill (only where
     /// backdrop filters are drawn).
     pub backdrop: Option<Arc<super::super::backdrop::Backdrop>>,
+    /// The gradient a native theme's own box has in the place of its fill.
+    pub ramp: Option<Arc<super::super::theme_gradient::Angled>>,
     /// The box has layers beyond its fill: `background-image` gradients and
     /// pictures, `::before` / `::after` boxes, frosted glass or a uniform
     /// border (painted by [`super::paint_host_layers_rounded`]).
@@ -231,6 +233,7 @@ impl AnchorLook {
     /// predicate: querying does not claim the anchor's box.
     pub fn paints_box(&self) -> bool {
         self.fill.is_some()
+            || self.ramp.is_some()
             || self.backdrop.is_some()
             || self.layers
             || self.sides.is_some()
@@ -512,6 +515,7 @@ pub(super) fn look_of(
         key: LookKey::default(),
         fill,
         backdrop,
+        ramp: None,
         layers,
         corners,
         corners_spec,
@@ -1462,10 +1466,13 @@ pub fn paint_look_with_fill(
 /// The look of a box a theme puts round a native part's contents, laid out
 /// after it is read (the player bar's `._trackContent_` round the title
 /// and artists, `._utilityButtons_` round the right-hand buttons: the
-/// cotton candy family's light rounded cards). `None` while no theme
-/// gives the anchor a box.
+/// cotton candy family's light rounded cards), or a native theme's own
+/// box. `None` while no theme gives the anchor a box.
 pub fn part_card(key: &str) -> Option<Arc<AnchorLook>> {
-    anchor_look(key).filter(|l| l.paints_box())
+    anchor_look(key)
+        .filter(|l| l.paints_box())
+        .or_else(|| super::super::theme_boxes::of(key))
+        .filter(|l| l.paints_box())
 }
 
 /// What lies between a [`part_card`]'s edge and its contents on each side
@@ -1474,7 +1481,9 @@ pub fn part_card(key: &str) -> Option<Arc<AnchorLook>> {
 pub fn card_inset(key: &str, look: &AnchorLook) -> [f32; 4] {
     let pad = look.pad().unwrap_or([0.0; 4]).map(|p| p.clamp(0.0, 64.0));
     let border = super::underlay::quiet(|| super::outline_sides(key, Color32::TRANSPARENT))
-        .map_or([0.0; 4], |(sides, _)| sides.map(|w| w.clamp(0.0, 16.0)));
+        .map(|(sides, _)| sides)
+        .or_else(|| look.sides_styled.as_ref().map(|s| s.widths))
+        .map_or([0.0; 4], |sides| sides.map(|w| w.clamp(0.0, 16.0)));
     std::array::from_fn(|i| pad[i] + border[i])
 }
 
@@ -1482,20 +1491,21 @@ pub fn card_inset(key: &str, look: &AnchorLook) -> [f32; 4] {
 /// (grown by the box's padding and border, [`card_inset`]) into the paint
 /// slot `slot`, kept under the contents before they were drawn: its whole
 /// look (shadow, fill, gradients and pictures, borders, inset glow) in its
-/// corners.
+/// corners. Returns where the card is.
 pub fn paint_card(
     ui: &egui::Ui,
     slot: egui::layers::ShapeIdx,
     key: &str,
     look: &AnchorLook,
     content: Rect,
-) {
+) -> Rect {
     let [t, right, b, l] = card_inset(key, look);
     let r = Rect::from_min_max(
         content.min - egui::vec2(l, t),
         content.max + egui::vec2(right, b),
     );
     paint_box_in(ui, slot, key, look, r);
+    r
 }
 
 /// Paints the whole look a theme gives anchor `key` (shadow, fill,
@@ -1777,7 +1787,16 @@ fn paint_box(
     let spec = host(key, |h, _| Some(moving(&h.style, "background-color"))).flatten();
     let fill =
         host_moved(key, "look-fill", look.fill, spec, |m| &mut m.colors).unwrap_or(native_fill);
-    if fill.a() > 0 {
+    if let Some(ramp) = &look.ramp {
+        super::super::theme_gradient::paint(
+            painter,
+            r,
+            Some(corner),
+            ramp,
+            ramp.angle,
+            ramp.position,
+        );
+    } else if fill.a() > 0 {
         painter.rect_filled(r, corner, fill);
     }
     if look.fill.is_some() || fill.a() > 0 {
@@ -2488,42 +2507,46 @@ pub fn paint_sides(painter: &egui::Painter, r: Rect, sides: [f32; 4], color: Col
     );
 }
 
-/// The fill [`crate::ui::widgets::menu_frame`] gives a popup menu whose
-/// box a theme paints beyond one colour (a gradient, a picture, a border,
-/// a `::before` box): a colour nothing else uses, which `paint_menu_boxes`
-/// replaces at the frame's end with the theme's box, in the menu's own
-/// rect. egui's frames take one colour, and every menu shares that frame,
-/// so the box is laid in where the frame put it.
+/// What stands on the frame [`crate::ui::widgets::menu_frame`] gives a popup
+/// menu whose box a theme paints beyond one colour (a gradient, a picture, a
+/// border, a `::before` box): a line without a width, in a colour nothing
+/// else uses, which `paint_menu_boxes` replaces at the frame's end with the
+/// theme's box, in the menu's own rect. egui's frames take one colour, and
+/// every menu shares that frame, so the box is laid in where the frame put
+/// it.
 pub const MENU_BOX_MARK: Color32 = Color32::from_rgba_premultiplied(60, 20, 80, 100);
 
-/// The fill egui's submenu frames get (`window_fill`) while a theme gives
+/// That on egui's submenu frames (`window_stroke`) while a theme gives
 /// TIDAL's submenu box (`div._subMenu_706d970`) a look: replaced at the
 /// frame's end like [`MENU_BOX_MARK`], with the submenu's box.
 pub const SUBMENU_BOX_MARK: Color32 = Color32::from_rgba_premultiplied(20, 60, 80, 100);
 
-/// How opaque a fill marked with [`MENU_BOX_MARK`] is (a menu fading in
-/// multiplies the mark like every colour in it), `None` for other fills.
-pub fn mark_opacity(fill: Color32) -> Option<f32> {
-    mark_of(fill, [0.6, 0.2, 0.8])
-}
-
-fn mark_of(fill: Color32, shares: [f32; 3]) -> Option<f32> {
-    let a = f32::from(fill.a());
-    if a < 4.0 {
-        return None;
+/// `frame` with `mark` on it, as large as it was. Its fill stays the menu's:
+/// a list in it that scrolls fades into that.
+pub fn marked(frame: egui::Frame, mark: Color32) -> egui::Frame {
+    let line = egui::Margin::same(frame.stroke.width.round() as i8);
+    egui::Frame {
+        inner_margin: frame.inner_margin + line,
+        stroke: egui::Stroke::new(0.0, mark),
+        ..frame
     }
-    let near = |c: u8, share: f32| (f32::from(c) - a * share).abs() <= 1.0;
-    (near(fill.r(), shares[0]) && near(fill.g(), shares[1]) && near(fill.b(), shares[2]))
-        .then_some(a / 100.0)
 }
 
-/// Which box a marked fill stands for: `Some((false, opacity))` for a
+/// How opaque a frame's box with `mark` on it is (a menu fading in multiplies
+/// the mark like every colour in it), `None` without the mark.
+pub fn mark_opacity(frame: &egui::epaint::RectShape, mark: Color32) -> Option<f32> {
+    let line = frame.stroke.color;
+    let share = f32::from(line.a()) / f32::from(mark.a());
+    let near = |i: usize| (f32::from(line[i]) - f32::from(mark[i]) * share).abs() <= 1.0;
+    (frame.stroke.width == 0.0 && line.a() >= 4 && (0..3).all(near)).then_some(share)
+}
+
+/// Which box a marked frame stands for: `Some((false, opacity))` for a
 /// menu's ([`MENU_BOX_MARK`]), `Some((true, opacity))` for a submenu's
 /// ([`SUBMENU_BOX_MARK`]).
-fn mark_kind(fill: Color32) -> Option<(bool, f32)> {
-    mark_opacity(fill)
-        .map(|o| (false, o))
-        .or_else(|| mark_of(fill, [0.2, 0.6, 0.8]).map(|o| (true, o)))
+fn mark_kind(frame: &egui::epaint::RectShape) -> Option<(bool, f32)> {
+    let kind = |sub, mark| mark_opacity(frame, mark).map(|o| (sub, o));
+    kind(false, MENU_BOX_MARK).or_else(|| kind(true, SUBMENU_BOX_MARK))
 }
 
 /// The look a theme gives TIDAL's submenu box (`div._subMenu_706d970`,
@@ -2571,7 +2594,7 @@ pub fn menu_see_through() -> bool {
 }
 
 /// Lays the theme's menu box ([`menu_box_looks`]) into every menu frame
-/// painted with [`MENU_BOX_MARK`] this frame: the menu's colour
+/// with [`MENU_BOX_MARK`] on it this frame: the menu's colour
 /// (`native_fill`, the palette's), then the popover's and the menu's boxes.
 pub fn paint_menu_boxes(ctx: &egui::Context, native_fill: Color32) {
     use crate::luna::dom_anchors::keys::{CONTEXT_MENU, THEME_MENU, THEME_MENU_BOX, THEME_SUBMENU};
@@ -2721,11 +2744,11 @@ pub fn paint_menu_boxes(ctx: &egui::Context, native_fill: Color32) {
     }
 }
 
-/// The rect and corners of a frame painted with [`MENU_BOX_MARK`] or
-/// [`SUBMENU_BOX_MARK`] (alone, or beside its shadow), and which.
+/// The rect and corners of a frame with [`MENU_BOX_MARK`] or
+/// [`SUBMENU_BOX_MARK`] on it (alone, or beside its shadow), and which.
 fn marked_rect(shape: &egui::Shape) -> Option<(Rect, CornerRadius, (bool, f32))> {
     match shape {
-        egui::Shape::Rect(r) => mark_kind(r.fill).map(|kind| (r.rect, r.corner_radius, kind)),
+        egui::Shape::Rect(r) => mark_kind(r).map(|kind| (r.rect, r.corner_radius, kind)),
         egui::Shape::Vec(v) => v.iter().find_map(marked_rect),
         _ => None,
     }
@@ -2734,7 +2757,7 @@ fn marked_rect(shape: &egui::Shape) -> Option<(Rect, CornerRadius, (bool, f32))>
 /// `shape` with its marked rect replaced by `boxed`.
 fn replace_mark(shape: egui::Shape, boxed: &[egui::Shape]) -> egui::Shape {
     match shape {
-        egui::Shape::Rect(r) if mark_kind(r.fill).is_some() => egui::Shape::Vec(boxed.to_vec()),
+        egui::Shape::Rect(r) if mark_kind(&r).is_some() => egui::Shape::Vec(boxed.to_vec()),
         egui::Shape::Vec(v) => {
             egui::Shape::Vec(v.into_iter().map(|s| replace_mark(s, boxed)).collect())
         }

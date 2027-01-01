@@ -1,6 +1,7 @@
 //! Semantic `ThemeVariant` extractor: variable resolution, `light-dark()`,
 //! palette synthesis, and WCAG contrast safety net (Stages 3 & 4).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use egui::Color32;
@@ -15,13 +16,68 @@ use super::background::{
     build_background_spec, composite_canvas, extract_background_layers, extract_now_playing_bg,
     layer_occludes_base, region_gradient_tint,
 };
+use super::boxes::boxes;
 use super::chrome::{
-    extract_border, extract_corners, extract_font, extract_layout, extract_regions,
-    extract_scrollbar, infer_chrome_dark,
+    extract_border, extract_corners, extract_layout, extract_regions, extract_scrollbar, glass_of,
+    infer_chrome_dark, keep_tidals_colours,
 };
+use super::header::header_art;
+use super::looks::{Ink, Looks, Matched, Say};
+use super::page::View;
 use super::parse::{expand_light_dark, split_important};
+use super::parts::{self, Canvas};
+use super::selector::State;
 use super::targets::{ParsedPass, Pseudo, Target};
+use super::typeface::{self, AppFont};
 use super::{color_chroma, opaque, opaque_over};
+
+/// The longest variable a colour, length or gradient is read from.
+const MAX_SHORT_VALUE: usize = 16 * 1024;
+/// Maximum output length for background-image expressions (accommodating a
+/// 2 MiB embedded wallpaper data URI or multi-layer gradient).
+const MAX_IMAGE_EXPR: usize = 4 << 20;
+/// Shared per-pass byte budget for `resolve_expr` / `resolve_image_expr`,
+/// preventing repeated `var()` amplification across lookups.
+const MAX_EXPR_BUDGET: usize = 32 << 20;
+/// Plain literals up to this length are always returned even if the variable
+/// expansion budget is exhausted.
+const PLAIN_EXEMPT: usize = 128;
+const MAX_VAR_DEPTH: usize = 16;
+const MAX_VARS_PER_PASS: usize = 128;
+
+/// Root custom properties for one extraction pass, paired with a shared byte
+/// budget for `var()` expansion.
+pub(super) struct Vars {
+    map: BTreeMap<String, String>,
+    has_props: bool,
+    text_left: Cell<usize>,
+}
+
+impl Vars {
+    pub(super) fn new(map: BTreeMap<String, String>) -> Self {
+        let has_props = map.keys().any(|k| k.starts_with("@property "));
+        Self {
+            map,
+            has_props,
+            text_left: Cell::new(MAX_EXPR_BUDGET),
+        }
+    }
+
+    pub(super) fn as_map(&self) -> &BTreeMap<String, String> {
+        &self.map
+    }
+
+    fn retain_short(&mut self) {
+        self.map.retain(|_, v| v.len() <= MAX_SHORT_VALUE);
+        self.has_props = self.map.keys().any(|k| k.starts_with("@property "));
+    }
+
+    fn afford(&self, n: usize) -> bool {
+        let left = self.text_left.get().checked_sub(n);
+        self.text_left.set(left.unwrap_or(self.text_left.get()));
+        left.is_some()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct PassMeta {
@@ -29,6 +85,8 @@ pub(super) struct PassMeta {
     pub effective_dark: bool,
     pub pure_glass: bool,
     pub scheme_sensitive: bool,
+    /// Parts of the page have fonts of their own.
+    pub part_fonts: bool,
 }
 
 /// Extracts a complete [`ThemeVariant`] for one color scheme (`light` = false
@@ -42,12 +100,42 @@ pub(super) fn extract_variant(
     } else {
         Palette::dark()
     };
-    let vars = build_vars(pass, &base_palette);
+    let tokens = build_tokens(pass, &base_palette);
+    let looks = Looks::new(&pass.matched, &tokens, &pass.properties, light);
+    let untouched = Matched::default();
+    let tidal = Looks::new(&untouched, &tokens, &pass.properties, light);
+    let by_mode = pass.matched.by_mode;
+    let mut weighed = parts::weighed(pass, &looks);
+    let pass = &weighed;
+    let mut vars = build_vars(pass, tokens.clone());
     let mut warnings = Vec::new();
 
-    let (bg_base_fill, bg_layers, has_explicit_canvas, main_has_bg_image) =
-        extract_background_layers(pass, &vars, light, &mut warnings);
-    let raw_window = explicit_window_color(pass, &vars, light)
+    let mut canvas = parts::canvas(
+        &looks,
+        View::Browse,
+        &looks.chain(View::Browse, "page"),
+        base_palette.window,
+        &mut warnings,
+    );
+    // Rules for a page TIDAL no longer has still say what the theme wants.
+    let guessed = !canvas.explicit;
+    if guessed {
+        (canvas.base, canvas.layers, canvas.explicit, canvas.on_main) =
+            extract_background_layers(pass, &vars, light, &mut warnings);
+    }
+    let (override_now_playing_bg, now_playing_bg) =
+        extract_now_playing_bg(pass, &looks, &vars, light);
+    // Only a picture needs a long value; what is read from here on would copy
+    // it again and again.
+    vars.retain_short();
+    let Canvas {
+        base: bg_base_fill,
+        layers: bg_layers,
+        explicit: has_explicit_canvas,
+        on_main: main_has_bg_image,
+    } = canvas;
+    let raw_window = (if guessed { None } else { bg_base_fill })
+        .or_else(|| explicit_window_color(pass, &vars, light))
         .or(bg_base_fill.filter(|c| c.a() >= 128).map(opaque));
 
     let canvas_seed = raw_window.unwrap_or(base_palette.window);
@@ -61,10 +149,18 @@ pub(super) fn extract_variant(
     } else {
         raw_window.or_else(|| (effective_canvas != base_palette.window).then_some(effective_canvas))
     };
-    let mut effective_dark = relative_luminance(effective_canvas) < 0.22;
+    let canvas_lum = relative_luminance(effective_canvas);
+    // TIDAL writes in white, so a page of a middling grey is a dark theme's
+    // unless the theme makes the words darker than it.
+    let mut effective_dark = canvas_lum < 0.22
+        || (canvas_lum < 0.4
+            && parts::text_ink(&looks).is_none_or(|t| relative_luminance(t) > canvas_lum));
 
-    let regions = extract_regions(pass, &vars, light);
     let no_bg_layers = bg_layers.is_empty();
+    let bare = light && visual_window.is_none() && no_bg_layers;
+    weighed.surfaces = parts::surfaces(&looks, &tidal, bare);
+    let pass = &weighed;
+    let mut regions = extract_regions(pass, &vars, light);
     let mut palette = extract_palette(
         pass,
         &vars,
@@ -75,6 +171,7 @@ pub(super) fn extract_variant(
         effective_dark,
         &regions,
         main_has_bg_image,
+        &looks,
     );
 
     let any_glass = regions.sidebar.blur_px > 0.0
@@ -84,13 +181,53 @@ pub(super) fn extract_variant(
         || regions.queue.blur_px > 0.0
         || regions.cards.blur_px > 0.0
         || regions.menu.blur_px > 0.0;
-    let pure_glass = any_glass && !has_explicit_canvas && no_bg_layers && palette.is_empty();
+    // Off-white words alone do not make a glass overlay a theme of its own.
+    let bare = PaletteSpec {
+        text: palette.text.filter(|_| has_text_token(pass, &vars, light)),
+        secondary: palette
+            .secondary
+            .filter(|_| has_text_token(pass, &vars, light)),
+        surface_hover: None,
+        surface_active: None,
+        ..palette
+    };
+    let pure_glass = any_glass && !has_explicit_canvas && no_bg_layers && bare.is_empty();
 
     if pure_glass {
         palette = PaletteSpec::default();
     } else if visual_window.is_none() && no_bg_layers {
         effective_dark = infer_chrome_dark(&palette, &regions, effective_dark);
     }
+
+    // What the theme leaves alone keeps TIDAL's dark colours, a menu and a play
+    // queue it never names included. On a light page they follow the theme,
+    // whose words are dark.
+    if effective_dark {
+        keep_tidals_colours(&mut regions, &pass.surfaces);
+    }
+    if effective_dark && !pure_glass && !palette.is_empty() {
+        for (target, region, tinted) in [
+            (Target::Menu, &mut regions.menu, palette.overlay),
+            (Target::Queue, &mut regions.queue, palette.panel),
+        ] {
+            if tinted.is_none()
+                && region.fill.is_none()
+                && !pass.surfaces.contains_key(&target)
+                && let Some(s) = parts::stock_surface(&looks, target)
+            {
+                *region = glass_of(&s, target);
+            }
+        }
+    }
+
+    // So do dialogs. On a light page they go with the menus.
+    let greys =
+        effective_dark && !pure_glass && (regions.menu.fill.is_some() || palette.overlay.is_some());
+    regions.dialog = looks
+        .surface(View::Browse, &["confirm-modal"], State::Rest)
+        .or_else(|| greys.then(|| parts::stock_dialog(&looks)))
+        .map(|s| glass_of(&s, Target::Menu))
+        .filter(|d| *d != regions.menu && (d.blur_px > 0.0 || d.fill.is_some_and(|c| c.a() > 24)));
 
     let background = build_background_spec(
         raw_window.or(visual_window).unwrap_or(base_palette.window),
@@ -101,12 +238,55 @@ pub(super) fn extract_variant(
     let corners = extract_corners(pass, &vars, light);
     let border = extract_border(pass, &vars, light, &mut palette);
     let scrollbar = extract_scrollbar(pass, &vars, light);
-    let (font, font_family) = extract_font(pass, &vars);
-    let (override_now_playing_bg, now_playing_bg) = extract_now_playing_bg(pass, &vars, light);
+    let AppFont {
+        style: font,
+        family: font_family,
+        web_fonts,
+        takes,
+    } = typeface::app_font(&looks, &pass.font_faces);
+    let part_fonts = typeface::others_used(&pass.font_faces, &takes, &pass.used_fonts);
+    let titles = parts::titles(&looks, palette.text.unwrap_or(base_palette.text));
+    let radii = parts::radii(&looks, corners);
+    let edges = parts::edges(&looks, border, palette.hairline);
+    let boxes = boxes(&looks, border, palette.hairline, corners, radii.as_ref());
+    let (button, progress) = if pure_glass {
+        (None, None)
+    } else {
+        (parts::play_button(&looks), parts::progress_fill(&looks))
+    };
 
     if !pure_glass {
         enforce_contrast(&mut palette, effective_canvas, &mut warnings);
     }
+    // Dialogs and suggestions share the menu's look, and TIDAL's are solid. A
+    // menu that shows the page and does not blur it hands them the colour seen
+    // there, or their words would lie on the page's.
+    let menu = &mut regions.menu;
+    if menu.opacity < 1.0 && (menu.blur_px, menu.saturate, menu.brightness) == (0.0, 1.0, 1.0) {
+        let page = palette.window.unwrap_or(base_palette.window);
+        let seen = Ink::new(menu.fill.unwrap_or(page)).fade(menu.opacity);
+        (menu.fill, menu.opacity) = (Some(seen.over(Ink::new(page)).color()), 1.0);
+    }
+    let tidals = if effective_dark {
+        Palette::dark()
+    } else {
+        Palette::light()
+    };
+    let text = palette.text.unwrap_or(tidals.text);
+    let accent = palette.accent.or(palette.playing_lossless);
+    let words = parts::words(
+        &looks,
+        text,
+        palette.secondary.unwrap_or(tidals.secondary),
+        accent.unwrap_or(tidals.accent),
+    );
+    let of_text = [
+        button.is_some(),
+        progress.is_some(),
+        !titles.is_unset(),
+        !words.is_unset(),
+    ];
+    let read_text = of_text.contains(&true).then_some(text);
 
     let variant = ThemeVariant {
         palette,
@@ -120,8 +300,19 @@ pub(super) fn extract_variant(
         scrollbar,
         font,
         font_family,
+        web_fonts,
+        header_art: header_art(&looks),
         override_now_playing_bg,
         now_playing_bg,
+        radii,
+        edges,
+        button,
+        progress,
+        progress_tint: parts::progress_tint(&looks),
+        titles,
+        boxes,
+        words,
+        read_text,
     };
     let meta = PassMeta {
         styled: pass.styled,
@@ -129,22 +320,18 @@ pub(super) fn extract_variant(
         pure_glass,
         scheme_sensitive: pass.has_color_scheme_media
             || pass.has_light_dark
+            || by_mode
             || (visual_window.is_none() && no_bg_layers && palette.is_empty()),
+        part_fonts,
     };
     (variant, meta, warnings)
 }
 
-fn build_vars(pass: &ParsedPass, base_palette: &Palette) -> BTreeMap<String, String> {
+/// The custom properties the page has before the theme's rules.
+fn build_tokens(pass: &ParsedPass, base_palette: &Palette) -> BTreeMap<String, String> {
     let mut vars = plugin_dom::wave_tokens(base_palette);
-    for (k, v) in [
-        ("--miniPlayerHeight", "96px"),
-        ("--sidebarWidth", "240px"),
-        ("--headerHeight", "64px"),
-        ("--playQueueWidth", "340px"),
-        ("--os-title-bar-height", "32px"),
-    ] {
-        vars.entry(k.into()).or_insert_with(|| v.into());
-    }
+    // TIDAL sets it on the box round its open queue.
+    vars.insert("--playQueueWidth".into(), "340px".into());
     // Register `@property` defaults; if a percentage/number starts at 0 and
     // animates in `@keyframes` (e.g. starfield opacities), pick a visible static
     // midpoint so the native canvas retains the layer.
@@ -164,13 +351,18 @@ fn build_vars(pass: &ParsedPass, base_palette: &Palette) -> BTreeMap<String, Str
         }
         vars.entry(name.clone()).or_insert(effective);
     }
+    vars
+}
+
+/// `vars` with the custom properties the theme gives the page's root.
+fn build_vars(pass: &ParsedPass, mut vars: BTreeMap<String, String>) -> Vars {
     if let Some(root) = pass.get(Target::Root, Pseudo::Base) {
         for (k, v) in root.vars() {
             let (clean, _) = split_important(v);
             vars.insert(k.clone(), clean.to_string());
         }
     }
-    vars
+    Vars::new(vars)
 }
 
 fn is_zero_numeric(v: &str) -> bool {
@@ -180,45 +372,155 @@ fn is_zero_numeric(v: &str) -> bool {
         .is_ok_and(|n| n.is_finite() && n.abs() <= 1e-4)
 }
 
-/// Resolves chained `var(--x, fallback)` and CSS Color 5 `light-dark(l, d)`.
-pub(super) fn resolve_expr(raw: &str, vars: &BTreeMap<String, String>, light: bool) -> String {
+fn split_first_top_comma(s: &str) -> (&str, Option<&str>) {
+    let mut depth = 0usize;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return (&s[..i], Some(&s[i + 1..])),
+            _ => {}
+        }
+    }
+    (s, None)
+}
+
+fn resolve_vars_bounded(value: &str, vars: &Vars, max_len: usize) -> Option<String> {
+    if !value.contains("var(") {
+        if value.len() > max_len || (value.len() > PLAIN_EXEMPT && !vars.afford(value.len())) {
+            return None;
+        }
+        return Some(value.to_string());
+    }
+    if css::too_deep(value) {
+        return None;
+    }
+    struct Fill<'a> {
+        vars: &'a Vars,
+        max_len: usize,
+        left: usize,
+        out: String,
+        overflowed: bool,
+    }
+    impl Fill<'_> {
+        fn push_chunk(&mut self, s: &str) -> bool {
+            let next_len = self.out.len().saturating_add(s.len());
+            if next_len > self.max_len || !self.vars.afford(s.len()) {
+                self.overflowed = true;
+                return false;
+            }
+            self.out.push_str(s);
+            true
+        }
+
+        fn push(&mut self, value: &str, depth: usize) {
+            let mut rest = value;
+            while let Some(start) = rest.find("var(") {
+                if self.overflowed || depth == MAX_VAR_DEPTH || self.left == 0 {
+                    break;
+                }
+                let Some(end) = css::matching_paren(rest, start + 3) else {
+                    break;
+                };
+                self.left -= 1;
+                if !self.push_chunk(&rest[..start]) {
+                    return;
+                }
+                let (name, fallback) = split_first_top_comma(&rest[start + 4..end]);
+                let name = name.trim();
+                let own = self.vars.map.get(name).or_else(|| {
+                    self.vars
+                        .has_props
+                        .then(|| self.vars.map.get(&format!("@property {name}")))
+                        .flatten()
+                });
+                match own {
+                    Some(v) => self.push(v, depth + 1),
+                    None => self.push(fallback.unwrap_or_default().trim(), depth + 1),
+                }
+                if self.overflowed {
+                    return;
+                }
+                rest = &rest[end + 1..];
+            }
+            if !self.overflowed {
+                self.push_chunk(rest);
+            }
+        }
+    }
+    let mut fill = Fill {
+        vars,
+        max_len,
+        left: MAX_VARS_PER_PASS,
+        out: String::with_capacity(value.len().min(max_len)),
+        overflowed: false,
+    };
+    fill.push(value, 0);
+    (!fill.overflowed).then_some(fill.out)
+}
+
+fn resolve_expr_capped(raw: &str, vars: &Vars, light: bool, max_len: usize) -> String {
     let (clean, _) = split_important(raw);
+    if clean.len() > max_len {
+        return String::new();
+    }
+    let has_var = clean.contains("var(");
+    let has_ld = clean.to_ascii_lowercase().contains("light-dark(");
+    if !has_var && !has_ld {
+        if clean.len() <= PLAIN_EXEMPT || vars.afford(clean.len()) {
+            return clean.to_string();
+        }
+        return String::new();
+    }
     let mut cur = clean.to_string();
     for _ in 0..6 {
-        let next = css::resolve_vars_cow(&cur, vars);
-        if next.as_ref() == cur {
+        if !cur.contains("var(") {
             break;
         }
-        cur = next.into_owned();
+        let Some(next) = resolve_vars_bounded(&cur, vars, max_len) else {
+            return String::new();
+        };
+        if next == cur {
+            break;
+        }
+        cur = next;
     }
     cur = expand_light_dark(&cur, light);
+    if cur.len() > max_len {
+        return String::new();
+    }
     for _ in 0..4 {
         if !cur.contains("var(") {
             break;
         }
-        let next = css::resolve_vars_cow(&cur, vars);
-        if next.as_ref() == cur {
+        let Some(next) = resolve_vars_bounded(&cur, vars, max_len) else {
+            return String::new();
+        };
+        if next == cur {
             break;
         }
-        cur = next.into_owned();
+        cur = next;
     }
     split_important(&cur).0.to_string()
 }
 
-pub(super) fn resolve_color(
-    raw: &str,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-) -> Option<Color32> {
+/// Resolves chained `var(--x, fallback)` and CSS Color 5 `light-dark(l, d)`
+/// for non-image properties, capped to [`MAX_SHORT_VALUE`] and the pass budget.
+pub(super) fn resolve_expr(raw: &str, vars: &Vars, light: bool) -> String {
+    resolve_expr_capped(raw, vars, light, MAX_SHORT_VALUE)
+}
+
+/// Like [`resolve_expr`], with room for embedded `data:image/*` wallpaper URIs
+/// in `background-image` declarations.
+pub(super) fn resolve_image_expr(raw: &str, vars: &Vars, light: bool) -> String {
+    resolve_expr_capped(raw, vars, light, MAX_IMAGE_EXPR)
+}
+
+pub(super) fn resolve_color(raw: &str, vars: &Vars, light: bool) -> Option<Color32> {
     css::color(&resolve_expr(raw, vars, light))
 }
 
-fn root_var_color(
-    pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-    names: &[&str],
-) -> Option<Color32> {
+fn root_var_color(pass: &ParsedPass, vars: &Vars, light: bool, names: &[&str]) -> Option<Color32> {
     let root = pass.get(Target::Root, Pseudo::Base)?;
     for &name in names {
         if let Some(raw) = root.get(name)
@@ -248,10 +550,13 @@ pub(super) fn target_prop<'a>(pass: &'a ParsedPass, target: Target, prop: &str) 
 
 pub(super) fn target_bg(
     pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
+    vars: &Vars,
     light: bool,
     target: Target,
 ) -> Option<Color32> {
+    if let Some(s) = pass.surfaces.get(&target) {
+        return (s.say != Say::Nothing).then_some(s.fill);
+    }
     let allow_grad_tint = !matches!(target, Target::Root | Target::Container | Target::Main);
     let has_active_bf = |casc: &super::targets::Cascade| {
         casc.get("backdrop-filter")
@@ -315,11 +620,22 @@ pub(super) fn target_bg(
     }
 }
 
-fn explicit_window_color(
-    pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-) -> Option<Color32> {
+/// Whether the theme sets one of the tokens TIDAL's words read.
+fn has_text_token(pass: &ParsedPass, vars: &Vars, light: bool) -> bool {
+    const TOKENS: &[&str] = &[
+        "--wave-color-text-main",
+        "--wave-color-text",
+        "--wave-color-text-secondary",
+        "--wave-color-solid-contrast-fill",
+        "--wave-color-solid-contrast-dark",
+        "--wave-color-solid-contrast-darker",
+        "--market-core-text-10-color",
+        "--market-core-text-20-color",
+    ];
+    root_var_color(pass, vars, light, TOKENS).is_some()
+}
+
+fn explicit_window_color(pass: &ParsedPass, vars: &Vars, light: bool) -> Option<Color32> {
     let token = root_var_color(
         pass,
         vars,
@@ -349,7 +665,7 @@ fn explicit_window_color(
 #[allow(clippy::too_many_arguments)]
 fn extract_palette(
     pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
+    vars: &Vars,
     light: bool,
     base: &Palette,
     raw_window: Option<Color32>,
@@ -357,6 +673,7 @@ fn extract_palette(
     effective_dark: bool,
     regions: &RegionsSpec,
     main_has_bg_image: bool,
+    looks: &Looks,
 ) -> PaletteSpec {
     let mut spec = PaletteSpec::default();
     let var = |names: &[&str]| root_var_color(pass, vars, light, names);
@@ -407,12 +724,23 @@ fn extract_palette(
     ])
     .map(|c| opaque_over(c, win));
     spec.surface_active = var(&["--wave-color-background-active"]).map(|c| opaque_over(c, win));
+    spec.surface_hover = parts::row_fill(looks, State::Hover, win).or(spec.surface_hover);
+    spec.surface_active = parts::row_fill(looks, State::Active, win)
+        .filter(|c| Some(*c) != spec.surface_hover)
+        .or(spec.surface_active);
 
     // Translucent glass fills live in `RegionsSpec`, not opaque palette slots,
     // so pure-glass themes (e.g. 25% shortcut tiles) keep stock/plugin palettes.
-    let solid_region_bg = |t: Target, _blur_px: f32| {
+    let solid_region_bg = |t: Target, blur_px: f32| {
         target_bg(pass, vars, light, t)
-            .filter(|c| c.a() >= 180)
+            .filter(|c| {
+                c.a()
+                    >= if t == Target::Footer && blur_px > 0.0 {
+                        240
+                    } else {
+                        180
+                    }
+            })
             .map(|c| opaque_over(c, win))
     };
     spec.sidebar = solid_region_bg(Target::Sidebar, regions.sidebar.blur_px);
@@ -467,7 +795,8 @@ fn extract_palette(
         "--wave-color-solid-contrast-fill",
         "--market-core-text-10-color",
     ]);
-    spec.text = target_text(Target::Text)
+    spec.text = parts::text_ink(looks)
+        .or_else(|| target_text(Target::Text))
         .or_else(|| match (wave_text, important_root_text) {
             (Some(wt), Some(rt)) if wt.a() < 240 => Some(rt),
             (Some(wt), _) => Some(wt),
@@ -477,7 +806,8 @@ fn extract_palette(
         .or_else(|| target_text(Target::Root))
         .or_else(|| target_text(Target::Main))
         .map(|c| opaque_over(c, win));
-    let raw_secondary = target_text(Target::Secondary)
+    let raw_secondary = parts::secondary_ink(looks)
+        .or_else(|| target_text(Target::Secondary))
         .or_else(|| {
             var(&[
                 "--wave-color-text-secondary",
@@ -548,11 +878,7 @@ fn parse_rgb_triplet(raw: &str) -> Option<Color32> {
     ))
 }
 
-fn resolve_color_or_triplet(
-    raw: &str,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-) -> Option<Color32> {
+fn resolve_color_or_triplet(raw: &str, vars: &Vars, light: bool) -> Option<Color32> {
     let resolved = resolve_expr(raw, vars, light);
     css::color(&resolved).or_else(|| parse_rgb_triplet(&resolved))
 }
@@ -561,12 +887,7 @@ fn resolve_color_or_triplet(
 /// tokens and rescuing chromatic progress/primary/custom tokens (including bare
 /// `R, G, B` triplets) when the Wave token is missing or achromatic, while
 /// skipping unreadable low-contrast yellows and error/danger/heart red vars.
-fn extract_accent(
-    pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-    win: Color32,
-) -> Option<Color32> {
+fn extract_accent(pass: &ParsedPass, vars: &Vars, light: bool, win: Color32) -> Option<Color32> {
     let wave = root_var_color(
         pass,
         vars,
@@ -614,6 +935,8 @@ fn extract_accent(
 
     let mut achromatic_bright_accent: Option<Color32> = None;
     if let Some(root) = pass.get(Target::Root, Pseudo::Base) {
+        /// How many variables with a fitting name are looked at.
+        const MAX_NAMES: usize = 256;
         const DENY: &[&str] = &[
             "error",
             "danger",
@@ -650,6 +973,7 @@ fn extract_accent(
             "but1",
             "but2",
         ];
+        let mut names = 0;
         for (k, v) in root.vars() {
             let kl = k.to_ascii_lowercase();
             if kl.starts_with("--wave-") || kl.starts_with("--market-") {
@@ -658,8 +982,14 @@ fn extract_accent(
             if DENY.iter().any(|d| kl.contains(d)) {
                 continue;
             }
-            if ALLOW.iter().any(|a| kl.contains(a))
-                && let Some(c) = resolve_color_or_triplet(v, vars, light)
+            if !ALLOW.iter().any(|a| kl.contains(a)) {
+                continue;
+            }
+            names += 1;
+            if names > MAX_NAMES {
+                break;
+            }
+            if let Some(c) = resolve_color_or_triplet(v, vars, light)
                 && c.a() >= 180
             {
                 let oc = opaque(c);
@@ -694,12 +1024,7 @@ fn extract_accent(
     fallback_chromatic.or(achromatic_bright_accent).or(wave)
 }
 
-fn target_accent(
-    pass: &ParsedPass,
-    vars: &BTreeMap<String, String>,
-    light: bool,
-    target: Target,
-) -> Option<Color32> {
+fn target_accent(pass: &ParsedPass, vars: &Vars, light: bool, target: Target) -> Option<Color32> {
     if let Some(bg) = target_bg(pass, vars, light, target)
         && bg.a() >= 120
     {
@@ -714,14 +1039,8 @@ fn target_accent(
 
 fn enforce_contrast(spec: &mut PaletteSpec, effective_canvas: Color32, warnings: &mut Vec<String>) {
     let win = spec.window.unwrap_or(effective_canvas);
-    let surfaces = [
-        win,
-        spec.main.unwrap_or(win),
-        spec.sidebar.unwrap_or(win),
-        spec.player_bar.unwrap_or(win),
-        spec.card.unwrap_or(win),
-        spec.overlay.unwrap_or(win),
-    ];
+    // The words on the other regions are picked for each.
+    let surfaces = [win, spec.main.unwrap_or(win), spec.card.unwrap_or(win)];
     let is_dark = relative_luminance(win) < 0.22;
     let fallback_palette = if is_dark {
         Palette::dark()

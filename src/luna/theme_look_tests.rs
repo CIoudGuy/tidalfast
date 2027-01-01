@@ -192,9 +192,9 @@ fn a_themes_menu_box_is_laid_into_the_menus_frame() {
     for c in &out.shapes {
         walk(&c.shape, &mut flat);
     }
-    let mark = flat
-        .iter()
-        .any(|s| matches!(s, egui::Shape::Rect(r) if pd::mark_opacity(r.fill).is_some()));
+    let mark = flat.iter().any(
+        |s| matches!(s, egui::Shape::Rect(r) if pd::mark_opacity(r, pd::MENU_BOX_MARK).is_some()),
+    );
     assert!(!mark, "the mark is replaced");
     // The menu fades in: colours are the theme's times its opacity.
     let blue_border = flat.iter().any(|s| {

@@ -65,6 +65,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .gap(8.0)
                 .show(|ui| {
                     ui.set_width(172.0);
+                    let palette = widgets::menu_palette(&palette);
                     for range in RANGES {
                         if range_menu_row(ui, &palette, range.label(), range == selected) {
                             app.actions
@@ -166,7 +167,7 @@ fn range_pill(ui: &mut egui::Ui, palette: &Palette, label: &str) -> egui::Respon
     if ui.is_rect_visible(rect) {
         let fill = if response.hovered() {
             palette.surface_active
-        } else if palette.dark {
+        } else if palette.tidal_dark() {
             Color32::from_rgb(0x1B, 0x1B, 0x1E)
         } else {
             palette.surface

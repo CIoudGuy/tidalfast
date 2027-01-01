@@ -207,7 +207,7 @@ pub(super) fn card(app: &mut App, ui: &mut egui::Ui, row: &Saved) {
                 album.uri.clone(),
                 Page::Album(album.id.clone()),
             );
-            egui::Popup::context_menu(&card.response)
+            widgets::context_popup(&card.response)
                 .id(widgets::menu_id(ui, "save-later-album", &album.uri))
                 .frame(widgets::menu_frame(&palette))
                 .show(|ui| widgets::album_menu(ui, app, album));
@@ -243,7 +243,7 @@ pub(super) fn card(app: &mut App, ui: &mut egui::Ui, row: &Saved) {
                 }
             }
             let item = PlayableItem::Track(track.clone().into());
-            egui::Popup::context_menu(&card.response)
+            widgets::context_popup(&card.response)
                 .id(widgets::menu_id(ui, "save-later-track", &track.uri))
                 .frame(widgets::menu_frame(&palette))
                 .show(|ui| widgets::item_menu(ui, app, &item, None, None));
@@ -268,7 +268,7 @@ pub(super) fn card(app: &mut App, ui: &mut egui::Ui, row: &Saved) {
                 artist.uri.clone(),
                 Page::Artist(artist.id.clone()),
             );
-            egui::Popup::context_menu(&card.response)
+            widgets::context_popup(&card.response)
                 .id(widgets::menu_id(ui, "save-later-artist", &artist.uri))
                 .frame(widgets::menu_frame(&palette))
                 .show(|ui| widgets::artist_menu(ui, app, artist));
@@ -293,7 +293,7 @@ pub(super) fn card(app: &mut App, ui: &mut egui::Ui, row: &Saved) {
                 playlist.uri.clone(),
                 Page::Playlist(playlist.id.clone()),
             );
-            egui::Popup::context_menu(&card.response)
+            widgets::context_popup(&card.response)
                 .id(widgets::menu_id(ui, "save-later-playlist", &playlist.uri))
                 .frame(widgets::menu_frame(&palette))
                 .show(|ui| widgets::playlist_menu(ui, app, playlist));
@@ -321,7 +321,7 @@ pub(super) fn card(app: &mut App, ui: &mut egui::Ui, row: &Saved) {
                     super::videos::play(app, video, std::slice::from_ref(video));
                 }
             }
-            egui::Popup::context_menu(&card.response)
+            widgets::context_popup(&card.response)
                 .id(widgets::menu_id(ui, "save-later-video", &video_uri))
                 .frame(widgets::menu_frame(&palette))
                 .show(|ui| super::videos::menu(ui, app, video, std::slice::from_ref(video)));

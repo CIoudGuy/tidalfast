@@ -1,13 +1,16 @@
 //! Selector classification and cascade containers for the Native Theme Importer.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
 
 use crate::luna::dom::{HostOverride, ScrollbarOverlay, Style};
 use crate::ui::plugin_slots::css;
 
-use super::parse::{PropertyDef, REF_VIEWPORT, Telemetry};
+use super::looks::Matched;
+use super::parse::{MAX_SPELLED_OUT, PropertyDef, Telemetry, words};
+use super::typeface::FontFace;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum Target {
@@ -79,7 +82,7 @@ impl Cascade {
         if lower.contains("gradient(") || lower.contains("url(") {
             self.insert("background-image", trimmed, important);
             self.insert("background-shorthand", "none", important);
-            for tok in css::words_iter(trimmed) {
+            for tok in words(trimmed) {
                 let tl = tok.to_ascii_lowercase();
                 if tl.contains("gradient(") || tl.contains("url(") {
                     continue;
@@ -141,6 +144,19 @@ impl Cascade {
         serde_json::from_value(Value::Object(merged)).unwrap_or_default()
     }
 
+    /// Takes what `low` declares and this one does not.
+    pub(super) fn fill_from(&mut self, low: &Self) {
+        let own = |k: &str| self.normal.contains_key(k) || self.important.contains_key(k);
+        let missing: Vec<(String, Value)> = low
+            .normal
+            .iter()
+            .chain(low.important.iter())
+            .filter(|(k, _)| !own(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.normal.extend(missing);
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.normal.is_empty() && self.important.is_empty()
     }
@@ -149,6 +165,9 @@ impl Cascade {
 /// Resolved stylesheet parse result for one color scheme (`light` = false or true).
 #[derive(Clone, Debug, Default)]
 pub(super) struct ParsedPass {
+    pub font_faces: Vec<FontFace>,
+    /// The `font-family` values of the page's own parts, in lower case.
+    pub used_fonts: Vec<String>,
     pub styled: bool,
     pub has_color_scheme_media: bool,
     pub has_light_dark: bool,
@@ -165,6 +184,10 @@ pub(super) struct ParsedPass {
     pub scrollbar_color: Option<String>,
     pub main_scrollbar_width: Option<String>,
     pub main_scrollbar_color: Option<String>,
+    /// The rules that reach the parts of TIDAL's page a look is read from.
+    pub matched: Rc<Matched>,
+    /// The surfaces of the regions the theme's rules reach.
+    pub surfaces: super::parts::Surfaces,
 }
 
 impl ParsedPass {
@@ -235,26 +258,55 @@ pub(super) fn classify_scrollbar(selector: &str) -> Option<ScrollbarPart> {
     None
 }
 
-pub(super) fn classify_targets(selector: &str) -> Vec<(Target, Pseudo)> {
-    let s = selector.trim().to_ascii_lowercase();
+/// What a selector's name says it is for. `spelled_out` counts the text its
+/// `:is()` lists come to.
+pub(super) fn classify_targets(selector: &str, spelled_out: &mut usize) -> Vec<(Target, Pseudo)> {
+    const MAX_UNWRAP_STEPS: usize = 512;
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    classify_one(
+        selector.trim().to_ascii_lowercase().as_str(),
+        spelled_out,
+        &mut stack,
+        &mut out,
+    );
+    let mut steps = 0usize;
+    while let Some(next) = stack.pop() {
+        steps += 1;
+        if steps > MAX_UNWRAP_STEPS {
+            break;
+        }
+        classify_one(&next, spelled_out, &mut stack, &mut out);
+    }
+    out
+}
+
+fn classify_one(
+    selector: &str,
+    spelled_out: &mut usize,
+    stack: &mut Vec<String>,
+    out: &mut Vec<(Target, Pseudo)>,
+) {
+    let s = selector.trim();
     if s.is_empty()
+        || css::too_deep(s)
         || s.contains(":hover")
         || s.contains(":active")
         || s.contains(":focus")
         || s.contains(":disabled")
     {
-        return Vec::new();
+        return;
     }
-    let last_raw = last_compound(&s);
+    let last_raw = last_compound(s);
     let (last, pseudo) = strip_pseudo(last_raw);
-    if last.contains("::") || is_transient_state_selector(&s) {
-        return Vec::new();
+    if last.contains("::") || is_transient_state_selector(s) {
+        return;
     }
     // Unwrap functional `:is(...)` / `:where(...)` at the tail compound so
     // descendant selectors inside (e.g. `:is(._player_8c80ae6 button)`) resolve
     // to their real rightmost element instead of matching the container.
-    if let Some(unwrapped) = unwrap_functional_tail(last, pseudo) {
-        return unwrapped;
+    if unwrap_functional_tail(last, pseudo, spelled_out, stack) {
+        return;
     }
     let has_id = |id: &str| {
         last.match_indices(id).any(|(i, _)| {
@@ -265,17 +317,22 @@ pub(super) fn classify_targets(selector: &str) -> Vec<(Target, Pseudo)> {
         })
     };
 
-    let mut out = Vec::new();
+    let mut push = |target: Target, p: Pseudo| {
+        let hit = (target, p);
+        if !out.contains(&hit) {
+            out.push(hit);
+        }
+    };
     let bare_universal = last == "*" && !s.contains([' ', '>', '+', '~']);
     if matches!(last, ":root" | "html" | "body" | "#wimp" | ":root:root")
         || bare_universal
         || last.starts_with(":root")
         || has_id("#wimp")
     {
-        out.push((Target::Root, pseudo));
+        push(Target::Root, pseudo);
     }
     if last.contains("_maincontainer") || last.contains("maincontainer") {
-        out.push((Target::Container, pseudo));
+        push(Target::Container, pseudo);
     }
     if has_id("#sidebar")
         || last.contains("[id=\"sidebar\"]")
@@ -287,9 +344,9 @@ pub(super) fn classify_targets(selector: &str) -> Vec<(Target, Pseudo)> {
         || last.contains("data-test=\"sidebar\"")
         || last.contains("data-test=\"left-sidebar\"")
     {
-        out.push((Target::Sidebar, pseudo));
+        push(Target::Sidebar, pseudo);
     } else if last.contains("_sidebar_") || last.contains("navigation sidebar") {
-        out.push((Target::SidebarInner, pseudo));
+        push(Target::SidebarInner, pseudo);
     }
     if !last.contains("maincontainer")
         && (has_id("#main")
@@ -301,7 +358,7 @@ pub(super) fn classify_targets(selector: &str) -> Vec<(Target, Pseudo)> {
             || last.contains("data-test=\"main\"]")
             || last == "main")
     {
-        out.push((Target::Main, pseudo));
+        push(Target::Main, pseudo);
     }
     if !last.contains("button")
         && (has_id("#footerplayer")
@@ -310,7 +367,7 @@ pub(super) fn classify_targets(selector: &str) -> Vec<(Target, Pseudo)> {
             || last.contains("_player_")
             || last.contains(".player--"))
     {
-        out.push((Target::Footer, pseudo));
+        push(Target::Footer, pseudo);
     }
     if (last.contains("_bar_5b9ac59")
         || last.contains("[class^=\"_bar_\"]")
@@ -320,7 +377,7 @@ pub(super) fn classify_targets(selector: &str) -> Vec<(Target, Pseudo)> {
         && !last.contains("smallheader")
         && !last.contains("scrollbar")
     {
-        out.push((Target::Titlebar, pseudo));
+        push(Target::Titlebar, pseudo);
     }
     let content_header = s.contains("_contentarea_")
         && (last.contains("[class^=\"_header_\"]")
@@ -332,9 +389,9 @@ pub(super) fn classify_targets(selector: &str) -> Vec<(Target, Pseudo)> {
         || last.contains("data-test=\"top-bar\"")
         || content_header
     {
-        out.push((Target::Topbar, pseudo));
+        push(Target::Topbar, pseudo);
     } else if last.contains("smallheader") && !last.contains("button") {
-        out.push((Target::TopbarFallback, pseudo));
+        push(Target::TopbarFallback, pseudo);
     }
     if !last.contains("button")
         && (has_id("#playqueuesidebar")
@@ -345,7 +402,7 @@ pub(super) fn classify_targets(selector: &str) -> Vec<(Target, Pseudo)> {
             || last.contains("feed-sidebar")
             || last.contains("play-queue"))
     {
-        out.push((Target::Queue, pseudo));
+        push(Target::Queue, pseudo);
     }
     let card_excluded = s.contains("#nowplaying")
         || s.contains("nowplaying")
@@ -363,12 +420,12 @@ pub(super) fn classify_targets(selector: &str) -> Vec<(Target, Pseudo)> {
             || last.contains("[class*=\"card\"")
             || last.contains(".neptune-card"))
     {
-        out.push((Target::Cards, pseudo));
+        push(Target::Cards, pseudo);
     } else if pseudo == Pseudo::Base
         && !card_excluded
         && (last == "img" || last.contains("image-container") || last.contains("_imagecontainer_"))
     {
-        out.push((Target::CardImage, Pseudo::Base));
+        push(Target::CardImage, Pseudo::Base);
     }
     let menu_excluded = last.contains("contextmenubutton")
         || last.contains("button")
@@ -391,16 +448,16 @@ pub(super) fn classify_targets(selector: &str) -> Vec<(Target, Pseudo)> {
             || last.contains("recent-searches-container")
             || matches!(last, ".modal" | ".dialog" | ".popover"))
     {
-        out.push((Target::Menu, pseudo));
+        push(Target::Menu, pseudo);
     }
     if last.contains("_background_42cea4e")
         || last.contains("now-playing-background-container")
         || last.contains("now-playing-background-image")
         || (s.contains("#nowplaying") && last.contains("_background"))
     {
-        out.push((Target::NowPlayingBg, pseudo));
+        push(Target::NowPlayingBg, pseudo);
     } else if has_id("#nowplaying") || last.contains("now-playing-black-bg") {
-        out.push((Target::NowPlaying, pseudo));
+        push(Target::NowPlaying, pseudo);
     }
     if pseudo == Pseudo::Base {
         let is_sec = last.contains("textsecondary")
@@ -410,13 +467,13 @@ pub(super) fn classify_targets(selector: &str) -> Vec<(Target, Pseudo)> {
         if last.contains("textdefault")
             || (last.contains("wave-text-body-medium") && !is_sec && !is_ter)
         {
-            out.push((Target::Text, Pseudo::Base));
+            push(Target::Text, Pseudo::Base);
         }
         if is_sec {
-            out.push((Target::Secondary, Pseudo::Base));
+            push(Target::Secondary, Pseudo::Base);
         }
         if is_ter {
-            out.push((Target::Tertiary, Pseudo::Base));
+            push(Target::Tertiary, Pseudo::Base);
         }
         if last.contains("_indicator_")
             || last.contains("_nativerangecontainer")
@@ -425,24 +482,34 @@ pub(super) fn classify_targets(selector: &str) -> Vec<(Target, Pseudo)> {
             || last.contains("progress-indicator")
             || (last.contains("[class*=\"indicator\"") && !last.contains("loading"))
         {
-            out.push((Target::ProgressFill, Pseudo::Base));
+            push(Target::ProgressFill, Pseudo::Base);
         } else if (last.contains("_marketbutton_") && last.contains("_primary_"))
             || (last.contains("_button_") && last.contains("_primary_"))
         {
-            out.push((Target::PrimaryButton, Pseudo::Base));
+            push(Target::PrimaryButton, Pseudo::Base);
         }
     }
-    out
 }
 
-fn unwrap_functional_tail(last: &str, outer_pseudo: Pseudo) -> Option<Vec<(Target, Pseudo)>> {
-    let idx = last.find(":is(").or_else(|| last.find(":where("))?;
-    let open = last[idx..].find('(')? + idx;
-    let close = css::matching_paren(last, open)?;
+fn unwrap_functional_tail(
+    last: &str,
+    outer_pseudo: Pseudo,
+    spelled_out: &mut usize,
+    stack: &mut Vec<String>,
+) -> bool {
+    let Some(idx) = last.find(":is(").or_else(|| last.find(":where(")) else {
+        return false;
+    };
+    let Some(open) = last[idx..].find('(').map(|o| o + idx) else {
+        return false;
+    };
+    let Some(close) = css::matching_paren(last, open) else {
+        return false;
+    };
     let inner = &last[open + 1..close];
     let prefix = last[..idx].trim();
     let suffix = last[close + 1..].trim();
-    let mut hits = Vec::new();
+    let mut branches = Vec::new();
     for branch in css::split_top_iter(inner, ',') {
         let b = branch.trim();
         if b.is_empty() {
@@ -461,22 +528,23 @@ fn unwrap_functional_tail(last: &str, outer_pseudo: Pseudo) -> Option<Vec<(Targe
             Pseudo::After if !combined.ends_with(":after") => combined.push_str("::after"),
             _ => {}
         }
-        for hit in classify_targets(&combined) {
-            if !hits.contains(&hit) {
-                hits.push(hit);
-            }
+        *spelled_out += combined.len();
+        if *spelled_out > MAX_SPELLED_OUT {
+            break;
         }
+        branches.push(combined);
     }
-    Some(hits)
+    stack.extend(branches.into_iter().rev());
+    true
 }
 
 fn last_compound(selector: &str) -> &str {
-    let mut depth = 0i32;
+    let mut depth = 0usize;
     let mut cut = 0usize;
     for (i, c) in selector.char_indices() {
         match c {
             '[' | '(' => depth += 1,
-            ']' | ')' => depth -= 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
             ' ' | '>' | '+' | '~' if depth == 0 => cut = i + 1,
             _ => {}
         }
@@ -518,119 +586,4 @@ fn is_transient_state_selector(selector: &str) -> bool {
         "panelwrapperactive",
     ];
     STATE_MARKERS.iter().any(|m| selector.contains(m))
-}
-
-/// Returns whether a `@media` prelude branches on `prefers-color-scheme`.
-pub(super) fn media_uses_color_scheme(cond: &str) -> bool {
-    cond.to_ascii_lowercase().contains("prefers-color-scheme")
-}
-
-/// Evaluates a CSS `@media` condition list against the desktop reference
-/// viewport (`1400x900`, `hover: hover`, `pointer: fine`) and `prefers-color-scheme`.
-pub(super) fn media_holds(cond: &str, light: bool) -> bool {
-    let trimmed = cond.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    css::split_top_iter(trimmed, ',').any(|branch| media_branch_holds(branch.trim(), light))
-}
-
-fn media_branch_holds(branch: &str, light: bool) -> bool {
-    let lower = branch.to_ascii_lowercase();
-    let (negated, rest) = if let Some(r) = lower.strip_prefix("not ") {
-        (true, r.trim())
-    } else if let Some(r) = lower.strip_prefix("only ") {
-        (false, r.trim())
-    } else {
-        (false, lower.as_str())
-    };
-    let mut ok = !matches!(
-        rest.split_whitespace().next().unwrap_or(""),
-        "print" | "speech"
-    );
-    let mut cursor = rest;
-    while ok {
-        let Some(open) = cursor.find('(') else {
-            break;
-        };
-        let Some(close) = css::matching_paren(cursor, open) else {
-            break;
-        };
-        let inner = cursor[open + 1..close].trim();
-        cursor = &cursor[close + 1..];
-        if !media_feature_holds(inner, light) {
-            ok = false;
-        }
-    }
-    if negated { !ok } else { ok }
-}
-
-fn media_feature_holds(expr: &str, light: bool) -> bool {
-    let e = expr.trim();
-    if let Some((feat, val)) = e.split_once(':') {
-        let (feat, val) = (feat.trim(), val.trim());
-        return match feat {
-            "prefers-color-scheme" => match val {
-                "light" => light,
-                "dark" => !light,
-                _ => true,
-            },
-            "prefers-reduced-motion" => val != "reduce",
-            "hover" | "any-hover" => val != "none",
-            "pointer" | "any-pointer" => val == "fine",
-            "min-width" => parse_media_px(val).is_none_or(|px| REF_VIEWPORT[0] >= px),
-            "max-width" => parse_media_px(val).is_none_or(|px| REF_VIEWPORT[0] <= px),
-            "min-height" => parse_media_px(val).is_none_or(|px| REF_VIEWPORT[1] >= px),
-            "max-height" => parse_media_px(val).is_none_or(|px| REF_VIEWPORT[1] <= px),
-            "min-aspect-ratio" => {
-                parse_ratio(val).is_none_or(|r| REF_VIEWPORT[0] / REF_VIEWPORT[1] >= r)
-            }
-            "max-aspect-ratio" => {
-                parse_ratio(val).is_none_or(|r| REF_VIEWPORT[0] / REF_VIEWPORT[1] <= r)
-            }
-            _ => true,
-        };
-    }
-    for (op, cmp) in [
-        (">=", 1i8),
-        ("<=", -1i8),
-        (">", 2i8),
-        ("<", -2i8),
-        ("=", 0i8),
-    ] {
-        if let Some((lhs, rhs)) = e.split_once(op) {
-            let dim = match lhs.trim() {
-                "width" => Some(REF_VIEWPORT[0]),
-                "height" => Some(REF_VIEWPORT[1]),
-                _ => None,
-            };
-            if let (Some(actual), Some(target)) = (dim, parse_media_px(rhs.trim())) {
-                return match cmp {
-                    1 => actual >= target,
-                    -1 => actual <= target,
-                    2 => actual > target,
-                    -2 => actual < target,
-                    _ => (actual - target).abs() < 0.5,
-                };
-            }
-        }
-    }
-    true
-}
-
-fn parse_media_px(val: &str) -> Option<f32> {
-    css::length(val.trim(), 16.0, 0.0, REF_VIEWPORT).filter(|n| n.is_finite())
-}
-
-fn parse_ratio(val: &str) -> Option<f32> {
-    if let Some((a, b)) = val.split_once('/') {
-        let num = a.trim().parse::<f32>().ok()?;
-        let den = b.trim().parse::<f32>().ok()?;
-        (num.is_finite() && den.is_finite() && den > 0.0).then_some(num / den)
-    } else {
-        val.trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|n| n.is_finite() && *n > 0.0)
-    }
 }

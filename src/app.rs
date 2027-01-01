@@ -471,6 +471,13 @@ pub struct App {
     applied_native_key: Option<u64>,
     prev_studio_open: bool,
     applied_theme_key: Option<(bool, Option<u64>, Option<u64>, Palette)>,
+    /// The theme's own palette, before the plugins' rules, and the version
+    /// of those rules it was last held against.
+    applied_base_palette: Option<Palette>,
+    applied_rules_version: Option<u64>,
+    /// Which of egui's two styles the colours went into: the system can
+    /// switch it while Theme Studio holds one side of a theme.
+    applied_egui_theme: Option<egui::Theme>,
     applied_overlay_scrollbar: Option<crate::luna::dom::ScrollbarOverlay>,
     applied_scroll_style: Option<egui::style::ScrollStyle>,
     media_controls_dirty: bool,
@@ -655,6 +662,8 @@ pub struct App {
     /// Whether legacy enabled Luna themes were checked for one-time startup
     /// migration into `NativeTheme` for this `App` instance.
     pub(super) legacy_theme_migrated: bool,
+    /// Whether themes an older importer made were looked for at the start.
+    pub(super) older_themes_checked: bool,
     /// Collection > Purchases.
     pub purchases: Loadable<std::sync::Arc<crate::api::tidal::save_later::Purchases>>,
     pub accents: HashMap<String, Color32>,
@@ -870,6 +879,11 @@ pub struct App {
     /// FIFO queue of media ids per playlist awaiting `ApiResponse::PlaylistItemsChanged`
     /// so Luna plugins receive accurate `_SUCCESS`/`_FAIL` and ETag updates.
     pending_luna_playlist_adds: HashMap<String, std::collections::VecDeque<Vec<String>>>,
+    /// Song edits waiting for the one before them, by playlist id; a key is
+    /// there while an edit of that playlist is unanswered. TIDAL takes the
+    /// positions of the list as it is when an edit arrives and runs requests
+    /// in any order, so a playlist has one edit out at a time.
+    held_item_writes: HashMap<String, std::collections::VecDeque<ApiRequest>>,
     /// Pages hydrated from offline download stubs that should refetch once online.
     offline_hydrated: HashSet<Page>,
     /// Subset of `offline_hydrated` currently awaiting a refetch response.
@@ -1345,6 +1359,9 @@ impl App {
             applied_native_key: None,
             prev_studio_open: false,
             applied_theme_key: None,
+            applied_base_palette: None,
+            applied_rules_version: None,
+            applied_egui_theme: None,
             applied_overlay_scrollbar: None,
             applied_scroll_style: None,
             media_controls_dirty: true,
@@ -1455,6 +1472,7 @@ impl App {
             native_themes,
             theme_studio: Default::default(),
             legacy_theme_migrated: false,
+            older_themes_checked: false,
             purchases: Loadable::NotLoaded,
             accents: HashMap::new(),
             accent_pending: HashSet::new(),
@@ -1572,6 +1590,7 @@ impl App {
             pending_plugin_links: Vec::new(),
             pending_plugin_install_confirm: None,
             pending_luna_playlist_adds: HashMap::new(),
+            held_item_writes: HashMap::new(),
             offline_hydrated: HashSet::new(),
             offline_refetching: HashSet::new(),
             copied_songs: Vec::new(),
@@ -1738,6 +1757,8 @@ impl App {
         // Drop them; they are blurred again off the interface thread.
         self.lyrics_backdrop = Default::default();
         self.softened_covers = Default::default();
+        // The theme's gradients, dot tiles and wallpapers, for the same reason.
+        crate::native_theme::paint::invalidate_caches();
         let ctx_id = crate::video_cover::context_id(ctx);
         if let Some(previous) = self.attached_ctx_id.replace(ctx_id)
             && previous != ctx_id
@@ -3894,6 +3915,8 @@ impl App {
                 self.history_prev = None;
                 self.history_ignore = None;
                 self.history_since = None;
+                self.manual_queue.clear();
+                self.pending_queue_adds.clear();
                 self.session_dirty = true;
                 self.reset_data();
                 self.activity.reset();
@@ -4018,7 +4041,9 @@ impl App {
                     self.load_top_songs(true);
                 }
             }
-            Page::Search | Page::Downloaded | Page::Shelf(_) => {}
+            Page::Search | Page::Downloaded => {}
+            // Opened without a connection, it was never asked for.
+            Page::Shelf(path) => self.ensure_loaded(Page::Shelf(path)),
             Page::Profile(id) => {
                 if self.network_reachable {
                     let page = self.profiles.entry(id.clone()).or_default();
@@ -4137,13 +4162,14 @@ impl App {
                         page.artist.needs_load() || albums_need || page.related.needs_load()
                     }
                 };
-                if incomplete {
-                    if let Some(page) = self.artist_pages.get_mut(&id) {
-                        let filter = page.filter;
-                        if let Some(list) = page.albums.get_mut(filter.groups()) {
-                            list.error = None;
-                        }
+                // A shelf that failed asks again once its end is on screen.
+                if let Some(page) = self.artist_pages.get_mut(&id) {
+                    for list in page.albums.values_mut() {
+                        list.error = None;
                     }
+                    page.videos.error = None;
+                }
+                if incomplete {
                     self.ensure_loaded(Page::Artist(id));
                 }
             }
@@ -4208,6 +4234,11 @@ impl App {
         self.last_album_queue = None;
         self.highlight_track = None;
         // Pages still on their way belong to the signed-out account's load.
+        // The plays TIDAL knows of are the account's too, and a read still on
+        // its way is dropped with its session, so it must not count as loading.
+        self.recents.reset();
+        self.recents_generation = self.recents_generation.wrapping_add(1);
+        self.rebuild_recents();
         self.library = Library {
             playlists_generation: self.library.playlists_generation,
             folder_reads: self.library.folder_reads,
@@ -4215,6 +4246,11 @@ impl App {
             ..Library::default()
         };
         self.held_folder_writes.clear();
+        // Their answers will not come, and the held edits are not sent.
+        self.held_item_writes.clear();
+        self.pending_luna_playlist_adds.clear();
+        self.playlist_writes = 0;
+        self.playlist_busy = false;
         self.liked_songs = crate::liked::LikedSongs::default();
         self.liked_recheck_at = None;
         // Answers still on their way belong to the signed-out account's
@@ -4231,6 +4267,8 @@ impl App {
         self.offline_hydrated.clear();
         self.offline_refetching.clear();
         self.luna_sync_cache.snapshot_sig = None;
+        self.plugins.host.clear_track_lists();
+        self.plugins.seen.page_list = None;
         self.artist_top_pages.clear();
         self.radio_pages.clear();
         self.profiles.clear();
@@ -5497,11 +5535,12 @@ impl App {
     }
 
     fn save_settings(&mut self) {
-        if self.settings.proxy_password_legacy {
+        if self.settings.proxy_password_legacy || self.settings.unreadable_on_load {
             self.settings_dirty = false;
             self.last_settings_save = Instant::now();
             // Do not erase the sole surviving legacy password when the native
-            // store is locked. Its successful callback owns retrying this save.
+            // store is locked, nor overwrite a settings file that could not be
+            // read on launch due to a transient OS/permission error.
             return;
         }
         self.settings_dirty = false;
@@ -5571,27 +5610,48 @@ impl App {
         let overlay = crate::ui::plugin_dom::overlay();
         let overlay_root_ver = overlay.as_deref().map(|o| o.root_theme_version);
         let overlay_scrollbar = overlay.as_deref().and_then(|o| o.scrollbar.as_ref());
+        let rules_version = overlay.as_deref().map(|o| o.theme_version);
         let native_key = self.native_theme_key(dark);
+        let restyle = self.applied_egui_theme != Some(ctx.theme());
         if self.applied_dark == Some(dark)
+            && !restyle
             && self.applied_theme_key == Some((dark, overlay_root_ver, native_key, self.palette))
             && self.applied_overlay_scrollbar.as_ref() == overlay_scrollbar
             && self.prev_studio_open == studio_open
         {
-            return;
+            // A rule for a box alone can change the palette without
+            // changing the page's variables.
+            if self.applied_rules_version == rules_version {
+                return;
+            }
+            if self
+                .applied_base_palette
+                .is_some_and(|base| crate::ui::plugin_dom::themed_palette(base) == self.palette)
+            {
+                self.applied_rules_version = rules_version;
+                return;
+            }
         }
         let just_closed_studio = self.prev_studio_open && !studio_open;
-        let resolved = if studio_open {
-            let rev = self.theme_studio.preview_revision() | (1u64 << 63);
+        // The two sides of an adaptive theme can both come out dark (or both
+        // light), so the side is part of the revision: the painters' copy
+        // must change with it.
+        let side = u64::from(dark);
+        let resolved = if self.theme_studio.preview_theme().is_some() {
+            let rev = (self.theme_studio.preview_revision() << 1 | side) | (1u64 << 63);
             self.theme_studio
                 .preview_theme()
                 .and_then(|t| crate::native_theme::resolve(t, dark, rev))
         } else {
-            let rev = self.native_themes.revision();
+            let rev = self.native_themes.revision() << 1 | side;
             self.settings
                 .native_theme
                 .as_deref()
                 .and_then(|id| self.native_themes.find(id))
-                .and_then(|t| crate::native_theme::resolve(t, dark, rev))
+                .and_then(|t| {
+                    let page = crate::ui::plugin_dom::window_over_native;
+                    crate::native_theme::resolve::resolve_on_page(t, dark, rev, page)
+                })
         }
         .map(std::sync::Arc::new);
 
@@ -5634,12 +5694,18 @@ impl App {
         // Non-theme Luna plugins may still tint the palette; `native_theme::is_active()`
         // already reflects the target state so legacy CSS themes never leak over native themes.
         let palette = crate::ui::plugin_dom::themed_palette(base_palette);
+        crate::native_theme::set_page_palette(palette);
         let mut theme_reapplied = false;
-        if self.applied_dark != Some(dark) || self.palette != palette || mono != prev_mono {
+        if restyle
+            || self.applied_dark != Some(dark)
+            || self.palette != palette
+            || mono != prev_mono
+        {
             self.palette = palette;
             theme::apply(ctx, &self.palette);
             crate::motion::apply(ctx, self.motion.reduced());
             self.applied_dark = Some(dark);
+            self.applied_egui_theme = Some(ctx.theme());
             self.accents.clear();
             self.accent_pending.clear();
             theme_reapplied = true;
@@ -5659,6 +5725,8 @@ impl App {
         self.applied_native_key = native_key;
         self.prev_studio_open = studio_open;
         self.applied_overlay_scrollbar = overlay_scrollbar.cloned();
+        self.applied_base_palette = Some(base_palette);
+        self.applied_rules_version = rules_version;
         self.applied_theme_key = Some((dark, overlay_root_ver, native_key, self.palette));
     }
 
@@ -5666,22 +5734,37 @@ impl App {
         let (imp, exp) = self.native_themes.poll_dialogs();
         if let Some(res) = imp {
             match res {
-                Ok(Some(theme)) => {
-                    let name = theme.name.clone();
-                    match self.native_themes.save(theme) {
-                        Ok(saved_id) => {
-                            self.settings.native_theme = Some(saved_id);
-                            self.mark_settings_dirty();
-                            self.applied_theme_key = None;
-                            self.apply_theme(ctx);
-                            self.toast(format!("Imported theme {name}"));
-                        }
-                        Err(err) => self.toast_error(err),
+                Ok(Some(theme)) => match self.native_themes.add_imported(theme) {
+                    Ok(saved_id) => {
+                        let name = self
+                            .native_themes
+                            .find(&saved_id)
+                            .map(|t| t.name.clone())
+                            .unwrap_or_default();
+                        self.settings.native_theme = Some(saved_id);
+                        self.mark_settings_dirty();
+                        self.follow_native_theme();
+                        self.applied_theme_key = None;
+                        self.apply_theme(ctx);
+                        self.toast(format!("Imported theme {name}"));
                     }
-                }
+                    Err(err) => self.toast_error(err),
+                },
                 Ok(None) => {}
                 Err(err) => self.toast_error(err),
             }
+        }
+        let recompiled = self.native_themes.poll_recompiled();
+        if !recompiled.is_empty() {
+            let editing = self.theme_studio.editing_id().map(str::to_string);
+            if !self.theme_studio.is_dirty()
+                && let Some(id) = editing.filter(|id| recompiled.contains(id))
+                && let Some(theme) = self.native_themes.find(&id).cloned()
+            {
+                self.theme_studio.switch_to(theme);
+            }
+            self.applied_theme_key = None;
+            self.apply_theme(ctx);
         }
         if let Some(res) = exp {
             match res {
@@ -5692,6 +5775,36 @@ impl App {
                 Ok(None) => {}
                 Err(err) => self.toast_error(err),
             }
+        }
+    }
+
+    /// A theme was picked or imported while Theme Studio may be open: a draft
+    /// without edits moves on to it, one with edits asks first.
+    fn follow_native_theme(&mut self) {
+        if !self.theme_studio.is_open() {
+            return;
+        }
+        let dirty = self.theme_studio.is_dirty();
+        let Some(id) = self.settings.native_theme.clone() else {
+            if !dirty {
+                self.theme_studio.close();
+            } else if !self
+                .theme_studio
+                .is_editing(crate::native_theme::presets::DEFAULT_ID)
+            {
+                self.theme_studio.ask_after_another_pick();
+            }
+            return;
+        };
+        let Some(theme) = self.native_themes.find(&id) else {
+            return;
+        };
+        let editing = self.theme_studio.is_editing(&id);
+        if !dirty && (!editing || self.theme_studio.is_behind(theme)) {
+            let theme = theme.clone();
+            self.theme_studio.switch_to(theme);
+        } else if !editing {
+            self.theme_studio.ask_after_another_pick();
         }
     }
 
@@ -6136,6 +6249,78 @@ impl App {
     fn playlist_write_answered(&mut self) {
         self.playlist_writes = self.playlist_writes.saturating_sub(1);
         self.playlist_busy = self.playlist_writes > 0;
+    }
+
+    /// Sends a song edit of a playlist, or holds it behind the one of that
+    /// playlist still unanswered.
+    fn send_item_write(&mut self, playlist_id: &str, request: ApiRequest) {
+        match self.held_item_writes.get_mut(playlist_id) {
+            Some(held) => held.push_back(request),
+            None => {
+                self.held_item_writes
+                    .insert(playlist_id.to_string(), Default::default());
+                self.backend.api(request);
+            }
+        }
+    }
+
+    /// The song edit that was out has been answered: the next one goes. After
+    /// a failure the held edits that name positions are dropped, since they
+    /// counted on a change that did not happen.
+    fn item_write_answered(&mut self, playlist_id: &str, error: Option<&str>) {
+        let Some(mut held) = self.held_item_writes.remove(playlist_id) else {
+            return;
+        };
+        if let Some(error) = error {
+            let (dropped, kept): (Vec<_>, Vec<_>) = held.into_iter().partition(|request| {
+                matches!(
+                    request,
+                    ApiRequest::RemovePlaylistIndices { .. }
+                        | ApiRequest::ReorderPlaylist { .. }
+                        | ApiRequest::AddToPlaylist {
+                            position: Some(_),
+                            ..
+                        }
+                )
+            });
+            held = kept.into();
+            for request in dropped {
+                self.playlist_write_answered();
+                if let Some(page) = self.playlist_pages.get_mut(playlist_id) {
+                    page.pending_writes = page.pending_writes.saturating_sub(1);
+                }
+                let added = match request {
+                    ApiRequest::AddToPlaylist { uris, .. } => {
+                        self.take_pending_luna_playlist_add(playlist_id, &uris)
+                    }
+                    _ => None,
+                };
+                self.notify_luna_playlist_items_changed(playlist_id, added, Err(error));
+            }
+        }
+        if let Some(next) = held.pop_front() {
+            self.held_item_writes.insert(playlist_id.to_string(), held);
+            self.backend.api(next);
+        }
+    }
+
+    /// Takes back what was recorded for an add that is never sent.
+    fn take_pending_luna_playlist_add(
+        &mut self,
+        playlist_id: &str,
+        uris: &[String],
+    ) -> Option<Vec<String>> {
+        let ids: Vec<String> = uris
+            .iter()
+            .filter_map(|uri| util::uri_id(uri).map(str::to_string))
+            .collect();
+        let queue = self.pending_luna_playlist_adds.get_mut(playlist_id)?;
+        let at = queue.iter().rposition(|held| *held == ids);
+        let taken = at.and_then(|at| queue.remove(at));
+        if queue.is_empty() {
+            self.pending_luna_playlist_adds.remove(playlist_id);
+        }
+        taken
     }
 
     fn read_folders(&mut self) {
@@ -7195,7 +7380,7 @@ impl App {
             let Some(list) = page.albums.get_mut(&groups) else {
                 continue;
             };
-            if list.loading {
+            if list.loading || list.error.is_some() {
                 continue;
             }
             if let Some(offset) = list.next_offset.filter(|_| list.can_load_more()) {
@@ -7323,11 +7508,48 @@ impl App {
         self.load_recents(true);
     }
 
+    /// Whether the page's list failed and waits to be asked again on purpose
+    /// (Retry, a returning network): the lists ask for more whenever their
+    /// end is on screen, and would ask TIDAL again on every pass.
+    fn list_failed(&self, page: &Page) -> bool {
+        match page {
+            // A refresh reads from the top again, whatever failed before it.
+            Page::LikedSongs => {
+                self.library.liked.error.is_some() && !self.liked_songs.refreshing()
+            }
+            Page::Albums => self.library.albums.error.is_some(),
+            Page::Artists => self.library.artists.error.is_some(),
+            Page::Mixes => self.library.mixes.error.is_some(),
+            Page::Videos => self.library.videos.error.is_some(),
+            Page::Album(id) => self
+                .album_pages
+                .get(id)
+                .is_some_and(|page| page.tracks.error.is_some()),
+            Page::Mix(id) => self
+                .mix_pages
+                .get(id)
+                .is_some_and(|page| page.tracks.error.is_some()),
+            Page::ArtistTopTracks(id) => self
+                .artist_top_pages
+                .get(id)
+                .is_some_and(|page| page.tracks.error.is_some()),
+            Page::ArtistSection(id, ArtistSection::Videos) => self
+                .artist_pages
+                .get(id)
+                .is_some_and(|page| page.videos.error.is_some()),
+            // The other shelves each ask on their own, below.
+            _ => false,
+        }
+    }
+
     pub fn load_more(&mut self, page: Page) {
         if !self.network_reachable {
             if matches!(page, Page::LikedSongs) && !self.liked_songs.cache_checked {
                 self.ensure_liked_songs();
             }
+            return;
+        }
+        if self.list_failed(&page) {
             return;
         }
         match page {
@@ -9380,19 +9602,30 @@ impl App {
                         if added > 0 {
                             self.note_recent_playlist(&playlist.id);
                         }
-                        if let Some(Dialog::CreatePlaylist { add_uris, .. }) = self.dialog.take()
-                            && !add_uris.is_empty()
-                        {
+                        let add_uris = match self.dialog.take() {
+                            Some(Dialog::CreatePlaylist { add_uris, .. }) => add_uris,
+                            _ => Vec::new(),
+                        };
+                        self.open(Page::Playlist(playlist.id.clone()));
+                        if !add_uris.is_empty() {
+                            self.playlist_pages.entry(playlist.id.clone()).or_default();
+                            self.prepare_playlist_mutation(&playlist.id);
+                            if let Some(page) = self.playlist_pages.get_mut(&playlist.id) {
+                                page.refresh_after_write = true;
+                                page.items.loading = true;
+                            }
                             self.record_pending_luna_playlist_add(&playlist.id, &add_uris);
                             self.playlist_write_sent();
-                            self.backend.api(ApiRequest::AddToPlaylist {
-                                playlist_id: playlist.id.clone(),
-                                playlist_name: playlist.name.clone(),
-                                uris: add_uris,
-                                position: None,
-                            });
+                            self.send_item_write(
+                                &playlist.id,
+                                ApiRequest::AddToPlaylist {
+                                    playlist_id: playlist.id.clone(),
+                                    playlist_name: playlist.name.clone(),
+                                    uris: add_uris,
+                                    position: None,
+                                },
+                            );
                         }
-                        self.open(Page::Playlist(playlist.id));
                     }
                     Err(error) => self.confirm_failed(
                         "playlist-create",
@@ -9641,6 +9874,7 @@ impl App {
                         }
                         self.checkpoint_playlist_cache(&id);
                         self.store_library_cache();
+                        self.item_write_answered(&id, None);
                         // Reconcile metadata in the background. The mutation
                         // response and local rows are enough to keep the page;
                         // no item page is discarded or downloaded again.
@@ -9657,15 +9891,32 @@ impl App {
                             gettext(self.locale, "Playlist change failed: {error}")
                                 .replace("{error}", &error_text),
                         );
-                        if let Some(page) = self.playlist_pages.get_mut(&id) {
-                            page.clear_optimistic();
-                        }
-                        self.load_playlist_items_at(&id, 0);
-                        if let Some(page) = self.playlist_pages.get(&id) {
-                            self.backend.api(ApiRequest::Playlist {
-                                id,
-                                generation: page.generation,
-                            });
+                        self.item_write_answered(&id, Some(&error_text));
+                        let still_writing = if let Some(page) = self.playlist_pages.get_mut(&id) {
+                            if page.pending_writes > 0 {
+                                // Another queued non-positional edit is now in
+                                // flight: keep optimistic rows gated and
+                                // refresh once the remaining writes settle.
+                                page.refresh_after_write = true;
+                                page.snapshot_rechecks = 0;
+                                page.items.loading = true;
+                                page.items.error = None;
+                                true
+                            } else {
+                                page.clear_optimistic();
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !still_writing {
+                            self.load_playlist_items_at(&id, 0);
+                            if let Some(page) = self.playlist_pages.get(&id) {
+                                self.backend.api(ApiRequest::Playlist {
+                                    id,
+                                    generation: page.generation,
+                                });
+                            }
                         }
                     }
                 }
@@ -11827,6 +12078,7 @@ impl App {
                 || page.items.base_offset != 0
                 || page.items_generation != page.generation
                 || page.pending_writes > 0
+                || page.refresh_after_write
                 || page.cache_write_pending.is_some()
             {
                 return None;
@@ -12904,12 +13156,15 @@ impl App {
 
         let uris: Vec<String> = items.iter().map(|item| item.uri().to_string()).collect();
         self.record_pending_luna_playlist_add(&playlist_id, &uris);
-        self.backend.api(ApiRequest::AddToPlaylist {
-            playlist_id,
-            playlist_name,
-            uris,
-            position,
-        });
+        self.send_item_write(
+            &playlist_id.clone(),
+            ApiRequest::AddToPlaylist {
+                playlist_id,
+                playlist_name,
+                uris,
+                position,
+            },
+        );
     }
 
     fn record_pending_luna_playlist_add(&mut self, playlist_id: &str, uris: &[String]) {
@@ -13865,11 +14120,14 @@ impl App {
                     }
                 }
                 self.playlist_write_sent();
-                self.backend.api(ApiRequest::RemoveFromPlaylist {
-                    playlist_id,
-                    uris,
-                    snapshot_id,
-                });
+                self.send_item_write(
+                    &playlist_id.clone(),
+                    ApiRequest::RemoveFromPlaylist {
+                        playlist_id,
+                        uris,
+                        snapshot_id,
+                    },
+                );
             }
             Action::RemovePlaylistIndices {
                 playlist_id,
@@ -13991,11 +14249,14 @@ impl App {
                     }
                 }
                 self.playlist_write_sent();
-                self.backend.api(ApiRequest::RemovePlaylistIndices {
-                    playlist_id,
-                    indices: valid_indices,
-                    snapshot_id,
-                });
+                self.send_item_write(
+                    &playlist_id.clone(),
+                    ApiRequest::RemovePlaylistIndices {
+                        playlist_id,
+                        indices: valid_indices,
+                        snapshot_id,
+                    },
+                );
             }
             Action::MoveInPlaylist {
                 playlist_id,
@@ -14016,12 +14277,15 @@ impl App {
                     }
                 }
                 self.playlist_write_sent();
-                self.backend.api(ApiRequest::ReorderPlaylist {
-                    playlist_id,
-                    range_start: from,
-                    insert_before: to,
-                    snapshot_id,
-                });
+                self.send_item_write(
+                    &playlist_id.clone(),
+                    ApiRequest::ReorderPlaylist {
+                        playlist_id,
+                        range_start: from,
+                        insert_before: to,
+                        snapshot_id,
+                    },
+                );
             }
             Action::ShowDialog(dialog) => self.dialog = Some(dialog),
             Action::CloseDialog => self.dialog = None,
@@ -14308,7 +14572,6 @@ impl App {
                 if let Some(luna) = self.plugins.luna.as_ref() {
                     luna.click_context_menu(id);
                 }
-                self.luna_menu = None;
             }
             Action::CopySongs(items) => {
                 let links: Vec<String> = items
@@ -14863,25 +15126,51 @@ impl App {
                     !s.trim().is_empty() && s != crate::native_theme::presets::DEFAULT_ID
                 });
                 self.settings.native_theme = normalized;
-                if self.settings.native_theme.is_none() && !self.theme_studio.is_dirty() {
-                    self.theme_studio.close();
-                }
+                self.follow_native_theme();
                 self.mark_settings_dirty();
                 self.applied_theme_key = None;
                 self.apply_theme(ctx);
                 ctx.request_repaint();
             }
-            Action::SaveNativeTheme(theme) => match self.native_themes.save(*theme) {
-                Ok(saved_id) => {
-                    self.settings.native_theme = Some(saved_id);
-                    self.mark_settings_dirty();
-                    self.applied_theme_key = None;
-                    self.apply_theme(ctx);
-                    self.toast("Theme saved");
-                    ctx.request_repaint();
+            Action::SaveNativeTheme(mut theme) => {
+                // Edits to an imported theme must outlive a newer importer.
+                if theme.id.starts_with("luna:")
+                    && self
+                        .native_themes
+                        .find(&theme.id)
+                        .is_some_and(|old| *old != *theme)
+                {
+                    theme.hand_edited = true;
                 }
-                Err(err) => self.toast_error(err),
-            },
+                match self.native_themes.save(*theme) {
+                    Ok(saved_id) => {
+                        let saved = self
+                            .native_themes
+                            .find(&saved_id)
+                            .cloned()
+                            .map(|stored| self.theme_studio.saved(&stored))
+                            .unwrap_or_default();
+                        if !saved.keep_selection {
+                            self.settings.native_theme = Some(saved_id.clone());
+                            self.mark_settings_dirty();
+                        }
+                        self.applied_theme_key = None;
+                        self.apply_theme(ctx);
+                        if saved.new_copy {
+                            self.toast("Saved as new theme");
+                        }
+                        self.toast("Theme saved");
+                        if saved.export {
+                            self.apply(Action::ExportNativeTheme(saved_id), ctx);
+                        }
+                        ctx.request_repaint();
+                    }
+                    Err(err) => {
+                        self.theme_studio.save_failed();
+                        self.toast_error(err);
+                    }
+                }
+            }
             Action::DeleteNativeTheme(id) => match self.native_themes.delete(&id) {
                 Ok(true) => {
                     if self.settings.native_theme.as_deref() == Some(id.as_str()) {
@@ -14905,8 +15194,7 @@ impl App {
                 let resolved_id = id.or_else(|| {
                     luna_url
                         .as_deref()
-                        .and_then(|u| self.native_themes.find_by_source_url(u))
-                        .filter(|t| t.id.starts_with("luna:"))
+                        .and_then(|u| self.native_themes.imported_by_source_url(u))
                         .map(|t| t.id.clone())
                 });
                 if let Some(tid) = resolved_id {
@@ -14922,7 +15210,10 @@ impl App {
                             }
                         }
                         Ok(false) => {}
-                        Err(err) => self.toast_error(err),
+                        Err(err) => {
+                            self.toast_error(err);
+                            return;
+                        }
                     }
                 }
                 if let Some(url) = luna_url
@@ -14945,23 +15236,60 @@ impl App {
                 source_url,
                 css,
                 activate,
-            } => match self
-                .native_themes
-                .import_css(id, name, author, source_url, &css)
-            {
-                Ok((saved, report)) => {
-                    if activate {
-                        self.settings.native_theme = Some(saved.id.clone());
-                        self.mark_settings_dirty();
-                        self.applied_theme_key = None;
-                        self.apply_theme(ctx);
-                        let _ = report;
-                        self.toast(format!("Imported {}", saved.name));
-                    }
+            } => {
+                // Reject stylesheets that contain no active CSS rules (e.g.
+                // HTTP 200 HTML error pages or empty bodies on reload) before
+                // `import_css` can overwrite an existing working theme.
+                let (_, check_report) = crate::native_theme::importer::import_css(
+                    String::new(),
+                    name.clone(),
+                    author.clone(),
+                    source_url.clone(),
+                    &css,
+                );
+                if check_report
+                    .warnings
+                    .iter()
+                    .any(|w| w == crate::native_theme::importer::NO_RULES)
+                {
+                    let display = if name.trim().is_empty() {
+                        "theme"
+                    } else {
+                        name.trim()
+                    };
+                    self.toast_error(format!(
+                        "Could not import {display}: {}",
+                        crate::native_theme::importer::NO_RULES
+                    ));
                     ctx.request_repaint();
+                    return;
                 }
-                Err(err) => self.toast_error(err),
-            },
+                match self
+                    .native_themes
+                    .import_css(id, name, author, source_url, &css)
+                {
+                    Ok((saved, _report)) => {
+                        if activate {
+                            self.settings.native_theme = Some(saved.id.clone());
+                            self.mark_settings_dirty();
+                            self.follow_native_theme();
+                            self.applied_theme_key = None;
+                            self.apply_theme(ctx);
+                        } else if self.theme_studio.is_open()
+                            && !self.theme_studio.is_dirty()
+                            && self.theme_studio.is_editing(&saved.id)
+                            && self.theme_studio.is_behind(&saved)
+                        {
+                            self.theme_studio.switch_to(saved.clone());
+                            self.applied_theme_key = None;
+                            self.apply_theme(ctx);
+                        }
+                        self.toast(format!("Imported {}", saved.name));
+                        ctx.request_repaint();
+                    }
+                    Err(err) => self.toast_error(err),
+                }
+            }
             Action::ImportNativeThemeFile => {
                 self.native_themes.start_import_file_dialog(ctx.clone());
             }
@@ -14986,7 +15314,13 @@ impl App {
                         .cloned()
                         .unwrap_or_default()
                     });
-                self.theme_studio.open(target);
+                if !self.theme_studio.is_dirty() {
+                    self.theme_studio.open(target);
+                } else if self.theme_studio.is_editing(&target.id) {
+                    self.theme_studio.resume_preview();
+                } else {
+                    self.theme_studio.ask_before_leaving();
+                }
                 self.applied_theme_key = None;
                 ctx.request_repaint();
             }
@@ -16781,6 +17115,7 @@ impl App {
         );
         crate::ui::plugin_dom::set_locale(self.locale);
         self.apply_theme(ctx);
+        crate::ui::plugin_dom::fonts_tick(ctx);
         let autoscroll_on = crate::autoscroll::enabled(self.settings.middle_click_autoscroll);
         self.autoscroll.begin(ctx, autoscroll_on);
         if self.autoscroll.active() {
@@ -17807,6 +18142,30 @@ mod tests {
             egui::ViewportCommand::MinInnerSize(size)
                 if size.x == crate::window::MAIN_MIN_SIZE[0]
         )));
+
+        // Customize docks beside the page as well.
+        let theme = crate::native_theme::presets::by_id("builtin:nord").unwrap();
+        app.theme_studio.open(theme.clone());
+        let mut commands = Vec::new();
+        for _ in 0..3 {
+            commands.extend(draw(&ctx, &mut app, 1000.0));
+        }
+        let customize = crate::ui::theme_studio::PANEL_WIDTH;
+        let sidebar = panel(&ctx, "sidebar");
+        assert!(
+            sidebar + customize + least <= 1000.5,
+            "the page keeps {} of the {least} points its bar needs",
+            1000.0 - sidebar - customize
+        );
+        let min = (210.0 + customize + least).round();
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                egui::ViewportCommand::MinInnerSize(size) if size.x == min
+            )),
+            "the window's minimum makes room for Customize: {commands:?}"
+        );
+        crate::native_theme::clear();
     }
 
     /// SmallWindow (a plugin) takes the window's minimum size away: the
@@ -18615,6 +18974,26 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// Songs queued by hand belong to the account that queued them: after a
+    /// sign-out they are neither shown nor written for the next one.
+    #[test]
+    fn signing_out_forgets_the_songs_queued_by_hand() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.manual_queue.push("tidal:track:2".into());
+        app.handle_auth(AuthStatus::SignedOut);
+        assert!(app.manual_queue.is_empty(), "{:?}", app.manual_queue);
+        app.offline = false;
+        app.save_state();
+        let saved = SessionState::load(&app.dirs.session_file());
+        assert!(
+            saved.last_added_queue.is_empty(),
+            "{:?}",
+            saved.last_added_queue
+        );
+        app.backend.shutdown();
+    }
+
     #[test]
     fn playlist_availability_prefers_fresh_answers_to_late_disk_caches() {
         for fresh in [true, false] {
@@ -18937,6 +19316,49 @@ mod tests {
             .clear();
         assert_eq!(app.softened_covers.held(), 0);
         assert!(!app.lyrics_backdrop.has_texture());
+    }
+
+    /// The theme's canvas is a texture of the window's egui: a new window
+    /// must upload it again rather than draw the old one's handle.
+    #[test]
+    fn a_new_window_uploads_the_theme_canvas_again() {
+        let mut app = headless_app();
+        let variant = crate::native_theme::ThemeVariant {
+            background: crate::native_theme::BackgroundSpec::LinearGradient {
+                angle_deg: 180.0,
+                stops: vec![
+                    (0.0, egui::Color32::from_rgb(10, 12, 24)),
+                    (1.0, egui::Color32::from_rgb(40, 24, 60)),
+                ],
+                oklab: false,
+            },
+            ..Default::default()
+        };
+        let theme = crate::native_theme::resolve_variant("test:window".into(), &variant, true, 1);
+        let mut uploads = || {
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                crate::native_theme::paint::paint_canvas(ui, ui.max_rect(), &theme, None);
+            });
+            let manager = ctx.tex_manager();
+            let count = output
+                .textures_delta
+                .set
+                .keys()
+                .filter(|id| {
+                    manager
+                        .read()
+                        .meta(**id)
+                        .is_some_and(|meta| meta.name.starts_with("native-theme-canvas-"))
+                })
+                .count();
+            output.textures_delta.clear();
+            count
+        };
+        assert_eq!(uploads(), 1);
+        assert_eq!(uploads(), 1, "the second window has no texture of its own");
+        crate::native_theme::paint::invalidate_caches();
     }
 
     #[test]
@@ -24727,6 +25149,109 @@ mod tests {
         app
     }
 
+    fn preview_of(app: &App) -> crate::native_theme::NativeTheme {
+        app.theme_studio.preview_theme().expect("open").clone()
+    }
+
+    /// Customize pressed again, or another theme's edit button, must not
+    /// throw away what has not been saved.
+    #[test]
+    fn opening_theme_studio_again_keeps_unsaved_edits() {
+        let mut app = test_app("studio-reopen");
+        let ctx = egui::Context::default();
+        app.apply(Action::OpenThemeStudio(None), &ctx);
+        app.theme_studio.edit_for_test(|d| d.name = "Edited".into());
+
+        app.apply(Action::OpenThemeStudio(None), &ctx);
+        assert_eq!(preview_of(&app).name, "Edited");
+        assert!(app.theme_studio.is_dirty());
+        assert!(!app.theme_studio.asks_to_leave());
+
+        app.apply(Action::OpenThemeStudio(Some("builtin:nord".into())), &ctx);
+        assert_eq!(preview_of(&app).name, "Edited");
+        assert!(app.theme_studio.asks_to_leave());
+        crate::native_theme::clear();
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_clean_theme_studio_follows_the_theme_that_gets_selected() {
+        let mut app = test_app("studio-follow");
+        let ctx = egui::Context::default();
+        let dark_of = |id: &str| {
+            crate::native_theme::presets::by_id(id)
+                .expect(id)
+                .dark
+                .clone()
+        };
+        app.apply(
+            Action::OpenThemeStudio(Some("builtin:dracula".into())),
+            &ctx,
+        );
+
+        app.apply(Action::SetNativeTheme(Some("builtin:nord".into())), &ctx);
+        assert_eq!(preview_of(&app).dark, dark_of("builtin:nord"));
+
+        app.apply(
+            Action::ImportCssTheme {
+                id: None,
+                name: "From Css".into(),
+                author: None,
+                source_url: None,
+                css: ":root { --wave-color-solid-accent-fill: #c02030; }".into(),
+                activate: true,
+            },
+            &ctx,
+        );
+        assert_eq!(preview_of(&app).name, "From Css");
+
+        app.native_themes
+            .queue_import_for_test(crate::native_theme::NativeTheme {
+                id: "user:from-file".into(),
+                name: "From File".into(),
+                ..Default::default()
+            });
+        app.apply_actions(&ctx);
+        assert_eq!(preview_of(&app).name, "From File");
+
+        // With edits, the draft stays and the unsaved bar comes up.
+        app.theme_studio.edit_for_test(|d| d.name = "Edited".into());
+        app.apply(Action::SetNativeTheme(Some("builtin:nord".into())), &ctx);
+        assert_eq!(preview_of(&app).name, "Edited");
+        assert!(app.theme_studio.asks_to_leave());
+        crate::native_theme::clear();
+        app.backend.shutdown();
+    }
+
+    /// A "Save as new" copy keeps the address of the theme it came from, and
+    /// its name may sort before it.
+    #[test]
+    fn uninstalling_a_theme_removes_it_and_not_a_copy_of_it() {
+        let mut app = test_app("theme-uninstall-copy");
+        let ctx = egui::Context::default();
+        let url = "https://example.com/ocean.css";
+        for (id, name) in [("luna:ocean", "Ocean"), ("user:a-copy", "A Copy")] {
+            app.native_themes
+                .save(crate::native_theme::NativeTheme {
+                    id: id.into(),
+                    name: name.into(),
+                    source_url: Some(url.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        app.apply(
+            Action::ConfirmDeleteTheme {
+                id: None,
+                luna_url: Some(url.into()),
+            },
+            &ctx,
+        );
+        assert!(app.native_themes.find("luna:ocean").is_none());
+        assert!(app.native_themes.find("user:a-copy").is_some());
+        app.backend.shutdown();
+    }
+
     /// Demo mode is offline, but it reads cover art and its colours like
     /// the real app: the page header and the player bar take their tint.
     #[test]
@@ -25024,6 +25549,351 @@ mod tests {
         assert_eq!(app.headless_frame(&ctx), Headless::Quit);
     }
 
+    #[test]
+    fn a_system_theme_flip_keeps_the_theme_studio_colours() {
+        let ctx = egui::Context::default();
+        let mut app = test_app("theme-studio-flip");
+        let frame = |app: &mut App, system: egui::Theme| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    system_theme: Some(system),
+                    ..Default::default()
+                },
+                |ui| app.apply_theme(ui.ctx()),
+            );
+            output.textures_delta.clear();
+            let visuals = &ctx.global_style().visuals;
+            (visuals.dark_mode, visuals.override_text_color)
+        };
+        ctx.set_theme(egui::ThemePreference::System);
+        frame(&mut app, egui::Theme::Dark);
+        app.apply(
+            Action::OpenThemeStudio(Some("builtin:dracula".into())),
+            &ctx,
+        );
+        let dark = frame(&mut app, egui::Theme::Dark);
+        assert_eq!(dark, (true, Some(app.palette.text)));
+        // The system turns light while a dark-only draft is previewed.
+        let flipped = frame(&mut app, egui::Theme::Light);
+        assert_eq!(flipped, (true, Some(app.palette.text)));
+        crate::native_theme::clear();
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_system_theme_flip_switches_both_sides_of_an_adaptive_theme() {
+        use crate::native_theme::{BackgroundSpec, NativeTheme, ThemeMode, ThemeVariant};
+        let ctx = egui::Context::default();
+        let mut app = test_app("theme-adaptive-flip");
+        // Both sides paint a dark page, so both resolve as dark.
+        let side = |accent: egui::Color32| {
+            let mut v = ThemeVariant {
+                background: BackgroundSpec::Solid(egui::Color32::from_rgb(16, 16, 16)),
+                ..ThemeVariant::default()
+            };
+            v.palette.accent = Some(accent);
+            v
+        };
+        let id = app
+            .native_themes
+            .save(NativeTheme {
+                id: "user:both".into(),
+                name: "Both".into(),
+                mode: ThemeMode::Adaptive,
+                dark: Some(side(egui::Color32::from_rgb(80, 200, 120))),
+                light: Some(side(egui::Color32::from_rgb(230, 120, 60))),
+                ..NativeTheme::default()
+            })
+            .expect("save");
+        let frame = |app: &mut App, system: egui::Theme| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    system_theme: Some(system),
+                    ..Default::default()
+                },
+                |ui| app.apply_theme(ui.ctx()),
+            );
+            output.textures_delta.clear();
+            let active = crate::native_theme::active().expect("a theme");
+            (active.palette.accent, app.palette.accent)
+        };
+        ctx.set_theme(egui::ThemePreference::System);
+        app.apply(Action::SetNativeTheme(Some(id)), &ctx);
+        let (painted, palette) = frame(&mut app, egui::Theme::Dark);
+        assert_eq!(painted, palette);
+        let (painted_light, palette_light) = frame(&mut app, egui::Theme::Light);
+        assert_ne!(palette_light, palette, "the light side's colours");
+        assert_eq!(painted_light, palette_light, "and its regions and canvas");
+        crate::native_theme::clear();
+        app.backend.shutdown();
+    }
+
+    /// A plugin's dark page (StarryNight's night sky) turned only the words
+    /// of a light theme, and nothing could be read on its play queue, cards
+    /// and fields. It turns the theme to its dark side, one without that side
+    /// to TIDAL's colours in its shapes; plugins are told the side the person
+    /// chose, and without the plugin it is back.
+    #[test]
+    fn a_plugins_dark_page_turns_a_light_theme() {
+        use crate::luna::dom::{DomOverlay, Style};
+        use crate::native_theme::{self, NativeTheme, RegionKind, ThemeMode, contrast_ratio};
+        use crate::ui::plugin_dom::test_overlay;
+        let ctx = egui::Context::default();
+        let mut app = test_app("theme-plugin-page");
+        app.reveal_theme_changes = false;
+        ctx.set_theme(egui::Theme::Light);
+        let mut light_only = native_theme::presets::by_id("builtin:cotton-candy")
+            .expect("a theme of the app")
+            .clone();
+        light_only.id = "user:light-only".into();
+        light_only.mode = ThemeMode::Light;
+        light_only.dark = None;
+        let light_only: NativeTheme = light_only;
+        let light_only = app.native_themes.save(light_only).expect("save");
+        let sky = |page: &str| DomOverlay {
+            version: 1,
+            root_theme_version: 1,
+            page: Style {
+                background_image: page.contains("gradient").then(|| page.into()),
+                background_color: (!page.contains("gradient")).then(|| page.into()),
+                ..Style::default()
+            },
+            ..DomOverlay::default()
+        };
+        let gradient = "linear-gradient(180deg, rgb(0, 0, 0) 0%, rgb(20, 43, 68) 100%)";
+        for id in ["builtin:nord", "builtin:cotton-candy", &light_only] {
+            app.apply(Action::SetNativeTheme(Some(id.into())), &ctx);
+            app.apply_theme(&ctx);
+            let chosen = app.palette;
+            assert!(!chosen.dark, "{id}");
+            for page in [gradient, "rgb(16, 18, 27)"] {
+                test_overlay(Some(sky(page)));
+                app.apply_theme(&ctx);
+                let theme = native_theme::active().expect("a theme");
+                let palette = app.palette;
+                let fills = [
+                    ("the page", palette.window),
+                    ("the play queue", theme.region(RegionKind::Queue).fill),
+                    ("a card", theme.region(RegionKind::Cards).fill),
+                    ("a menu", theme.region(RegionKind::Menu).fill),
+                    ("a field", palette.surface),
+                    ("a chosen row", palette.surface_hover),
+                ];
+                for (what, fill) in fills {
+                    let fill = native_theme::resolve::composite_over(fill, palette.window);
+                    let read = contrast_ratio(palette.text, fill);
+                    assert!(read >= 4.5, "{id} under {page}: words on {what} {read}");
+                }
+                assert!(!theme.chosen.dark, "{id}: told the chosen side");
+                test_overlay(None);
+                app.apply_theme(&ctx);
+                assert_eq!(app.palette, chosen, "{id} without the plugin");
+            }
+        }
+        native_theme::clear();
+        app.backend.shutdown();
+    }
+
+    /// A plugin's black sheet over the whole window, behind the page it made
+    /// see-through (radiant-lyrics' blurred cover lies on one), left the dark
+    /// words of a light look on it. It counts as the page's colour, and one
+    /// the look's own words can be read on changes nothing.
+    #[test]
+    fn a_dark_sheet_behind_the_page_turns_a_light_look() {
+        use crate::luna::dom::{DomOverlay, Injected, Position, Style, VNode};
+        use crate::native_theme::{self, ThemeMode, contrast_ratio};
+        use crate::ui::plugin_dom::{test_overlay, test_viewport};
+        let ctx = egui::Context::default();
+        let mut app = test_app("theme-plugin-sheet");
+        app.reveal_theme_changes = false;
+        test_viewport([1400.0, 900.0]);
+        let mut light_only = native_theme::presets::by_id("builtin:cotton-candy")
+            .expect("a theme of the app")
+            .clone();
+        light_only.id = "user:light-only".into();
+        light_only.mode = ThemeMode::Light;
+        light_only.dark = None;
+        let light_only = app.native_themes.save(light_only).expect("save");
+        let mut version = 0;
+        let mut sheet = |colour: &str, width: &str, z: &str| {
+            version += 1;
+            let style = |v: &str| Some(v.to_string());
+            DomOverlay {
+                version,
+                root_theme_version: version,
+                injected: vec![Injected {
+                    anchor: String::new(),
+                    position: Position::Append,
+                    nodes: vec![VNode {
+                        id: 1,
+                        tag: "div".into(),
+                        style: Style {
+                            position: style("fixed"),
+                            left: style("0px"),
+                            top: style("0px"),
+                            width: style(width),
+                            height: style("100vh"),
+                            z_index: style(z),
+                            background_color: style(colour),
+                            ..Style::default()
+                        },
+                        ..VNode::default()
+                    }],
+                }],
+                page: Style {
+                    background_color: style("transparent"),
+                    ..Style::default()
+                },
+                ..DomOverlay::default()
+            }
+        };
+        for (theme, dark) in [
+            (None, false),
+            (Some("builtin:cotton-candy"), false),
+            (Some("builtin:nord"), false),
+            (Some(light_only.as_str()), false),
+            (None, true),
+            (Some("builtin:nord"), true),
+        ] {
+            ctx.set_theme(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            app.apply(Action::SetNativeTheme(theme.map(Into::into)), &ctx);
+            test_overlay(None);
+            app.apply_theme(&ctx);
+            let own = app.palette;
+            assert_eq!(own.dark, dark, "{theme:?}");
+            for (colour, width, z, turns) in [
+                ("rgb(0, 0, 0)", "100vw", "-3", !dark),
+                ("rgb(250, 250, 250)", "100vw", "-3", dark),
+                // Half the window, one over the page, and one hardly seen.
+                ("rgb(0, 0, 0)", "50vw", "-3", false),
+                ("rgb(0, 0, 0)", "100vw", "3", false),
+                ("rgba(0, 0, 0, 0.2)", "100vw", "-3", false),
+            ] {
+                let what = format!("{theme:?} dark {dark}: {colour} {width} {z}");
+                test_overlay(Some(sheet(colour, width, z)));
+                test_viewport([1400.0, 900.0]);
+                app.apply_theme(&ctx);
+                if turns {
+                    let seen = contrast_ratio(app.palette.text, app.palette.window);
+                    assert_eq!(app.palette.dark, !dark, "{what}");
+                    assert!(seen >= 4.5, "{what}: {seen}");
+                    // The playing song's colour is the turned look's too.
+                    let playing = contrast_ratio(app.palette.accent, app.palette.window);
+                    assert!(playing >= 4.5 || !app.palette.dark, "{what}: {playing}");
+                } else {
+                    assert_eq!(app.palette.window, own.window, "{what}");
+                    assert_eq!(app.palette.text, own.text, "{what}");
+                }
+                test_overlay(None);
+                app.apply_theme(&ctx);
+                assert_eq!(app.palette, own, "{what}: gone again");
+            }
+        }
+        native_theme::clear();
+        app.backend.shutdown();
+    }
+
+    /// A plugin that paints the page in the cover's colour changes it with
+    /// each song. A theme turned for such a page stayed in the first one's
+    /// colours while the words were chosen for the newest.
+    #[test]
+    fn a_turned_theme_follows_the_pages_next_colour() {
+        use crate::luna::dom::{DomOverlay, Style};
+        use crate::native_theme::{self, ThemeMode};
+        use crate::ui::plugin_dom::test_overlay;
+        let ctx = egui::Context::default();
+        let mut app = test_app("theme-plugin-page-next");
+        app.reveal_theme_changes = false;
+        ctx.set_theme(egui::Theme::Light);
+        let mut light_only = native_theme::presets::by_id("builtin:cotton-candy")
+            .expect("a theme of the app")
+            .clone();
+        light_only.id = "user:light-only".into();
+        light_only.mode = ThemeMode::Light;
+        light_only.dark = None;
+        let light_only = app.native_themes.save(light_only).expect("save");
+        app.apply(Action::SetNativeTheme(Some(light_only)), &ctx);
+        app.apply_theme(&ctx);
+        let cover = |version: u64, colour: &str| DomOverlay {
+            version,
+            root_theme_version: version,
+            page: Style {
+                background_color: Some(colour.into()),
+                ..Style::default()
+            },
+            ..DomOverlay::default()
+        };
+        for (version, colour) in [(1, [16, 18, 27]), (2, [70, 14, 20]), (3, [8, 50, 40])] {
+            let [r, g, b] = colour;
+            test_overlay(Some(cover(version, &format!("rgb({r}, {g}, {b})"))));
+            app.apply_theme(&ctx);
+            let wanted = egui::Color32::from_rgb(r, g, b);
+            let theme = native_theme::active().expect("a theme");
+            assert_eq!(app.palette.window, wanted);
+            assert_eq!(theme.palette.window, wanted, "the theme's own page");
+            assert_eq!(theme.ground, wanted, "what the words lie on");
+        }
+        test_overlay(None);
+        native_theme::clear();
+        app.backend.shutdown();
+    }
+
+    /// A rule that colours TIDAL's words changes no variable of the page, so
+    /// the palette stayed as it was when such a rule came, and kept its
+    /// colour after the plugin was off.
+    #[test]
+    fn a_rule_for_the_words_alone_takes_and_leaves() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Style};
+        use crate::ui::plugin_dom::test_overlay;
+        let ctx = egui::Context::default();
+        let mut app = test_app("theme-words-rule");
+        app.reveal_theme_changes = false;
+        let pink = egui::Color32::from_rgb(220, 130, 200);
+        let overlay = |version: u64, colour: Option<&str>| {
+            let mut o = DomOverlay {
+                version,
+                theme_version: version,
+                root_theme_version: 1,
+                ..DomOverlay::default()
+            };
+            if let Some(colour) = colour {
+                let style = Style {
+                    color: Some(colour.into()),
+                    ..Style::default()
+                };
+                o.hosts.insert(
+                    crate::luna::dom_anchors::keys::THEME_TEXT.into(),
+                    HostOverride {
+                        style,
+                        ..HostOverride::default()
+                    },
+                );
+            }
+            o
+        };
+        let mut version = 0;
+        for theme in [None, Some("builtin:nord")] {
+            app.apply(Action::SetNativeTheme(theme.map(Into::into)), &ctx);
+            test_overlay(Some(overlay(version + 1, None)));
+            app.apply_theme(&ctx);
+            let own = app.palette;
+            test_overlay(Some(overlay(version + 2, Some("rgb(220, 130, 200)"))));
+            app.apply_theme(&ctx);
+            assert_eq!(app.palette.text, pink, "{theme:?}");
+            test_overlay(Some(overlay(version + 3, None)));
+            app.apply_theme(&ctx);
+            assert_eq!(app.palette, own, "{theme:?} without the rule");
+            version += 3;
+        }
+        test_overlay(None);
+        crate::native_theme::clear();
+        app.backend.shutdown();
+    }
+
     /// winit reports no system theme on Linux, so "Follow system" takes
     /// the desktop portal's preference, and a fixed choice ignores it.
     #[cfg(target_os = "linux")]
@@ -25072,6 +25942,108 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// A page that failed waits for Retry: the list's end staying on screen
+    /// must not ask TIDAL for it again on every pass.
+    #[test]
+    fn a_failed_page_is_not_asked_for_again_by_the_list_end() {
+        let mut app = test_app("failed-page-again");
+        app.network_reachable = true;
+        let ctx = egui::Context::default();
+        app.library.albums.fail("no".into());
+        app.library.mixes.fail("no".into());
+        app.library.videos.fail("no".into());
+        app.liked_songs.cache_checked = true;
+        app.liked_songs.fail("no".into());
+        app.sync_liked_songs();
+        app.library.artists.error = Some("no".into());
+        app.album_pages
+            .entry("a".into())
+            .or_default()
+            .tracks
+            .fail("no".into());
+        app.mix_pages
+            .entry("m".into())
+            .or_default()
+            .tracks
+            .fail("no".into());
+        app.artist_top_pages
+            .entry("t".into())
+            .or_default()
+            .tracks
+            .fail("no".into());
+        let artist = app.artist_pages.entry("r".into()).or_default();
+        artist.videos.fail("no".into());
+        let groups = DiscographyFilter::Albums.groups().to_string();
+        artist
+            .albums
+            .entry(groups.clone())
+            .or_default()
+            .fail("no".into());
+        for page in [
+            Page::LikedSongs,
+            Page::Albums,
+            Page::Artists,
+            Page::Mixes,
+            Page::Videos,
+            Page::Album("a".into()),
+            Page::Mix("m".into()),
+            Page::ArtistTopTracks("t".into()),
+            Page::ArtistSection("r".into(), ArtistSection::Videos),
+            Page::ArtistSection("r".into(), ArtistSection::Albums),
+        ] {
+            app.apply(Action::LoadMore(page), &ctx);
+        }
+        let asked = [
+            app.library.liked.loading,
+            app.library.albums.loading,
+            app.library.artists.loading,
+            app.library.mixes.loading,
+            app.library.videos.loading,
+            app.album_pages["a"].tracks.loading,
+            app.mix_pages["m"].tracks.loading,
+            app.artist_top_pages["t"].tracks.loading,
+            app.artist_pages["r"].videos.loading,
+            app.artist_pages["r"].albums[&groups].loading,
+        ];
+        assert_eq!(asked, [false; 10], "a failed list was asked for again");
+        // Retry still asks, and so does an artist's shelf once the network
+        // is back.
+        app.reload(Page::LikedSongs);
+        assert!(app.library.liked.loading, "a refresh asks again");
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.open(Page::ArtistSection("r".into(), ArtistSection::Videos));
+        app.on_network_restored();
+        app.apply(
+            Action::LoadMore(Page::ArtistSection("r".into(), ArtistSection::Videos)),
+            &ctx,
+        );
+        assert!(app.artist_pages["r"].videos.loading, "the network is back");
+        app.backend.shutdown();
+    }
+
+    /// The Recent tab shows what TIDAL says this account played: the next
+    /// account to sign in must not be shown it, and a read that was on its
+    /// way at sign-out (its answer is dropped) must not hold off later ones.
+    #[test]
+    fn signing_out_forgets_the_accounts_recent_plays() {
+        let mut app = test_app("recents-sign-out");
+        app.absorb_recents(
+            history(vec![play("tidal:track:a", "2026-09-01T10:00:00Z")], None),
+            50,
+        );
+        app.recents.loading = true;
+        app.handle_auth(crate::backend::AuthStatus::SignedOut);
+        assert!(
+            app.recents.items.is_empty() && app.recents_view.is_empty(),
+            "{} plays of the signed-out account are still shown",
+            app.recents_view.len()
+        );
+        assert!(!app.recents.loading && !app.recents.complete);
+        app.backend.shutdown();
     }
 
     /// Rule: the Recents tab is a history, so the same song played twice
@@ -28573,6 +29545,138 @@ mod tests {
         assert!(app.playlist_busy, "the second write is still on its way");
         app.handle_api(answer());
         assert!(!app.playlist_busy);
+    }
+
+    fn playlist_edit_answer(id: &str, ok: bool) -> ApiResponse {
+        ApiResponse::PlaylistItemsChanged {
+            id: id.into(),
+            message: String::new(),
+            result: if ok {
+                Ok(None)
+            } else {
+                Err(crate::api::ApiError::Network("lost".into()))
+            },
+        }
+    }
+
+    /// TIDAL takes positions of the list as it is when an edit arrives and
+    /// runs requests in any order: a playlist has one edit out at a time.
+    #[test]
+    fn a_playlist_has_one_song_edit_out_at_a_time() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let ctx = egui::Context::default();
+        let remove = |playlist: &str| Action::RemovePlaylistIndices {
+            playlist_id: playlist.into(),
+            indices: vec![1],
+        };
+        app.apply(remove("p"), &ctx);
+        app.apply(remove("p"), &ctx);
+        app.apply(
+            Action::MoveInPlaylist {
+                playlist_id: "p".into(),
+                from: 2,
+                to: 0,
+            },
+            &ctx,
+        );
+        app.apply(remove("other"), &ctx);
+        let sent = |app: &App| {
+            app.backend
+                .take_playlist_add_requests()
+                .into_iter()
+                .map(|request| match request {
+                    ApiRequest::RemovePlaylistIndices { playlist_id, .. } => {
+                        format!("remove {playlist_id}")
+                    }
+                    ApiRequest::ReorderPlaylist { playlist_id, .. } => {
+                        format!("move {playlist_id}")
+                    }
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sent(&app), ["remove p", "remove other"]);
+        app.handle_api(playlist_edit_answer("p", true));
+        assert_eq!(sent(&app), ["remove p"]);
+        app.handle_api(playlist_edit_answer("p", true));
+        assert_eq!(sent(&app), ["move p"]);
+        app.handle_api(playlist_edit_answer("p", true));
+        app.handle_api(playlist_edit_answer("other", true));
+        assert!(sent(&app).is_empty());
+        assert!(!app.playlist_busy);
+        app.apply(remove("p"), &ctx);
+        assert_eq!(sent(&app), ["remove p"], "nothing is waiting any more");
+        app.backend.shutdown();
+    }
+
+    /// After a failed edit the positions of the edits behind it count on a
+    /// change that never happened: they are not sent. An append still is.
+    #[test]
+    fn a_failed_playlist_edit_takes_the_positional_edits_behind_it() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let ctx = egui::Context::default();
+        seed_playlist(&mut app, "p");
+        let remove = || Action::RemovePlaylistIndices {
+            playlist_id: "p".into(),
+            indices: vec![1],
+        };
+        app.apply(remove(), &ctx);
+        app.apply(remove(), &ctx);
+        app.apply(
+            Action::ConfirmAddToPlaylist {
+                position: None,
+                playlist_id: "p".into(),
+                playlist_name: "P".into(),
+                items: vec![
+                    cached_playlist_row("tidal:track:end")
+                        .playable()
+                        .unwrap()
+                        .clone(),
+                ],
+            },
+            &ctx,
+        );
+        app.apply(remove(), &ctx);
+        assert_eq!(app.backend.take_playlist_add_requests().len(), 1);
+        app.handle_api(playlist_edit_answer("p", false));
+        let sent = app.backend.take_playlist_add_requests();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ApiRequest::AddToPlaylist { position: None, .. }]
+            ),
+            "{sent:?}"
+        );
+        assert_eq!(app.playlist_pages["p"].pending_writes, 1);
+        app.handle_api(playlist_edit_answer("p", true));
+        assert!(app.backend.take_playlist_add_requests().is_empty());
+        assert_eq!(app.playlist_pages["p"].pending_writes, 0);
+        assert!(!app.playlist_busy);
+        app.backend.shutdown();
+    }
+
+    /// Edits held for a signed-out account are not sent for the next one.
+    #[test]
+    fn signing_out_drops_held_playlist_edits() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let ctx = egui::Context::default();
+        let remove = || Action::RemovePlaylistIndices {
+            playlist_id: "p".into(),
+            indices: vec![1],
+        };
+        app.apply(remove(), &ctx);
+        app.apply(remove(), &ctx);
+        app.backend.take_playlist_add_requests();
+        app.reset_data();
+        assert!(!app.playlist_busy);
+        app.apply(remove(), &ctx);
+        assert_eq!(app.backend.take_playlist_add_requests().len(), 1);
+        app.handle_api(playlist_edit_answer("p", true));
+        assert!(app.backend.take_playlist_add_requests().is_empty());
+        app.backend.shutdown();
     }
 
     /// A folder whose creation failed is dropped with the writes naming it.
@@ -32847,6 +33951,73 @@ mod tests {
         assert_eq!(app.backend.take_playlist_item_requests().len(), 1);
     }
 
+    /// A page never read, opened while TIDAL is out of reach, says so: its
+    /// grey blocks must not keep sweeping, drawing 30 frames a second for
+    /// something that is not on its way.
+    #[test]
+    fn placeholders_hold_still_while_tidal_is_out_of_reach() {
+        for page in [
+            Page::Album("unread".into()),
+            Page::AlbumCredits("unread".into()),
+            Page::Artist("unread".into()),
+            Page::Playlist("unread".into()),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = headless_app();
+            app.attach(&ctx);
+            app.motion.force(false);
+            app.reveal_theme_changes = false;
+            app.auth = AuthStatus::Connected {
+                username: "listener".into(),
+            };
+            app.user = Some(crate::api::models::User::default());
+            app.network_reachable = false;
+            app.open(page.clone());
+            let delay = |app: &mut App| {
+                let mut delay = Duration::ZERO;
+                for step in 0..40 {
+                    let input = egui::RawInput {
+                        time: Some(f64::from(step)),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1280.0, 800.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+                    output.textures_delta.clear();
+                    delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                }
+                delay
+            };
+            let out_of_reach = delay(&mut app);
+            assert!(
+                out_of_reach > Duration::from_millis(500),
+                "{page:?} asks again after {out_of_reach:?}"
+            );
+            app.network_reachable = true;
+            assert!(delay(&mut app) <= Duration::from_millis(100), "{page:?}");
+            app.backend.shutdown();
+        }
+    }
+
+    /// A "View all" or Explore page opened while TIDAL was out of reach is
+    /// read once it is back, not left as a skeleton that nothing fills.
+    #[test]
+    fn network_restored_reads_a_shelf_page_opened_without_a_connection() {
+        let mut app = headless_app();
+        app.auth = AuthStatus::Connected {
+            username: "listener".into(),
+        };
+        app.network_reachable = false;
+        app.open(Page::Shelf("pages/explore".into()));
+        assert!(app.shelf_pages["pages/explore"].needs_load());
+
+        app.handle_backend_events(vec![Event::NetworkStatus(true)]);
+
+        assert!(app.shelf_pages["pages/explore"].is_loading());
+    }
+
     #[test]
     fn network_restored_does_not_refetch_complete_cached_page() {
         let mut app = headless_app();
@@ -33296,6 +34467,516 @@ mod tests {
             assert!(app.pending_local_volume.is_none());
             assert_eq!(app.volume_before_mute, Some(75));
         }
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn failed_playlist_write_with_queued_non_positional_edit_defers_refresh() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let ctx = egui::Context::default();
+        app.playlist_pages.insert(
+            "edited".into(),
+            PlaylistPage {
+                playlist: Loadable::Loaded(Playlist {
+                    id: "edited".into(),
+                    snapshot_id: Some("old".into()),
+                    items_count: Some(TrackCount { total: 2 }),
+                    ..Default::default()
+                }),
+                items: PagedList {
+                    items: vec![
+                        cached_playlist_row("tidal:track:one"),
+                        cached_playlist_row("tidal:track:two"),
+                    ],
+                    total: Some(2),
+                    next_offset: None,
+                    loaded_once: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        app.apply(
+            Action::RemovePlaylistIndices {
+                playlist_id: "edited".into(),
+                indices: vec![0],
+            },
+            &ctx,
+        );
+        app.apply(
+            Action::ConfirmAddToPlaylist {
+                position: None,
+                playlist_id: "edited".into(),
+                playlist_name: "Edited".into(),
+                items: vec![
+                    cached_playlist_row("tidal:track:three")
+                        .playable()
+                        .unwrap()
+                        .clone(),
+                ],
+            },
+            &ctx,
+        );
+        app.backend.take_playlist_item_requests();
+        app.backend.take_playlist_add_requests();
+        assert_eq!(app.playlist_pages["edited"].pending_writes, 2);
+
+        // Edit #1 fails while Edit #2 (non-positional append) is dispatched next.
+        app.handle_api(ApiResponse::PlaylistItemsChanged {
+            id: "edited".into(),
+            message: String::new(),
+            result: Err(crate::api::ApiError::Network("boom".into())),
+        });
+        assert_eq!(app.playlist_pages["edited"].pending_writes, 1);
+        assert!(app.playlist_pages["edited"].refresh_after_write);
+        assert!(
+            app.backend.take_playlist_item_requests().is_empty(),
+            "must not race PlaylistItems read while Edit #2 is still in flight"
+        );
+        assert!(
+            !app.playlist_pages["edited"].items.items.is_empty(),
+            "must not wipe visible rows before Edit #2 settles"
+        );
+
+        // Edit #2 succeeds without a snapshot (v2 fallback / video / no lastUpdated).
+        app.handle_api(ApiResponse::PlaylistItemsChanged {
+            id: "edited".into(),
+            message: "Added to Edited".into(),
+            result: Ok(None),
+        });
+        assert_eq!(app.playlist_pages["edited"].pending_writes, 0);
+        let gen_before = app.playlist_pages["edited"].generation;
+
+        // Metadata answer triggers deferred reload to reconcile failed Edit #1 + Edit #2.
+        app.handle_api(ApiResponse::Playlist {
+            id: "edited".into(),
+            generation: gen_before,
+            result: Ok(Playlist {
+                id: "edited".into(),
+                items_count: Some(TrackCount { total: 3 }),
+                ..Default::default()
+            }),
+        });
+        let gen_after = app.playlist_pages["edited"].generation;
+        assert!(gen_after > gen_before);
+        assert_eq!(
+            app.backend.take_playlist_item_requests(),
+            [("edited".into(), 0, gen_after)]
+        );
+        app.handle_api(ApiResponse::PlaylistItems {
+            id: "edited".into(),
+            offset: 0,
+            generation: gen_after,
+            result: Ok(crate::api::models::Page {
+                total: 3,
+                items: vec![
+                    cached_playlist_row("tidal:track:one"),
+                    cached_playlist_row("tidal:track:two"),
+                    cached_playlist_row("tidal:track:three"),
+                ],
+                ..Default::default()
+            }),
+        });
+        let page = &app.playlist_pages["edited"];
+        assert!(!page.items.loading);
+        assert_eq!(page.items.items.len(), 3);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn failed_playlist_write_with_queued_edit_does_not_checkpoint_corrupted_cache() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.user = Some(User {
+            id: "alice".into(),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        app.playlist_pages.insert(
+            "edited".into(),
+            PlaylistPage {
+                playlist: Loadable::Loaded(Playlist {
+                    id: "edited".into(),
+                    snapshot_id: Some("old".into()),
+                    items_count: Some(TrackCount { total: 2 }),
+                    ..Default::default()
+                }),
+                items: PagedList {
+                    items: vec![
+                        cached_playlist_row("tidal:track:one"),
+                        cached_playlist_row("tidal:track:two"),
+                    ],
+                    total: Some(2),
+                    next_offset: None,
+                    loaded_once: true,
+                    ..Default::default()
+                },
+                cache_checked: true,
+                ..Default::default()
+            },
+        );
+
+        app.apply(
+            Action::RemovePlaylistIndices {
+                playlist_id: "edited".into(),
+                indices: vec![0],
+            },
+            &ctx,
+        );
+        app.apply(
+            Action::ConfirmAddToPlaylist {
+                position: None,
+                playlist_id: "edited".into(),
+                playlist_name: "Edited".into(),
+                items: vec![
+                    cached_playlist_row("tidal:track:three")
+                        .playable()
+                        .unwrap()
+                        .clone(),
+                ],
+            },
+            &ctx,
+        );
+        app.backend.take_playlist_item_requests();
+        app.backend.take_playlist_add_requests();
+
+        // Edit #1 fails -> refresh_after_write becomes true while Edit #2 runs.
+        app.handle_api(ApiResponse::PlaylistItemsChanged {
+            id: "edited".into(),
+            message: String::new(),
+            result: Err(crate::api::ApiError::Network("boom".into())),
+        });
+        assert!(app.playlist_pages["edited"].refresh_after_write);
+
+        // Edit #2 succeeds with a new snapshot: must NOT checkpoint the
+        // corrupted optimistic rows (missing track one) under "new-snap".
+        app.handle_api(ApiResponse::PlaylistItemsChanged {
+            id: "edited".into(),
+            message: "Added to Edited".into(),
+            result: Ok(Some("new-snap".into())),
+        });
+        assert_eq!(app.playlist_pages["edited"].pending_writes, 0);
+        assert!(app.playlist_pages["edited"].refresh_after_write);
+        assert!(
+            app.playlist_pages["edited"].cache_write_pending.is_none(),
+            "must not persist corrupted optimistic rows while refresh_after_write is pending"
+        );
+
+        // Confirming "new-snap" triggers the deferred reload; only after the
+        // authoritative rows arrive is the cache checkpointed.
+        let gen_before = app.playlist_pages["edited"].generation;
+        app.handle_api(ApiResponse::Playlist {
+            id: "edited".into(),
+            generation: gen_before,
+            result: Ok(Playlist {
+                id: "edited".into(),
+                snapshot_id: Some("new-snap".into()),
+                items_count: Some(TrackCount { total: 3 }),
+                ..Default::default()
+            }),
+        });
+        let gen_after = app.playlist_pages["edited"].generation;
+        assert!(gen_after > gen_before);
+        assert!(!app.playlist_pages["edited"].refresh_after_write);
+        assert!(app.playlist_pages["edited"].cache_write_pending.is_none());
+        app.handle_api(ApiResponse::PlaylistItems {
+            id: "edited".into(),
+            offset: 0,
+            generation: gen_after,
+            result: Ok(crate::api::models::Page {
+                total: 3,
+                items: vec![
+                    cached_playlist_row("tidal:track:one"),
+                    cached_playlist_row("tidal:track:two"),
+                    cached_playlist_row("tidal:track:three"),
+                ],
+                ..Default::default()
+            }),
+        });
+        assert_eq!(
+            app.playlist_pages["edited"]
+                .cache_write_pending
+                .as_ref()
+                .map(|pending| (pending.snapshot.as_str(), pending.rows)),
+            Some(("new-snap", 3))
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn playlist_created_with_initial_uris_tracks_pending_write_across_second_edit() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        let ctx = egui::Context::default();
+        app.dialog = Some(Dialog::CreatePlaylist {
+            name: "Fresh".into(),
+            public: false,
+            add_uris: vec!["tidal:track:1".into()],
+            description: String::new(),
+        });
+
+        app.handle_api(ApiResponse::PlaylistCreated(Ok(Playlist {
+            id: "fresh".into(),
+            uri: "tidal:playlist:fresh".into(),
+            name: "Fresh".into(),
+            ..Playlist::default()
+        })));
+        assert_eq!(app.playlist_pages["fresh"].pending_writes, 1);
+        assert!(app.playlist_pages["fresh"].refresh_after_write);
+        app.backend.take_playlist_item_requests();
+
+        // Queue a second edit before the initial add completes.
+        app.apply(
+            Action::ConfirmAddToPlaylist {
+                position: None,
+                playlist_id: "fresh".into(),
+                playlist_name: "Fresh".into(),
+                items: vec![
+                    cached_playlist_row("tidal:track:2")
+                        .playable()
+                        .unwrap()
+                        .clone(),
+                ],
+            },
+            &ctx,
+        );
+        assert_eq!(app.playlist_pages["fresh"].pending_writes, 2);
+
+        // First add answers: pending_writes must stay 1, not drop to 0 prematurely.
+        app.handle_api(ApiResponse::PlaylistItemsChanged {
+            id: "fresh".into(),
+            message: "Added to Fresh".into(),
+            result: Ok(None),
+        });
+        assert_eq!(app.playlist_pages["fresh"].pending_writes, 1);
+        let mid_gen = app.playlist_pages["fresh"].generation;
+        app.handle_api(ApiResponse::Playlist {
+            id: "fresh".into(),
+            generation: mid_gen,
+            result: Ok(Playlist {
+                id: "fresh".into(),
+                ..Default::default()
+            }),
+        });
+        assert!(
+            app.backend.take_playlist_item_requests().is_empty(),
+            "metadata arriving before the second edit finishes must remain gated"
+        );
+
+        // Second add answers: pending_writes drops to 0 and metadata triggers refresh.
+        app.handle_api(ApiResponse::PlaylistItemsChanged {
+            id: "fresh".into(),
+            message: "Added to Fresh".into(),
+            result: Ok(None),
+        });
+        assert_eq!(app.playlist_pages["fresh"].pending_writes, 0);
+        let done_gen = app.playlist_pages["fresh"].generation;
+        app.handle_api(ApiResponse::Playlist {
+            id: "fresh".into(),
+            generation: done_gen,
+            result: Ok(Playlist {
+                id: "fresh".into(),
+                ..Default::default()
+            }),
+        });
+        let refreshed_gen = app.playlist_pages["fresh"].generation;
+        assert!(refreshed_gen > done_gen);
+        assert_eq!(
+            app.backend.take_playlist_item_requests(),
+            [("fresh".into(), 0, refreshed_gen)]
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn unreadable_settings_on_load_never_overwrites_real_file_on_save() {
+        let mut app = test_app("unreadable-settings-guard");
+        app.offline = false;
+        std::fs::create_dir_all(&app.dirs.config).unwrap();
+        let original = r#"{"volume":42,"tidal_client_id":"kept"}"#;
+        std::fs::write(app.dirs.settings_file(), original).unwrap();
+        app.settings = Settings {
+            unreadable_on_load: true,
+            volume: 100,
+            ..Default::default()
+        };
+        app.settings_dirty = true;
+        app.save_settings();
+        assert!(!app.settings_dirty);
+        assert_eq!(
+            std::fs::read_to_string(app.dirs.settings_file()).unwrap(),
+            original
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn import_css_rejects_no_rules_and_refreshes_clean_studio_on_inactive_reload() {
+        let mut app = test_app("import-css-no-rules-studio");
+        app.reveal_theme_changes = false;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let url = "https://example.com/ocean.css";
+
+        // Initial valid import creates `luna:ocean`.
+        app.apply(
+            Action::ImportCssTheme {
+                id: None,
+                name: "Ocean".into(),
+                author: None,
+                source_url: Some(url.into()),
+                css: ":root { --wave-color-solid-accent-fill: #ff6070; }".into(),
+                activate: true,
+            },
+            &ctx,
+        );
+        assert_eq!(app.settings.native_theme.as_deref(), Some("luna:ocean"));
+
+        // Switch active theme away, then open Theme Studio cleanly on `luna:ocean`.
+        app.apply(Action::SetNativeTheme(Some("builtin:nord".into())), &ctx);
+        app.apply(Action::OpenThemeStudio(Some("luna:ocean".into())), &ctx);
+        assert!(!app.theme_studio.is_dirty());
+        assert!(app.theme_studio.is_editing("luna:ocean"));
+
+        // Reload returning HTTP 200 HTML / no rules must fail with an error toast
+        // and leave the existing working `luna:ocean` theme untouched.
+        app.toasts.clear();
+        app.apply(
+            Action::ImportCssTheme {
+                id: None,
+                name: "Ocean".into(),
+                author: None,
+                source_url: Some(url.into()),
+                css: "<html><body>502 Bad Gateway</body></html>".into(),
+                activate: false,
+            },
+            &ctx,
+        );
+        assert!(
+            app.toasts
+                .iter()
+                .any(|t| matches!(t.kind, crate::model::ToastKind::Error)),
+            "NO_RULES reload must surface an error toast"
+        );
+        assert!(
+            !app.toasts.iter().any(|t| t.message.starts_with("Imported")),
+            "NO_RULES reload must not toast Imported"
+        );
+        let stored = app.native_themes.find("luna:ocean").expect("theme kept");
+        assert_eq!(
+            crate::native_theme::resolve(stored, true, 1)
+                .unwrap()
+                .palette
+                .accent,
+            egui::Color32::from_rgb(0xff, 0x60, 0x70)
+        );
+
+        // Valid inactive reload refreshes the clean open Theme Studio draft
+        // without changing the active `settings.native_theme`.
+        app.apply(
+            Action::ImportCssTheme {
+                id: None,
+                name: "Ocean".into(),
+                author: None,
+                source_url: Some(url.into()),
+                css: ":root { --wave-color-solid-accent-fill: #60a0ff; }".into(),
+                activate: false,
+            },
+            &ctx,
+        );
+        assert_eq!(app.settings.native_theme.as_deref(), Some("builtin:nord"));
+        let draft = app.theme_studio.preview_theme().expect("studio open");
+        assert_eq!(
+            crate::native_theme::resolve(draft, true, 1)
+                .unwrap()
+                .palette
+                .accent,
+            egui::Color32::from_rgb(0x60, 0xa0, 0xff),
+            "clean Theme Studio draft must refresh on non-active reload"
+        );
+
+        // Once the draft has unsaved edits, a non-active reload must not clobber it.
+        app.theme_studio
+            .edit_for_test(|d| d.name = "My Unsaved Edit".into());
+        app.apply(
+            Action::ImportCssTheme {
+                id: None,
+                name: "Ocean".into(),
+                author: None,
+                source_url: Some(url.into()),
+                css: ":root { --wave-color-solid-accent-fill: #20c080; }".into(),
+                activate: false,
+            },
+            &ctx,
+        );
+        assert_eq!(
+            app.theme_studio.preview_theme().unwrap().name,
+            "My Unsaved Edit"
+        );
+
+        crate::native_theme::clear();
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn frame_ui_runs_fonts_tick_for_native_theme_without_luna_plugins() {
+        use base64::Engine;
+
+        let mut app = test_app("frame-ui-native-fonts");
+        app.reveal_theme_changes = false;
+        app.settings.plugins.luna_enabled = false;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+
+        let inter = base64::engine::general_purpose::STANDARD.encode(fastframe_fonts::INTER);
+        let variant = crate::native_theme::schema::ThemeVariant {
+            font: crate::native_theme::schema::FontStyle::Custom,
+            font_family: Some("FrameUiTestFont".into()),
+            web_fonts: vec![crate::native_theme::WebFont {
+                family: "FrameUiTestFont".into(),
+                src: format!("data:font/ttf;base64,{inter}"),
+                weight: None,
+            }],
+            ..Default::default()
+        };
+        app.native_themes
+            .save(crate::native_theme::NativeTheme {
+                id: "user:frame-ui-font-test".into(),
+                name: "Frame UI Font Test".into(),
+                dark: Some(variant.clone()),
+                light: Some(variant),
+                ..Default::default()
+            })
+            .unwrap();
+        app.settings.native_theme = Some("user:frame-ui-font-test".into());
+        app.applied_theme_key = None;
+
+        let has_font = || {
+            crate::theme::plugin_families(&ctx)
+                .iter()
+                .any(|name| name == "FrameUiTestFont")
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !has_font() && Instant::now() < deadline {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.frame_ui(ui));
+            output.textures_delta.clear();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            has_font(),
+            "frame_ui must invoke fonts_tick after apply_theme even when Luna is off"
+        );
+
+        app.settings.native_theme = None;
+        app.applied_theme_key = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.frame_ui(ui));
+        output.textures_delta.clear();
+        crate::native_theme::clear();
         app.backend.shutdown();
     }
 }

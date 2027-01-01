@@ -449,6 +449,26 @@
 	const INPUT_TYPES = ["hidden", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time", "datetime-local", "number", "range", "color", "checkbox", "radio", "file", "submit", "image", "reset", "button"];
 	put(P("HTMLInputElement"), "type", enm("type", INPUT_TYPES, "text", "text"));
 	put(P("HTMLButtonElement"), "type", enm("type", ["submit", "reset", "button"], "submit", "submit"));
+	// A slider holds a number between its ends, on one of its steps.
+	const inRange = (el, v) => {
+		const attr = (k, other) => {
+			const n = parseFloat(el.getAttribute(k) ?? "");
+			return Number.isFinite(n) ? n : other;
+		};
+		const [min, max] = [attr("min", 0), attr("max", 100)];
+		let n = v === "" ? NaN : Number(v);
+		if (!Number.isFinite(n)) n = max < min ? min : min + (max - min) / 2;
+		n = Math.max(min, Math.min(n, max));
+		const step = el.getAttribute("step") === "any" ? 0 : attr("step", 1) > 0 ? attr("step", 1) : 1;
+		// Without what binary fractions add or lose: 0.1 + 29 * 0.1 is over 3,
+		// and a slider from 0.1 to 3 could not be set to its end.
+		const exact = (x) => Number(x.toFixed(10));
+		if (step) {
+			const steps = Math.round(exact((n - min) / step));
+			n = min + (steps > 0 && exact(min + steps * step) > max ? steps - 1 : steps) * step;
+		}
+		return String(exact(n));
+	};
 	// A checkbox's or radio's value is "on" without the attribute.
 	const inputValue = Object.getOwnPropertyDescriptor(E, "value") ?? Object.getOwnPropertyDescriptor(HE, "value");
 	if (inputValue)
@@ -458,7 +478,7 @@
 				const v = inputValue.get.call(this);
 				// Value sanitization: a number field holds a valid number or nothing.
 				if (this.type === "number" && v !== "" && !/^-?(\d+|\d*\.\d+)([eE][+-]?\d+)?$/.test(v)) return "";
-				return v;
+				return this.type === "range" ? inRange(this, v) : v;
 			},
 			set(v) {
 				if (this.type === "file" && String(v ?? "") === "") this._files = null;
@@ -588,8 +608,14 @@
 			writable: true,
 			configurable: true,
 		});
-		addFn(proto, "select", function () {
-			if (selectable(this)) Object.assign(sel(this), { start: 0, end: this.value.length, dir: "none" });
+		const { select } = proto;
+		put(proto, "select", {
+			value() {
+				select?.call(this);
+				if (selectable(this)) Object.assign(sel(this), { start: 0, end: this.value.length, dir: "none" });
+			},
+			writable: true,
+			enumerable: false,
 		});
 	}
 	// Number inputs step as Chromium's do.
@@ -683,6 +709,7 @@
 			openFilePicker(this);
 		}
 	});
+	if (inputValue) put(P("HTMLTextAreaElement"), "value", inputValue);
 	put(P("HTMLTextAreaElement"), "type", {
 		get() {
 			return "textarea";
@@ -721,16 +748,17 @@
 	const SelP = P("HTMLSelectElement");
 	const selIndex = (s) => {
 		const opts = optionsOf(s);
-		const i = opts.findIndex(selectedness);
-		// A script's pick (none matching included) holds until a reset; before
-		// one, a single-line select shows its first option.
-		if (i >= 0 || s._picked || s.multiple || (Number(s.getAttribute("size")) || 0) > 1) return i;
+		const i = s.multiple ? opts.findIndex(selectedness) : opts.findLastIndex(selectedness);
+		if (i >= 0 || s.multiple || (Number(s.getAttribute("size")) || 0) > 1) return i;
+		// A script's pick of none holds until the options change; otherwise a
+		// single-line select shows its first option.
+		if (s._picked && s._picked.length === opts.length && s._picked.every((o, k) => o === opts[k])) return i;
 		return opts.findIndex((o) => !o.disabled);
 	};
 	const pick = (s, i) => {
 		const opts = optionsOf(s);
 		opts.forEach((o, k) => (o._selected = k === i));
-		s._picked = true;
+		s._picked = opts;
 		s._value = undefined;
 		s._hostValue = undefined;
 		(D.markFormState ?? D.markDirty)?.(s);
@@ -772,12 +800,24 @@
 				for (let i = opts.length - 1; i >= n; i--) opts[i].remove();
 			},
 		},
-		selectedOptions: {
+		options: {
 			get() {
-				const i = selIndex(this);
-				return this.multiple ? optionsOf(this).filter(selectedness) : i >= 0 ? [optionsOf(this)[i]] : [];
+				return (this._optionList ??= D.liveList(() => optionsOf(this), L.lists.options(this)));
 			},
 		},
+		selectedOptions: {
+			get() {
+				const all = optionsOf(this);
+				return L.lists.live(() => (this.multiple ? all.filter(selectedness) : [all[this.selectedIndex]].filter(Boolean)), () => 0);
+			},
+		},
+	});
+	put(SelP, "remove", {
+		value(i) {
+			if (arguments.length === 0) return void g.Element.prototype.remove.call(this);
+			optionsOf(this)[Number(i)]?.remove();
+		},
+		writable: true,
 	});
 	put(SelP, "type", {
 		get() {
@@ -885,8 +925,7 @@
 		relList: tokens("rel", "_relList"),
 		elements: {
 			get() {
-				const els = listed(this);
-				return Object.assign(els, { item: (i) => els[i] ?? null, namedItem: (n) => els.find((e) => e.id === n || e.getAttribute("name") === n) ?? null });
+				return (this._elementList ??= D.liveList(() => listed(this), L.lists.controls()));
 			},
 		},
 		length: {
@@ -895,6 +934,16 @@
 			},
 		},
 	});
+	// `form.city`: the field of that name, where a form has no member of it.
+	Object.setPrototypeOf(
+		FormP,
+		new Proxy(Object.create(Object.getPrototypeOf(FormP)), {
+			get(t, k, form) {
+				if (typeof k !== "string" || k in t || k.startsWith("_") || !(form instanceof g.HTMLFormElement)) return Reflect.get(t, k, form);
+				return form.elements.namedItem(k) ?? undefined;
+			},
+		}),
+	);
 	// action reads the document's address when the attribute is absent.
 	Object.defineProperty(FormP, "action", { ...url("action"), get() {
 		return this.getAttribute("action") === null ? (g.location?.href ?? "") : url("action").get.call(this);
@@ -913,7 +962,7 @@
 			e._value = undefined;
 			e._checked = undefined;
 			if (e.localName === "select") {
-				e._picked = false;
+				e._picked = null;
 				for (const o of optionsOf(e)) o._selected = undefined;
 			}
 		}
@@ -924,10 +973,24 @@
 	// and handles it, as TIDAL's own forms do.
 	addFn(FormP, "requestSubmit", function (submitter) {
 		if (submitter !== undefined && submitter !== null && (submitter.form !== this || !["submit", "image"].includes(submitter.type))) throw new TypeError("Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button.");
-		if (!this.noValidate && !this.checkValidity()) return;
+		if (!this.noValidate && !submitter?.formNoValidate && !this.checkValidity()) return;
 		const ev = new (g.SubmitEvent ?? g.Event)("submit", { bubbles: true, cancelable: true, submitter: submitter ?? null });
-		if (this.dispatchEvent(ev)) L.warn?.("a form was submitted with nothing to receive it (Tidalfast's page cannot navigate)");
+		if (!this.dispatchEvent(ev)) return;
+		// One in a dialog closes it with the button's value.
+		if ((submitter?.hasAttribute("formmethod") ? submitter.formMethod : this.method) === "dialog") return void this.closest("dialog")?.close(submitter?.value);
+		L.warn?.("a form was submitted with nothing to receive it (Tidalfast's page cannot navigate)");
 	});
+	// Enter in a one-line field: the form's first submit button is clicked,
+	// or a form without one sent when it has no other such field.
+	const BLOCKS_SUBMIT = /^(text|search|tel|url|email|password|date|month|week|time|datetime-local|number)$/;
+	D.submitByEnter = (el) => {
+		const form = el.form;
+		if (!form) return;
+		const fields = listed(form);
+		const button = fields.find((e) => (e.localName === "button" || e.localName === "input") && e.type === "submit");
+		if (button) button.click();
+		else if (fields.filter((e) => e.localName === "input" && BLOCKS_SUBMIT.test(e.type)).length < 2) form.requestSubmit();
+	};
 	addFn(FormP, "submit", function () {
 		throw domErr("Failed to execute 'submit' on 'HTMLFormElement': Tidalfast's page cannot be navigated.", "NotSupportedError");
 	});
@@ -1011,6 +1074,14 @@
 	});
 	const AP = P("HTMLAnchorElement");
 	reflectAll(AP, { download: str("download"), ping: str("ping"), hreflang: str("hreflang"), referrerPolicy: str("referrerpolicy"), coords: str("coords"), charset: str("charset"), rev: str("rev"), shape: str("shape"), relList: tokens("rel", "_relList") });
+	// A link as text is where it goes.
+	Object.defineProperty(AP, "toString", {
+		configurable: true,
+		writable: true,
+		value() {
+			return this.href;
+		},
+	});
 	put(AP, "text", {
 		get() {
 			return this.textContent;
@@ -1032,7 +1103,7 @@
 	for (const k of ["x", "y"])
 		add(ImgP, k, {
 			get() {
-				const r = this.getBoundingClientRect();
+				const r = this._laidRect();
 				return Math.round(k === "x" ? r.left + (g.scrollX ?? 0) : r.top + (g.scrollY ?? 0));
 			},
 		});
@@ -1515,29 +1586,43 @@
 		this._attrNodes?.delete(a.name);
 		return a;
 	});
-	// `attributes` lists Attr nodes with NamedNodeMap's methods.
+	class NamedNodeMap extends Array {
+		static get [Symbol.species]() {
+			return Array;
+		}
+		item(i) {
+			return this[Number(i) >>> 0] ?? null;
+		}
+		getNamedItem(n) {
+			return this._of.getAttributeNode(n);
+		}
+		getNamedItemNS(_ns, n) {
+			return this._of.getAttributeNode(n);
+		}
+		setNamedItem(a) {
+			return this._of.setAttributeNode(a);
+		}
+		setNamedItemNS(a) {
+			return this._of.setAttributeNode(a);
+		}
+		removeNamedItem(n) {
+			const a = this._of.getAttributeNode(n);
+			if (!a) throw domErr(`Failed to execute 'removeNamedItem' on 'NamedNodeMap': No item with name '${n}' was found.`, "NotFoundError");
+			return this._of.removeAttributeNode(a);
+		}
+		removeNamedItemNS(_ns, n) {
+			return this.removeNamedItem(n);
+		}
+	}
+	g.NamedNodeMap = NamedNodeMap;
+	// `attributes` lists Attr nodes.
 	Object.defineProperty(E, "attributes", {
 		get() {
 			const el = this;
 			const list = [...el._attrs.keys()].map((n) => attrNode(el, n));
 			for (const a of list) a._value = el.getAttribute(a.name);
-			return Object.assign(list, {
-				item: (i) => list[i] ?? null,
-				getNamedItem: (n) => el.getAttributeNode(n),
-				getNamedItemNS: (_ns, n) => el.getAttributeNode(n),
-				setNamedItem: (a) => el.setAttributeNode(a),
-				setNamedItemNS: (a) => el.setAttributeNode(a),
-				removeNamedItem: (n) => {
-					const a = el.getAttributeNode(n);
-					if (!a) throw domErr(`Failed to execute 'removeNamedItem' on 'NamedNodeMap': No item with name '${n}' was found.`, "NotFoundError");
-					return el.removeAttributeNode(a);
-				},
-				removeNamedItemNS: (_ns, n) => {
-					const a = el.getAttributeNode(n);
-					if (!a) throw domErr(`Failed to execute 'removeNamedItemNS' on 'NamedNodeMap': No item with name '${n}' was found.`, "NotFoundError");
-					return el.removeAttributeNode(a);
-				},
-			});
+			Object.defineProperty(list, "_of", { value: el });
+			return Object.setPrototypeOf(list, NamedNodeMap.prototype);
 		},
 		configurable: true,
 	});
@@ -2128,9 +2213,9 @@
 	} catch {}
 
 	// Standard browser WebSocket client backed by Rust (`src/luna/ws.rs`).
-	const wsMap = new Map();
+	const wsMap = new L.Lasting((ws) => ws.close());
 	const wsProtoToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-	const wsCall = (op, owner, extra) => L.callOp(op, owner ? { plugin: owner, ...extra } : extra);
+	const wsCall = (op, ws, extra) => L.callOp(op, { plugin: L.ownerOf(ws), ...extra });
 	class WebSocket extends g.EventTarget {
 		constructor(url, protocols = []) {
 			super();
@@ -2164,11 +2249,11 @@
 			this._extensions = "";
 			this._bufferedAmount = 0;
 			this._binaryType = "blob";
-			this._owner = L.pluginFromStack?.() ?? L.running ?? "";
+			L.setOwner(this, L.currentPlugin());
 			this._handle = 0;
 			this._on = { open: null, message: null, error: null, close: null };
 			try {
-				const h = wsCall("ws.open", this._owner, { url: this._url, protocols: list });
+				const h = wsCall("ws.open", this, { url: this._url, protocols: list });
 				this._handle = h;
 				wsMap.set(h, this);
 			} catch {
@@ -2202,23 +2287,23 @@
 			if (this._readyState === 0) throw domErr("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", "InvalidStateError");
 			if (this._readyState >= 2 || !this._handle) return;
 			if (typeof data === "string") {
-				wsCall("ws.send", this._owner, { handle: this._handle, text: data });
+				wsCall("ws.send", this, { handle: this._handle, text: data });
 				return;
 			}
 			if (data instanceof g.Blob) {
 				const handle = this._handle;
 				data.arrayBuffer().then((buf) => {
 					if (this._readyState !== 1 || this._handle !== handle) return;
-					wsCall("ws.send", this._owner, { handle, binary: L.b64enc(new Uint8Array(buf)) });
+					wsCall("ws.send", this, { handle, binary: L.b64enc(new Uint8Array(buf)) });
 				}).catch(L.reportError);
 				return;
 			}
 			if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
 				const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-				wsCall("ws.send", this._owner, { handle: this._handle, binary: L.b64enc(bytes) });
+				wsCall("ws.send", this, { handle: this._handle, binary: L.b64enc(bytes) });
 				return;
 			}
-			wsCall("ws.send", this._owner, { handle: this._handle, text: String(data) });
+			wsCall("ws.send", this, { handle: this._handle, text: String(data) });
 		}
 		close(code, reason) {
 			let c;
@@ -2239,7 +2324,7 @@
 			this._readyState = 2;
 			if (this._handle) {
 				try {
-					wsCall("ws.close", this._owner, { handle: this._handle, ...(c !== undefined ? { code: c } : {}), reason: r });
+					wsCall("ws.close", this, { handle: this._handle, ...(c !== undefined ? { code: c } : {}), reason: r });
 				} catch {
 					this._finishClose(1006, "", false);
 				}
@@ -2247,7 +2332,7 @@
 		}
 		_fire(type, ev) {
 			const prev = L.running;
-			if (this._owner) L.running = this._owner;
+			L.running = L.ownerOf(this) ?? prev;
 			try {
 				ev.target ??= this;
 				ev.currentTarget = this;
@@ -2305,10 +2390,10 @@
 	consts([WebSocket, WebSocket.prototype], { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
 	g.WebSocket = WebSocket;
 	if (g.window && g.window !== g) g.window.WebSocket = WebSocket;
-	g.__luna_ws = (handle, kind, data, code, wasClean) => wsMap.get(handle)?._event(kind, data, code, wasClean);
+	g.__luna_ws = (handle, kind, data, code, wasClean) => wsMap.tells(handle)?._event(kind, data, code, wasClean);
 	L.wsCloseAll = (plugin) => {
 		for (const ws of [...wsMap.values()]) {
-			if (ws._owner === plugin) {
+			if (L.ownerOf(ws) === plugin) {
 				try {
 					ws.close(1000);
 				} catch {}

@@ -20,6 +20,9 @@ pub mod downloads;
 pub mod equalizer;
 pub mod explore;
 pub mod feed;
+mod font_stamp;
+#[cfg(test)]
+mod header_art_tests;
 pub mod home;
 mod home_feeds;
 pub mod insights;
@@ -31,12 +34,19 @@ pub(crate) mod luna_settings;
 mod luna_video;
 mod lyrics;
 pub mod lyrics_follow;
+#[cfg(test)]
+mod menu_box_tests;
 pub mod menus;
 mod motion_events;
 pub(crate) mod now_playing;
 mod now_playing_video;
+mod on_region;
+#[cfg(test)]
+mod on_region_tests;
 pub mod own_profile;
 pub mod page_options;
+#[cfg(test)]
+mod plugins_over_native_tests;
 
 /// Whether a music video's picture-in-picture window is open (tests).
 #[cfg(test)]
@@ -66,6 +76,11 @@ pub mod sidebar;
 pub mod skeleton;
 pub mod sticky;
 pub mod studio;
+mod theme_boxes;
+#[cfg(test)]
+mod theme_boxes_tests;
+#[cfg(test)]
+mod theme_edges_tests;
 pub mod theme_gradient;
 pub mod theme_layout;
 pub mod theme_motion;
@@ -75,6 +90,7 @@ pub mod theme_studio;
 mod tidal_parity_tests;
 pub mod titlebar;
 pub mod topbar;
+mod typing;
 mod update;
 pub mod upload_record;
 pub mod uploads;
@@ -123,6 +139,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // Backgrounds Luna theme plugins set on the page, under everything.
     plugin_dom::paint_page(ui);
+    skeleton::hold_still(ctx, !app.network_reachable);
     let connecting = matches!(app.auth, AuthStatus::Connecting | AuthStatus::Starting)
         || (app.is_connected() && app.user.is_none());
     // Over the page's own background, like the title bar it pushes down.
@@ -205,11 +222,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // it to the window's bottom and shows round it, so the bar is drawn
     // after the page. Its room is kept for the panels beside the page.
     let page_under_bar = !covered
-        && (native.as_deref().is_some_and(|nt| {
-            nt.player_bar_floating().is_some() || (slide <= 0.0 && nt.has_page_under_bar())
-        }) || (native.is_none()
-            && (player_bar::page_runs_under(ctx)
-                || (slide <= 0.0 && player_bar::glass_filters_page(&app.palette)))));
+        && (player_bar::page_runs_under(ctx)
+            || (slide <= 0.0 && player_bar::glass_filters_page(&app.palette)));
     if page_under_bar {
         player_bar::keep_room(ui);
     } else {
@@ -337,16 +351,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     toasts(app, ctx, player_bar::reserved_height(ctx) + 16.0);
     // Now Playing paints over a dark backdrop even in Light mode (unless a
     // theme explicitly lightens it), so keep window caption buttons high-contrast.
-    let native_light_np = native
-        .as_deref()
-        .is_some_and(|nt| nt.override_now_playing_bg && !nt.dark);
-    let controls_palette = if view
-        && !native_light_np
-        && (app.palette.dark || !plugin_dom::now_playing_is_light_themed(ctx))
-    {
-        theme::Palette::dark()
-    } else {
-        app.palette
+    let controls_palette = {
+        use crate::native_theme::RegionKind;
+        if view {
+            now_playing::title_palette(app, ctx)
+        } else if titlebar::visible(ctx) {
+            on_region::palette(&app.palette, RegionKind::Titlebar)
+        } else if app.theme_studio.is_open() {
+            app.palette
+        } else if app.show_lyrics_panel {
+            on_region::beside_page(&app.palette)
+        } else {
+            on_region::palette(&app.palette, RegionKind::Topbar)
+        }
     };
     window_controls(ui, &controls_palette, app.locale);
     window_resize(ui);
@@ -424,18 +441,25 @@ fn now_playing_sliding(
 
 /// The main window's narrowest width with these panels open: their least
 /// widths and the page's.
-fn main_min_width(page: f32, sidebar: bool, right_panel: bool) -> f32 {
+fn main_min_width(page: f32, sidebar: bool, beside: f32) -> f32 {
     let sidebar = if sidebar {
         SIDEBAR_MIN_WIDTH
     } else {
         sidebar::RAIL_WIDTH
     };
-    let right = if right_panel {
-        theme::SIDE_PANEL_MIN_WIDTH
-    } else {
-        0.0
-    };
-    (sidebar + right + page).max(crate::window::MAIN_MIN_SIZE[0])
+    (sidebar + beside + page).max(crate::window::MAIN_MIN_SIZE[0])
+}
+
+/// The least width of what is docked right of the page.
+pub(crate) fn docked_beside_page(app: &App) -> f32 {
+    let mut width = 0.0;
+    if app.show_lyrics_panel {
+        width += theme::SIDE_PANEL_MIN_WIDTH;
+    }
+    if app.theme_studio.is_open() {
+        width += theme_studio::PANEL_WIDTH;
+    }
+    width
 }
 
 /// A plugin's limit on the window's smallest size (SmallWindow's
@@ -476,9 +500,9 @@ fn plugin_window_minimum(ctx: &Context) -> bool {
     true
 }
 
-/// Raise the window's minimum width while the Queue or Lyrics panel is open,
-/// so even at its narrowest the page beside the panels keeps the room its
-/// top bar needs (#624), and lower it again once they close. Window managers
+/// Raise the window's minimum width while the Lyrics or Customize are docked
+/// beside the page, so even at its narrowest the page keeps the room its top
+/// bar needs (#624), and lower it again once they close. Window managers
 /// that tile ignore the minimum; the panels still give way there.
 fn keep_room_for_panels(app: &App, ctx: &Context) {
     if crate::window::fixed_size() {
@@ -490,7 +514,7 @@ fn keep_room_for_panels(app: &App, ctx: &Context) {
     let width = main_min_width(
         topbar::least_width(ctx),
         app.settings.sidebar_visible,
-        app.show_lyrics_panel,
+        docked_beside_page(app),
     )
     .round();
     let id = Id::new("main-min-width");
@@ -595,8 +619,14 @@ pub(crate) struct CoverBackdrop {
 pub(crate) fn cover_backdrop(app: &mut App) -> Option<CoverBackdrop> {
     // TIDAL draws the art in its dark scheme whatever colours a theme
     // gives the page: TidalCustomTheme's pink page keeps the album's art
-    // under its header.
-    if !(app.palette.dark || app.scheme_dark()) {
+    // under its header. A light native theme's page has dark hero words,
+    // so gate on `app.palette.dark` when a native theme is active.
+    let dark = if crate::native_theme::is_active() {
+        app.palette.dark
+    } else {
+        app.palette.dark || app.scheme_dark()
+    };
+    if !dark {
         return None;
     }
     let album = matches!(app.page(), Page::Album(_) | Page::AlbumCredits(_));
@@ -655,8 +685,17 @@ const BLURRED_VEIL: f32 = 0.4;
 pub(crate) fn cover_backdrop_rect(page: Rect) -> Rect {
     let height =
         plugin_dom::before_height(crate::luna::dom_anchors::keys::PAGE_DATA, page.height())
-            .unwrap_or(COVER_BACKDROP_HEIGHT);
+            .unwrap_or(if native_header_art().full_height {
+                page.height()
+            } else {
+                COVER_BACKDROP_HEIGHT
+            });
     Rect::from_min_size(page.min, vec2(page.width(), height))
+}
+
+/// What the native theme makes of the header art.
+fn native_header_art() -> crate::native_theme::HeaderArtSpec {
+    crate::native_theme::active().map_or_else(Default::default, |nt| nt.header_art)
 }
 
 /// TIDAL's header art box: the page's top 450 points.
@@ -672,7 +711,8 @@ const COVER_BACKDROP_BLUR: f32 = 50.0;
 /// top 450 points, under black fading to solid black at the foot. An
 /// album's cover is laid as it is under 60 % black; a playlist's, mix's or
 /// radio's is blurred 50 px under 40 %, painted from a pre-blurred small
-/// texture.
+/// texture. TIDAL's page is as black as that foot; a native theme's may be a
+/// colour, a gradient or a picture, so there the cover fades into it.
 fn paint_cover_backdrop(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -682,13 +722,17 @@ fn paint_cover_backdrop(
 ) {
     let header = cover_backdrop_rect(page);
     let key = crate::luna::dom_anchors::keys::PAGE_DATA;
+    let theme = native_header_art();
     // A playlist's box is blurred as a whole, a theme's own `filter` on it
     // in TIDAL's place: its foot runs on below it, about three blurs.
-    let blur = plugin_dom::before_blur(key).unwrap_or(if backdrop.sharp.is_none() {
-        COVER_BACKDROP_BLUR
-    } else {
-        0.0
-    });
+    let blur =
+        plugin_dom::before_blur(key)
+            .or(theme.blur_px)
+            .unwrap_or(if backdrop.sharp.is_none() {
+                COVER_BACKDROP_BLUR
+            } else {
+                0.0
+            });
     let reach = Rect::from_min_max(header.min, pos2(header.max.x, header.max.y + 3.0 * blur));
     let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(header));
     // `main` clips at its padding box, left of the content's own clip.
@@ -705,12 +749,22 @@ fn paint_cover_backdrop(
     } else {
         reach.intersect(clip)
     });
+    let foot = if crate::native_theme::is_active() {
+        Color32::TRANSPARENT
+    } else {
+        Color32::BLACK
+    };
     // Themes restyle that box (`[class^=_dataContainer_]::before`): drop
     // the art, tint it, frost it.
-    if !plugin_dom::before_image_removed(key) {
+    if !theme.hidden && !plugin_dom::before_image_removed(key) {
         let art = app.backend.art().clone();
         let start = paint_list_end(&layer);
-        let own = plugin_dom::before_art(key);
+        let own = plugin_dom::before_art(key).or_else(|| {
+            (theme.plain || theme.brightness.is_some()).then(|| plugin_dom::BeforeArt {
+                cover_alone: theme.plain,
+                brightness: theme.brightness.unwrap_or(1.0),
+            })
+        });
         // A theme's own `blur()` on an album's box (Abyss Neptune's
         // `blur(10px) brightness(0.4)`): the cover blurred by that much at the
         // size the box shows it (`cover`, a square cover as wide as the box's
@@ -752,7 +806,7 @@ fn paint_cover_backdrop(
             } else {
                 BLURRED_VEIL
             };
-            let shade = tinted.unwrap_or_else(|| widgets::veil_shade(veil));
+            let shade = tinted.unwrap_or_else(|| widgets::veil_shade(veil, foot));
             let shade = own.map_or(shade, |own| own.shade(shade));
             // A playlist's box shows the cover's top (no
             // `background-position`), an album's its middle.
@@ -764,19 +818,17 @@ fn paint_cover_backdrop(
             widgets::paint_cover_wash_blurred(&layer, &texture, header, shade, blur, position);
         } else if let (true, Some(own)) = (sharp, own) {
             // The theme's own picture or brightness on the box.
-            let (top, foot) = own.shade(tinted.unwrap_or_else(|| widgets::veil_shade(ALBUM_VEIL)));
+            let (top, foot) =
+                own.shade(tinted.unwrap_or_else(|| widgets::veil_shade(ALBUM_VEIL, foot)));
             let end = paint_list_end(&layer);
             widgets::multiply_painted(&layer, start, end, header, top, foot);
         } else if let Some((top, foot)) = tinted {
             let end = paint_list_end(&layer);
             widgets::multiply_painted(&layer, start, end, header, top, foot);
         } else if sharp {
-            widgets::paint_vertical_gradient(
-                &layer,
-                header,
-                Color32::from_black_alpha((ALBUM_VEIL * 255.0) as u8),
-                Color32::BLACK,
-            );
+            let (top, foot) = widgets::veil_shade(ALBUM_VEIL, foot);
+            let end = paint_list_end(&layer);
+            widgets::multiply_painted(&layer, start, end, header, top, foot);
         } else if let Some(texture) = app.softened_covers.wash(ui.ctx(), &art, &backdrop.url) {
             // Until the large copy is in, the blurred one stands in.
             let veil = if backdrop.sharp.is_some() {
@@ -793,7 +845,7 @@ fn paint_cover_backdrop(
             } else {
                 None
             };
-            let shade = tokens.unwrap_or_else(|| widgets::veil_shade(veil));
+            let shade = tokens.unwrap_or_else(|| widgets::veil_shade(veil, foot));
             let shade = own.map_or(shade, |own| own.shade(shade));
             // A playlist's box sets no `background-position` (TIDAL 2.47.0's
             // `._dataContainer_9f47346::before`): the cover's top shows, the
@@ -838,6 +890,14 @@ fn padded(mut room: Rect, pad: f32) -> Rect {
 /// down (under a floating player bar); `pad` points of `#main`'s left
 /// padding lie left of that room, inside its clip.
 fn central(app: &mut App, ui: &mut egui::Ui, under: f32, pad: f32) -> egui::Id {
+    let palette = app.palette;
+    app.palette = plugin_dom::over_picture(palette);
+    let id = central_page(app, ui, under, pad);
+    app.palette = palette;
+    id
+}
+
+fn central_page(app: &mut App, ui: &mut egui::Ui, under: f32, pad: f32) -> egui::Id {
     if under <= 0.0 {
         return page_panel(app, ui, 0.0);
     }
@@ -895,9 +955,10 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) -> egui::Id {
             if plugin_dom::clears_fill(crate::luna::dom_anchors::keys::MAIN) {
                 Color32::TRANSPARENT
             } else {
+                let key = crate::luna::dom_anchors::keys::MAIN;
                 let fill = nt.main_surface_fill();
-                if fill.a() == 255 {
-                    plugin_dom::surface(crate::luna::dom_anchors::keys::MAIN, fill)
+                if fill.a() == 255 || plugin_dom::fill(key).is_some() {
+                    plugin_dom::surface(key, fill)
                 } else {
                     fill
                 }
@@ -990,10 +1051,9 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) -> egui::Id {
             // page under it (the header is drawn over the page then). With a
             // frosted NativeTheme topbar, content also scrolls underneath so
             // GPU backdrop blur filters live scrolled page content.
-            let native_topbar_glass = native.as_deref().is_some_and(|nt| {
-                nt.region(crate::native_theme::RegionKind::Topbar)
-                    .has_glass()
-            });
+            let native_topbar_glass =
+                plugin_dom::native_shell(crate::native_theme::RegionKind::Topbar)
+                    .is_some_and(|nt| nt.region.has_glass());
             let under_header = if native_topbar_glass {
                 (body.top() - rect.top()).max(0.0)
             } else if native.is_some() {
@@ -1479,6 +1539,12 @@ pub(super) fn window_controls_reservation(
     controls_reservation(custom, fullscreen, queue, lyrics, topbar_width, width)
 }
 
+/// Where a panel at the window's right edge starts: under the title bar, or
+/// under the window's own buttons where they lie over the page.
+pub(super) fn right_dock_top(ctx: &egui::Context) -> f32 {
+    titlebar::height(ctx) + window_controls_reservation(ctx, true, false, 0.0).queue_top
+}
+
 /// Draws caption controls over the outermost header on both Windows and Linux.
 pub fn window_controls(ui: &mut egui::Ui, palette: &theme::Palette, locale: crate::i18n::Locale) {
     use crate::i18n::gettext;
@@ -1845,16 +1911,9 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
         return;
     }
     let native = crate::native_theme::active();
-    let raw_fill = native.as_deref().map_or(app.palette.overlay, |nt| {
-        let reg = nt.region(crate::native_theme::RegionKind::Menu);
-        if reg.has_fill {
-            reg.fill
-        } else {
-            nt.palette.overlay
-        }
-    });
-    let eff_fill = crate::native_theme::resolve::composite_over(raw_fill, app.palette.window);
-    let mut palette = dialogs::overlay_palette(&app.palette, eff_fill);
+    let own = on_region::popup(&app.palette);
+    let eff_fill = crate::native_theme::resolve::composite_over(own.overlay, own.window);
+    let mut palette = dialogs::overlay_palette(&own, eff_fill);
     palette.text = crate::native_theme::ensure_contrast(palette.text, eff_fill, 4.5);
     palette.dim = crate::native_theme::ensure_contrast(palette.dim, eff_fill, 3.0);
     palette.accent = crate::native_theme::ensure_contrast(palette.accent, eff_fill, 3.0);
@@ -1961,10 +2020,11 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
                 let radius = native.as_deref().map_or(CornerRadius::same(16), |nt| {
                     CornerRadius::same(nt.corners.popup.clamp(0.0, 255.0).round() as u8)
                 });
-                let native_stroke = native
+                let own = Stroke::new(1.0, palette.outline);
+                let menu = crate::native_theme::RegionKind::Menu;
+                let stroke = native
                     .as_deref()
-                    .and_then(crate::native_theme::paint::region_stroke);
-                let stroke = native_stroke.unwrap_or_else(|| Stroke::new(1.0, palette.outline));
+                    .map_or(own, |nt| nt.edge_of(menu).stroke(own));
                 let mut painted = false;
                 if let Some(nt) = native.as_deref() {
                     let reg = nt.region(crate::native_theme::RegionKind::Menu);
@@ -1987,7 +2047,8 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
                             crate::native_theme::RegionKind::Menu,
                             nt,
                         );
-                        if painted && native_stroke.is_none() {
+                        let edged = nt.edge_of(crate::native_theme::RegionKind::Menu).is_said();
+                        if painted && !edged {
                             ui.painter().rect_stroke(
                                 rect,
                                 radius,
@@ -2623,6 +2684,86 @@ mod tests {
             "scroll jumped on floating/frosted -> docked switch: {before} -> {after_docked}"
         );
 
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cover_backdrop_stays_off_for_light_native_theme_in_dark_scheme() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                crate::native_theme::clear();
+            }
+        }
+        let _guard = ResetGuard;
+        let root = crate::paths::unique_test_dir("cover-backdrop-light-native");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app.reveal_theme_changes = false;
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("album:alb0"), None);
+        // Put the app/OS scheme in Dark so `app.scheme_dark() == true`.
+        app.apply(
+            crate::model::Action::SetTheme(crate::settings::ThemeChoice::Dark),
+            &ctx,
+        );
+        assert!(app.scheme_dark());
+
+        // Without a native theme, dark scheme keeps cover backdrop even on a light palette.
+        crate::native_theme::clear();
+        app.palette = theme::Palette::light();
+        assert!(cover_backdrop(&mut app).is_some());
+
+        // With a light native theme active under Dark scheme, cover backdrop must be off.
+        let light_native = crate::native_theme::resolve_variant(
+            "test:light-native".into(),
+            &crate::native_theme::ThemeVariant::default(),
+            false,
+            1,
+        );
+        assert!(!light_native.palette.dark);
+        app.palette = light_native.palette;
+        crate::native_theme::set(Some(Arc::new(light_native)));
+        assert!(
+            cover_backdrop(&mut app).is_none(),
+            "light native theme in dark scheme must not paint dark-veiled header art"
+        );
+
+        // With a dark native theme active under Light scheme, cover backdrop stays on.
+        app.apply(
+            crate::model::Action::SetTheme(crate::settings::ThemeChoice::Light),
+            &ctx,
+        );
+        assert!(!app.scheme_dark());
+        let dark_native = crate::native_theme::resolve_variant(
+            "test:dark-native".into(),
+            &crate::native_theme::ThemeVariant::default(),
+            true,
+            2,
+        );
+        assert!(dark_native.palette.dark);
+        app.palette = dark_native.palette;
+        crate::native_theme::set(Some(Arc::new(dark_native)));
+        assert!(cover_backdrop(&mut app).is_some());
+
+        crate::native_theme::clear();
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

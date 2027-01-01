@@ -3,6 +3,7 @@
 //   __op(name, json, plugin) -> json    synchronous host operations
 //   __op_async(name, json, id, plugin)  asynchronous host operations, resolved through __luna_resolve
 //   __caller() -> plugin name           the plugin whose code is innermost on the live stack
+//   __alone(plugin) -> boolean          whether all code on the live stack is that plugin's (the plugins' own runtime)
 //   __eval(code, filename)              evaluate shim-made code under a module name
 //   __utf8_enc(str) -> ArrayBuffer, __utf8_dec(ArrayBuffer, offset, length) -> string
 //   __b64_enc(ArrayBuffer, offset, length) -> string, __b64_dec(string) -> ArrayBuffer
@@ -19,457 +20,11 @@
 	if (!g.__lunaWorker) g.window = g;
 	g.self = g;
 	g.global = g;
-	// QuickJS has no Intl: its Number#toLocaleString is toString. TIDAL's
-	// Chromium groups thousands ("1,530", Tidal Tags' "1,530kb/s") and
-	// keeps at most three decimals unless the options say otherwise.
-	Object.defineProperty(Number.prototype, "toLocaleString", {
-		configurable: true,
-		writable: true,
-		value: function toLocaleString(_locales, options) {
-			const n = Number(this);
-			if (Number.isNaN(n)) return "NaN";
-			if (!Number.isFinite(n)) return n > 0 ? "∞" : "-∞";
-			const o = options ?? {};
-			const minF = Math.min(20, Math.max(0, Number(o.minimumFractionDigits ?? 0) || 0));
-			const maxF = Math.min(20, Math.max(minF, Number(o.maximumFractionDigits ?? Math.max(minF, 3)) || 0));
-			const fixed = Math.abs(n).toFixed(maxF);
-			let [whole, frac = ""] = fixed.split(".");
-			frac = frac.replace(/0+$/, "");
-			while (frac.length < minF) frac += "0";
-			if (o.useGrouping !== false) whole = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-			return (n < 0 && Number(fixed) !== 0 ? "-" : "") + whole + (frac ? `.${frac}` : "");
-		},
-	});
-	// Nor are its dates' toLocale*String options read: TIDAL's Chromium
-	// (en-US) writes `{ hour: "2-digit", minute: "2-digit" }` as "02:29 PM"
-	// where QuickJS gave "14:29:07" with seconds (DownloadManager's taskbar
-	// clock). The en-US forms of the options plugins use: hour, minute,
-	// second, hour12/hourCycle, weekday, day, month, year, timeZone UTC.
-	{
-		const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-		const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-		const parts = (d, o) => {
-			const utc = /^(utc|gmt|etc\/utc)$/i.test(String(o?.timeZone ?? ""));
-			return utc
-				? { y: d.getUTCFullYear(), mo: d.getUTCMonth(), da: d.getUTCDate(), wd: d.getUTCDay(), h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds() }
-				: { y: d.getFullYear(), mo: d.getMonth(), da: d.getDate(), wd: d.getDay(), h: d.getHours(), mi: d.getMinutes(), s: d.getSeconds() };
-		};
-		const pad = (n) => String(n).padStart(2, "0");
-		const num = (n, style) => (style === "2-digit" ? pad(n % 100) : String(n));
-		const timeOf = (p, o) => {
-			let { hour, minute, second } = o;
-			if (hour === undefined && minute === undefined && second === undefined) [hour, minute, second] = ["numeric", "2-digit", "2-digit"];
-			const twelve = o.hour12 !== undefined ? !!o.hour12 : !/^h(23|24)$/.test(String(o.hourCycle ?? ""));
-			const out = [];
-			if (hour !== undefined) {
-				const h = twelve ? p.h % 12 || 12 : p.h;
-				out.push(twelve ? num(h, hour) : pad(h));
-			}
-			if (minute !== undefined) out.push(hour !== undefined || second !== undefined ? pad(p.mi) : num(p.mi, minute));
-			if (second !== undefined) out.push(out.length ? pad(p.s) : num(p.s, second));
-			let text = out.join(":");
-			if (hour !== undefined && twelve) text += p.h < 12 ? " AM" : " PM";
-			return text;
-		};
-		const dateOf = (p, o) => {
-			let { weekday, day, month, year } = o;
-			if (weekday === undefined && day === undefined && month === undefined && year === undefined) [day, month, year] = ["numeric", "numeric", "numeric"];
-			const y = year === undefined ? "" : year === "2-digit" ? pad(p.y % 100) : String(p.y);
-			let text;
-			if (month === "long" || month === "short" || month === "narrow") {
-				const name = month === "long" ? MONTHS[p.mo] : month === "short" ? MONTHS[p.mo].slice(0, 3) : MONTHS[p.mo][0];
-				text = [name, day === undefined ? "" : ` ${num(p.da, day)}`, y === "" ? "" : day === undefined ? ` ${y}` : `, ${y}`].join("");
-			} else {
-				text = [month === undefined ? null : num(p.mo + 1, month), day === undefined ? null : num(p.da, day), y === "" ? null : y].filter((v) => v !== null).join("/");
-			}
-			if (weekday !== undefined) {
-				const w = weekday === "long" ? DAYS[p.wd] : weekday === "short" ? DAYS[p.wd].slice(0, 3) : DAYS[p.wd][0];
-				text = text ? `${w}, ${text}` : w;
-			}
-			return text;
-		};
-		const define = (name, fn) =>
-			Object.defineProperty(Date.prototype, name, {
-				configurable: true,
-				writable: true,
-				value: {
-					[name](_locales, options) {
-						if (Number.isNaN(this.getTime())) return "Invalid Date";
-						return fn(parts(this, options), options ?? {});
-					},
-				}[name],
-			});
-		const hasTime = (o) => o.hour !== undefined || o.minute !== undefined || o.second !== undefined;
-		const hasDate = (o) => o.weekday !== undefined || o.day !== undefined || o.month !== undefined || o.year !== undefined;
-		define("toLocaleTimeString", (p, o) => (hasDate(o) ? `${dateOf(p, o)}, ` : "") + timeOf(p, o));
-		define("toLocaleDateString", (p, o) => dateOf(p, o) + (hasTime(o) ? `, ${timeOf(p, o)}` : ""));
-		define("toLocaleString", (p, o) => {
-			if (!hasTime(o) && !hasDate(o)) return `${dateOf(p, o)}, ${timeOf(p, o)}`;
-			const parts = [];
-			if (hasDate(o)) parts.push(dateOf(p, o));
-			if (hasTime(o)) parts.push(timeOf(p, o));
-			return parts.join(", ");
-		});
-		// Lightweight Intl shim for QuickJS (NumberFormat, DateTimeFormat,
-		// RelativeTimeFormat, Collator, Segmenter, DisplayNames, PluralRules, ListFormat).
-		if (typeof g.Intl === "undefined") {
-			const canonicalLocale = (loc) => {
-				if (!loc) return "en-US";
-				const raw = Array.isArray(loc) ? loc[0] : loc;
-				const s = String(raw ?? "en-US").replace(/_/g, "-").trim();
-				if (!s) return "en-US";
-				const segs = s.split("-");
-				return segs
-					.map((p, i) => (i === 0 ? p.toLowerCase() : p.length === 2 ? p.toUpperCase() : p.length === 4 ? p[0].toUpperCase() + p.slice(1).toLowerCase() : p))
-					.join("-");
-			};
-			const CURRENCY_SYM = { USD: "$", EUR: "€", GBP: "£", JPY: "¥", CNY: "¥", CAD: "CA$", AUD: "A$", KRW: "₩", INR: "₹", BRL: "R$", CHF: "CHF\u00a0", SEK: "kr\u00a0", NOK: "kr\u00a0", PLN: "zł\u00a0" };
-			const UNIT_LABEL = {
-				second: ["second", "seconds", "sec", "s"],
-				minute: ["minute", "minutes", "min", "m"],
-				hour: ["hour", "hours", "hr", "h"],
-				day: ["day", "days", "day", "d"],
-				week: ["week", "weeks", "wk", "w"],
-				month: ["month", "months", "mo", "mo"],
-				quarter: ["quarter", "quarters", "qtr", "q"],
-				year: ["year", "years", "yr", "y"],
-				byte: ["byte", "bytes", "byte", "B"],
-				kilobyte: ["kilobyte", "kilobytes", "kB", "kB"],
-				megabyte: ["megabyte", "megabytes", "MB", "MB"],
-				gigabyte: ["gigabyte", "gigabytes", "GB", "GB"],
-				percent: ["percent", "percent", "%", "%"],
-			};
-			class NumberFormat {
-				constructor(locales, options = {}) {
-					this._locale = canonicalLocale(locales);
-					this._opts = { style: "decimal", useGrouping: true, ...options };
-				}
-				static supportedLocalesOf(locales) {
-					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
-				}
-				resolvedOptions() {
-					const o = this._opts;
-					return {
-						locale: this._locale,
-						numberingSystem: "latn",
-						style: o.style ?? "decimal",
-						currency: o.currency,
-						unit: o.unit,
-						useGrouping: o.useGrouping !== false,
-						minimumIntegerDigits: o.minimumIntegerDigits ?? 1,
-						minimumFractionDigits: o.minimumFractionDigits ?? (o.style === "currency" ? 2 : 0),
-						maximumFractionDigits: o.maximumFractionDigits ?? (o.style === "currency" ? 2 : o.style === "percent" ? 0 : 3),
-						notation: o.notation ?? "standard",
-						signDisplay: o.signDisplay ?? "auto",
-					};
-				}
-				format(value) {
-					let n = Number(value);
-					if (Number.isNaN(n)) return "NaN";
-					if (!Number.isFinite(n)) return n > 0 ? "∞" : "-∞";
-					const o = this._opts;
-					if (o.style === "percent") n *= 100;
-					let suffix = "";
-					if (o.notation === "compact") {
-						const abs = Math.abs(n);
-						if (abs >= 1e12) { n /= 1e12; suffix = o.compactDisplay === "long" ? " trillion" : "T"; }
-						else if (abs >= 1e9) { n /= 1e9; suffix = o.compactDisplay === "long" ? " billion" : "B"; }
-						else if (abs >= 1e6) { n /= 1e6; suffix = o.compactDisplay === "long" ? " million" : "M"; }
-						else if (abs >= 1e3) { n /= 1e3; suffix = o.compactDisplay === "long" ? " thousand" : "K"; }
-					} else if (o.notation === "scientific") {
-						return n.toExponential(o.maximumFractionDigits ?? 3).replace("e", "E");
-					}
-					const defaultMin = o.style === "currency" ? 2 : 0;
-					const defaultMax = o.style === "currency" ? 2 : o.style === "percent" ? 0 : o.notation === "compact" ? 1 : 3;
-					const minF = Math.min(20, Math.max(0, Number(o.minimumFractionDigits ?? defaultMin) || 0));
-					const maxF = Math.min(20, Math.max(minF, Number(o.maximumFractionDigits ?? Math.max(minF, defaultMax)) || 0));
-					const fixed = Math.abs(n).toFixed(maxF);
-					let [whole, frac = ""] = fixed.split(".");
-					frac = frac.replace(/0+$/, "");
-					while (frac.length < minF) frac += "0";
-					const minInt = Math.max(1, Number(o.minimumIntegerDigits ?? 1) || 1);
-					while (whole.length < minInt) whole = `0${whole}`;
-					if (o.useGrouping !== false) whole = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-					const isNeg = n < 0 && Number(fixed) !== 0;
-					const sign = o.signDisplay === "never" ? "" : isNeg ? "-" : o.signDisplay === "always" || (o.signDisplay === "exceptZero" && Number(fixed) !== 0) ? "+" : "";
-					const body = whole + (frac ? `.${frac}` : "") + suffix;
-					if (o.style === "percent") return `${sign}${body}%`;
-					if (o.style === "currency") {
-						const code = String(o.currency ?? "USD").toUpperCase();
-						const sym = o.currencyDisplay === "code" ? `${code}\u00a0` : (CURRENCY_SYM[code] ?? `${code}\u00a0`);
-						return `${sign}${sym}${body}`;
-					}
-					if (o.style === "unit" && o.unit) {
-						const info = UNIT_LABEL[String(o.unit).toLowerCase()];
-						const disp = o.unitDisplay ?? "short";
-						const u = info ? (disp === "long" ? (Math.abs(n) === 1 ? info[0] : info[1]) : disp === "narrow" ? info[3] : info[2]) : String(o.unit);
-						return disp === "narrow" ? `${sign}${body}${u}` : `${sign}${body} ${u}`;
-					}
-					return `${sign}${body}`;
-				}
-				formatToParts(value) {
-					const formatted = this.format(value);
-					return [{ type: "literal", value: formatted }];
-				}
-			}
-			class DateTimeFormat {
-				constructor(locales, options = {}) {
-					this._locale = canonicalLocale(locales);
-					const o = { ...options };
-					if (o.dateStyle) {
-						if (o.dateStyle === "full") Object.assign(o, { weekday: "long", year: "numeric", month: "long", day: "numeric" });
-						else if (o.dateStyle === "long") Object.assign(o, { year: "numeric", month: "long", day: "numeric" });
-						else if (o.dateStyle === "medium") Object.assign(o, { year: "numeric", month: "short", day: "numeric" });
-						else if (o.dateStyle === "short") Object.assign(o, { year: "2-digit", month: "numeric", day: "numeric" });
-					}
-					if (o.timeStyle) {
-						if (o.timeStyle === "short") Object.assign(o, { hour: "numeric", minute: "2-digit" });
-						else Object.assign(o, { hour: "numeric", minute: "2-digit", second: "2-digit" });
-					}
-					this._opts = o;
-				}
-				static supportedLocalesOf(locales) {
-					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
-				}
-				resolvedOptions() {
-					return {
-						locale: this._locale,
-						calendar: "gregory",
-						numberingSystem: "latn",
-						timeZone: this._opts.timeZone ?? "UTC",
-						...this._opts,
-					};
-				}
-				format(date = Date.now()) {
-					const d = date instanceof Date ? date : new Date(date);
-					if (Number.isNaN(d.getTime())) throw new RangeError("Invalid time value");
-					const p = parts(d, this._opts);
-					const o = this._opts;
-					if (!hasTime(o) && !hasDate(o)) return dateOf(p, { month: "numeric", day: "numeric", year: "numeric" });
-					const out = [];
-					if (hasDate(o)) out.push(dateOf(p, o));
-					if (hasTime(o)) out.push(timeOf(p, o));
-					return out.join(", ");
-				}
-				formatRange(start, end) {
-					return `${this.format(start)} – ${this.format(end)}`;
-				}
-				formatToParts(date = Date.now()) {
-					return [{ type: "literal", value: this.format(date) }];
-				}
-			}
-			class RelativeTimeFormat {
-				constructor(locales, options = {}) {
-					this._locale = canonicalLocale(locales);
-					this._opts = { numeric: options.numeric ?? "always", style: options.style ?? "long" };
-				}
-				static supportedLocalesOf(locales) {
-					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
-				}
-				resolvedOptions() {
-					return { locale: this._locale, style: this._opts.style, numeric: this._opts.numeric, numberingSystem: "latn" };
-				}
-				format(value, unit) {
-					const v = Number(value);
-					const u = String(unit).replace(/s$/, "").toLowerCase();
-					if (this._opts.numeric === "auto" && v === 0) {
-						if (u === "day") return "today";
-						if (u === "second") return "now";
-						return `this ${u}`;
-					}
-					if (this._opts.numeric === "auto" && Math.abs(v) === 1) {
-						if (u === "day") return v < 0 ? "yesterday" : "tomorrow";
-						return v < 0 ? `last ${u}` : `next ${u}`;
-					}
-					const info = UNIT_LABEL[u] ?? [u, `${u}s`, u, u[0] ?? u];
-					const abs = Math.abs(v);
-					const label = this._opts.style === "narrow" ? info[3] : this._opts.style === "short" ? `${info[2]}.` : abs === 1 ? info[0] : info[1];
-					const numStr = this._opts.style === "narrow" ? `${abs}${label}` : `${abs} ${label}`;
-					return v < 0 ? `${numStr} ago` : `in ${numStr}`;
-				}
-				formatToParts(value, unit) {
-					return [{ type: "literal", value: this.format(value, unit) }];
-				}
-			}
-			class Collator {
-				constructor(locales, options = {}) {
-					this._locale = canonicalLocale(locales);
-					this._opts = { usage: "sort", sensitivity: "variant", ignorePunctuation: false, numeric: false, caseFirst: "false", ...options };
-					this.compare = this.compare.bind(this);
-				}
-				static supportedLocalesOf(locales) {
-					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
-				}
-				resolvedOptions() {
-					return { locale: this._locale, collation: "default", ...this._opts };
-				}
-				compare(a, b) {
-					let sa = String(a ?? "");
-					let sb = String(b ?? "");
-					const { sensitivity, ignorePunctuation, numeric } = this._opts;
-					const norm = (s) => {
-						if (ignorePunctuation) s = s.replace(/[\p{P}\p{S}\s]+/gu, "");
-						if (sensitivity === "base" || sensitivity === "case") s = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-						if (sensitivity === "base" || sensitivity === "accent") s = s.toLowerCase();
-						return s;
-					};
-					sa = norm(sa);
-					sb = norm(sb);
-					if (numeric) {
-						const pa = sa.split(/(\d+)/);
-						const pb = sb.split(/(\d+)/);
-						const len = Math.max(pa.length, pb.length);
-						for (let i = 0; i < len; i++) {
-							const xa = pa[i] ?? "";
-							const xb = pb[i] ?? "";
-							if (xa === xb) continue;
-							if (/^\d+$/.test(xa) && /^\d+$/.test(xb)) {
-								const diff = Number(xa) - Number(xb);
-								if (diff !== 0) return diff < 0 ? -1 : 1;
-							}
-							return xa < xb ? -1 : 1;
-						}
-						return 0;
-					}
-					return sa < sb ? -1 : sa > sb ? 1 : 0;
-				}
-			}
-			class Segmenter {
-				constructor(locales, options = {}) {
-					this._locale = canonicalLocale(locales);
-					this._granularity = options.granularity ?? "grapheme";
-				}
-				static supportedLocalesOf(locales) {
-					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
-				}
-				resolvedOptions() {
-					return { locale: this._locale, granularity: this._granularity };
-				}
-				segment(input) {
-					const str = String(input ?? "");
-					const g = this._granularity;
-					const list = [];
-					if (g === "word") {
-						const re = /[\p{L}\p{N}_]+|[^\p{L}\p{N}_]+/gu;
-						for (let m; (m = re.exec(str)); ) {
-							list.push({ segment: m[0], index: m.index, input: str, isWordLike: /[\p{L}\p{N}]/u.test(m[0]) });
-						}
-					} else if (g === "sentence") {
-						const re = /[^.!?]+[.!?]*\s*/g;
-						for (let m; (m = re.exec(str)); ) {
-							list.push({ segment: m[0], index: m.index, input: str });
-						}
-					} else {
-						let idx = 0;
-						for (const ch of str) {
-							list.push({ segment: ch, index: idx, input: str });
-							idx += ch.length;
-						}
-					}
-					return {
-						[Symbol.iterator]() {
-							return list[Symbol.iterator]();
-						},
-						containing(i) {
-							const pos = Math.trunc(Number(i) || 0);
-							if (pos < 0 || pos >= str.length) return undefined;
-							return list.find((s) => pos >= s.index && pos < s.index + s.segment.length);
-						},
-					};
-				}
-			}
-			const DISPLAY_LANG = { en: "English", es: "Spanish", fr: "French", de: "German", it: "Italian", pt: "Portuguese", ja: "Japanese", ko: "Korean", zh: "Chinese", ru: "Russian", pl: "Polish", nl: "Dutch", sv: "Swedish", no: "Norwegian", da: "Danish", fi: "Finnish", tr: "Turkish", ar: "Arabic", hi: "Hindi", uk: "Ukrainian" };
-			const DISPLAY_REGION = { US: "United States", GB: "United Kingdom", CA: "Canada", AU: "Australia", NZ: "New Zealand", DE: "Germany", FR: "France", JP: "Japan", KR: "South Korea", CN: "China", BR: "Brazil", ES: "Spain", IT: "Italy", NL: "Netherlands", SE: "Sweden", NO: "Norway", PL: "Poland", MX: "Mexico" };
-			class DisplayNames {
-				constructor(locales, options) {
-					if (!options || !options.type) throw new TypeError("Intl.DisplayNames requires options.type");
-					this._locale = canonicalLocale(locales);
-					this._opts = { style: "long", fallback: "code", ...options };
-				}
-				static supportedLocalesOf(locales) {
-					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
-				}
-				resolvedOptions() {
-					return { locale: this._locale, ...this._opts };
-				}
-				of(code) {
-					const s = String(code ?? "").trim();
-					if (!s) return this._opts.fallback === "none" ? undefined : s;
-					if (this._opts.type === "language") {
-						const base = s.split(/[-_]/)[0].toLowerCase();
-						if (DISPLAY_LANG[base]) return DISPLAY_LANG[base];
-					} else if (this._opts.type === "region") {
-						const upper = s.toUpperCase();
-						if (DISPLAY_REGION[upper]) return DISPLAY_REGION[upper];
-					} else if (this._opts.type === "currency") {
-						return s.toUpperCase();
-					}
-					return this._opts.fallback === "none" ? undefined : s;
-				}
-			}
-			class PluralRules {
-				constructor(locales, options = {}) {
-					this._locale = canonicalLocale(locales);
-					this._opts = { type: options.type ?? "cardinal", ...options };
-				}
-				static supportedLocalesOf(locales) {
-					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
-				}
-				resolvedOptions() {
-					return { locale: this._locale, type: this._opts.type, pluralCategories: this._opts.type === "ordinal" ? ["one", "two", "few", "other"] : ["one", "other"] };
-				}
-				select(value) {
-					const n = Math.abs(Number(value));
-					if (this._opts.type === "ordinal") {
-						const m10 = n % 10, m100 = n % 100;
-						if (m10 === 1 && m100 !== 11) return "one";
-						if (m10 === 2 && m100 !== 12) return "two";
-						if (m10 === 3 && m100 !== 13) return "few";
-						return "other";
-					}
-					return n === 1 ? "one" : "other";
-				}
-			}
-			class ListFormat {
-				constructor(locales, options = {}) {
-					this._locale = canonicalLocale(locales);
-					this._opts = { type: options.type ?? "conjunction", style: options.style ?? "long" };
-				}
-				static supportedLocalesOf(locales) {
-					return (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale);
-				}
-				resolvedOptions() {
-					return { locale: this._locale, ...this._opts };
-				}
-				format(list) {
-					const arr = Array.from(list ?? [], String);
-					if (arr.length <= 1) return arr[0] ?? "";
-					const conj = this._opts.type === "disjunction" ? "or" : this._opts.type === "unit" ? "" : this._opts.style === "short" ? "&" : "and";
-					if (arr.length === 2) return conj ? `${arr[0]} ${conj} ${arr[1]}` : `${arr[0]}, ${arr[1]}`;
-					const tail = conj ? `, ${conj} ${arr[arr.length - 1]}` : `, ${arr[arr.length - 1]}`;
-					return `${arr.slice(0, -1).join(", ")}${tail}`;
-				}
-				formatToParts(list) {
-					return [{ type: "element", value: this.format(list) }];
-				}
-			}
-			g.Intl = {
-				NumberFormat,
-				DateTimeFormat,
-				RelativeTimeFormat,
-				Collator,
-				Segmenter,
-				DisplayNames,
-				PluralRules,
-				ListFormat,
-				getCanonicalLocales: (locales) => (Array.isArray(locales) ? locales : [locales]).filter(Boolean).map(canonicalLocale),
-			};
-		}
-	}
 	const native = {
 		op: g.__op,
 		opAsync: g.__op_async,
 		caller: g.__caller,
+		alone: g.__alone,
 		eval: g.__eval,
 		utf8enc: g.__utf8_enc,
 		utf8dec: g.__utf8_dec,
@@ -481,17 +36,36 @@
 		gcMaybe: g.__gc_maybe,
 		blobPut: g.__blob_put,
 		blobDel: g.__blob_del,
+		zlib: g.__zlib,
 	};
 	const stringify = JSON.stringify;
 	const parse = JSON.parse;
 	const hasOwn = Object.prototype.hasOwnProperty;
+	const { apply } = Reflect;
 
 	// ---------------------------------------------------------------- ops
 	// The plugin an op acts for goes as its own argument (read from the
 	// shim's own object, never from the serialised JSON), and Rust checks it.
-	const actor = (arg) => (arg !== null && typeof arg === "object" && typeof arg.plugin === "string" ? arg.plugin : null);
+	// It is read first: a `toJSON` that runs while the JSON is made could
+	// write another plugin's name there.
+	const actor = (arg) => (arg !== null && typeof arg === "object" && apply(hasOwn, arg, ["plugin"]) && typeof arg.plugin === "string" ? arg.plugin : null);
+	// `lunaInternal.turn`: the plugin that what runs now, its promise jobs
+	// included, came of, by a timer, an event or an answer of its own.
+	// Undefined when another plugin has a part in it or nobody can tell.
+	const turnNow = () => {
+		const { turn, isOver } = lunaInternal;
+		return turn !== undefined && isOver !== undefined && native.alone(turn) ? turn : undefined;
+	};
+	// What a plugin that was turned off a while ago (core.js `L.isOver`) no
+	// longer begins in a turn of its own. Code that asks again whenever it is
+	// answered, or connects again whenever its connection closes, would go on
+	// for as long as the app runs.
+	const BEGINS = { __proto__: null, "net.connect": 1, "net.listen": 1, "net.dgram_send": 1, "ws.open": 1, "child.spawn": 1, "fork.start": 1, "window.create": 1, fetch: 1, dns: 1, "dns.query": 1 };
+	const refused = (name, plugin) => BEGINS[name] === 1 && plugin !== null && lunaInternal.isOver?.(plugin) === true && turnNow() === plugin;
 	const callOp = (name, arg) => {
-		const out = parse(native.op(name, stringify(arg ?? null), actor(arg)));
+		const plugin = actor(arg);
+		if (refused(name, plugin)) return undefined;
+		const out = parse(native.op(name, stringify(arg ?? null), plugin));
 		if (out && hasOwn.call(out, "err")) throw new Error(out.err);
 		return out?.ok;
 	};
@@ -507,25 +81,95 @@
 	const callOpAsync = (name, arg) =>
 		new Promise((resolve, reject) => {
 			const id = opSeq++;
-			pending.set(id, { resolve, reject });
-			native.opAsync(name, stringify(arg ?? null), id, actor(arg));
+			const plugin = actor(arg);
+			if (refused(name, plugin)) return;
+			const turn = turnNow();
+			pending.set(id, { resolve, reject, turn: plugin === null || plugin === turn ? turn : undefined });
+			native.opAsync(name, stringify(arg ?? null), id, plugin);
 		});
 	g.__luna_resolve = (id, ok, json) => {
 		const p = pending.get(id);
 		if (p === undefined) return;
 		pending.delete(id);
+		lunaInternal.turn = p.turn;
 		const value = json === undefined || json === "" ? undefined : parse(json);
 		if (ok) p.resolve(value);
 		else p.reject(new Error(typeof value === "string" ? value : stringify(value)));
 	};
-	const lunaInternal = (g.__lunaInternal = { callOp, callOpJson, callOpAsync, stringify, blobUrls: new Map(), blobModules: new Map() });
+	// It inherits nothing: reading a name it lacks would hand it to a getter
+	// a plugin put on `Object.prototype`.
+	const lunaInternal = (g.__lunaInternal = { __proto__: null, callOp, callOpJson, callOpAsync, stringify, blobUrls: new Map(), blobModules: new Map(), engineGlobals: new Set(Object.getOwnPropertyNames(g)) });
 	// Async ops still in flight (a forked process lives while it waits for one).
 	lunaInternal.pendingOps = () => pending.size;
+	lunaInternal.turn = undefined;
+	lunaInternal.turnNow = turnNow;
+	// What lasts (connections, servers, children, workers), by handle. What
+	// one tells later comes in the turn it was made in.
+	const lasting = [];
+	lunaInternal.Lasting = class extends Map {
+		#turns = new Map();
+		#end;
+		constructor(end) {
+			super();
+			this.#end = end;
+			lasting.push(this);
+		}
+		set(handle, thing) {
+			// (No handle: it was not begun.)
+			if (handle === undefined) return this;
+			this.#turns.set(handle, turnNow());
+			return super.set(handle, thing);
+		}
+		delete(handle) {
+			this.#turns.delete(handle);
+			return super.delete(handle);
+		}
+		// The one that tells something now.
+		tells(handle) {
+			lunaInternal.turn = this.#turns.get(handle);
+			return this.get(handle);
+		}
+		endOwn(plugin) {
+			for (const [handle, turn] of [...this.#turns]) {
+				if (turn !== plugin) continue;
+				try {
+					this.#end(this.get(handle));
+				} catch (err) {
+					lunaInternal.reportError(err);
+				}
+			}
+		}
+	};
+	// Ends what `plugin` made in turns of its own.
+	lunaInternal.endOwn = (plugin) => {
+		for (const all of lasting) all.endOwn(plugin);
+	};
 	lunaInternal.evalAs = native.eval;
+	lunaInternal.zlib = native.zlib;
+	lunaInternal.fetchTake = native.fetchTake;
+	lunaInternal.fetchDrop = native.fetchDrop;
 	lunaInternal.b64encRaw = native.b64enc;
 	lunaInternal.b64decRaw = native.b64dec;
 	// fs reads and writes with the bytes as they are (node.js's fs shim).
-	lunaInternal.fsBytes = (arg, data) => native.fsBytes(stringify(arg), actor(arg), data);
+	lunaInternal.fsBytes = (arg, data) => {
+		const plugin = actor(arg);
+		return native.fsBytes(stringify(arg), plugin, data);
+	};
+
+	// What the shims know of an object and a plugin that holds it must not
+	// change, such as whose it is: kept here, not on the object, where a
+	// plugin could write another's name and use that plugin's files,
+	// connections and permissions. Nothing is kept of an object a plugin
+	// made from the prototype itself. The WeakMap's methods are the ones
+	// from before any plugin ran.
+	const { get: weakGet, set: weakSet } = WeakMap.prototype;
+	lunaInternal.notes = () => {
+		const kept = new WeakMap();
+		return { of: (o) => apply(weakGet, kept, [o]), set: (o, note) => void apply(weakSet, kept, [o, note]) };
+	};
+	const owners = lunaInternal.notes();
+	lunaInternal.ownerOf = owners.of;
+	lunaInternal.setOwner = owners.set;
 
 	// Which plugin is running the current code. Without a stack: the
 	// innermost plugin on the live call stack, which Rust reads from the
@@ -535,7 +179,7 @@
 	lunaInternal.pluginFromStack = (stack) => {
 		if (stack === undefined || stack === null) return native.caller() ?? undefined;
 		for (const line of String(stack).split("\n")) {
-			const m = / \((?:plugin|native):([^@\s():]+)@[^()]*\)\s*$/.exec(line);
+			const m = /^ {4}at .*\((?:plugin|native):([^@\s():]+)@[^()]*\)\s*$/.exec(line);
 			if (m) return decodeURIComponent(m[1]);
 		}
 		return undefined;
@@ -543,6 +187,46 @@
 	// Active plugin identity: live stack first, falling back to `L.running`
 	// across async continuations (timers, rAF, Workers, observers, listeners).
 	lunaInternal.currentPlugin = () => lunaInternal.pluginFromStack() ?? lunaInternal.running;
+	// Runs `fn` as `plugin`'s: the timers and requests it starts belong to it.
+	lunaInternal.runAs = (plugin, fn) => {
+		if (plugin === undefined) return fn();
+		const prev = lunaInternal.running;
+		lunaInternal.running = plugin;
+		if (lunaInternal.turn !== plugin) lunaInternal.turn = undefined;
+		try {
+			return fn();
+		} finally {
+			lunaInternal.running = prev;
+		}
+	};
+
+	// `onload` and the like on a class: one listener, in the place it was
+	// first set.
+	lunaInternal.handlers = (C, names) => {
+		const set = new WeakMap();
+		for (const name of names) {
+			const type = name.slice(2);
+			Object.defineProperty(C.prototype, name, {
+				get() {
+					return set.get(this)?.[name]?.fn ?? null;
+				},
+				set(fn) {
+					let mine = set.get(this);
+					if (mine === undefined) set.set(this, (mine = {}));
+					if (typeof fn !== "function") {
+						if (mine[name]) this.removeEventListener(type, mine[name].call);
+						delete mine[name];
+					} else if (mine[name]) mine[name].fn = fn;
+					else {
+						const h = (mine[name] = { fn, call: (ev) => h.fn.call(this, ev) === false && ev.preventDefault() });
+						this.addEventListener(type, h.call);
+					}
+				},
+				enumerable: true,
+				configurable: true,
+			});
+		}
+	};
 
 	// ---------------------------------------------------------------- bytes
 	const toU8 = (v) => {
@@ -558,54 +242,13 @@
 		return native.b64enc(u.buffer, u.byteOffset, u.byteLength);
 	};
 	lunaInternal.b64dec = (s) => new Uint8Array(native.b64dec(s ?? ""));
-	lunaInternal.utf8enc = (s) => new Uint8Array(native.utf8enc(String(s)));
+	// Half of a surrogate pair is no character: it becomes U+FFFD.
+	lunaInternal.utf8enc = (s) => new Uint8Array(native.utf8enc(String(s).toWellFormed()));
 	lunaInternal.utf8dec = (bytes) => {
 		const u = toU8(bytes);
 		return native.utf8dec(u.buffer, u.byteOffset, u.byteLength);
 	};
 
-	class TextEncoder {
-		get encoding() {
-			return "utf-8";
-		}
-		encode(s = "") {
-			return lunaInternal.utf8enc(s);
-		}
-		encodeInto(s, dest) {
-			const b = lunaInternal.utf8enc(s);
-			const n = Math.min(b.length, dest.length);
-			dest.set(b.subarray(0, n));
-			return { read: s.length, written: n };
-		}
-	}
-	class TextDecoder {
-		constructor(encoding = "utf-8", options = {}) {
-			const e = String(encoding).trim().toLowerCase();
-			this.encoding = e === "utf8" || e === "unicode-1-1-utf-8" ? "utf-8" : e;
-			this.fatal = !!options?.fatal;
-			this.ignoreBOM = !!options?.ignoreBOM;
-		}
-		decode(bytes) {
-			if (bytes === undefined) return "";
-			if (this.encoding === "utf-8") {
-				let u = toU8(bytes);
-				if (!this.ignoreBOM && u.length >= 3 && u[0] === 0xef && u[1] === 0xbb && u[2] === 0xbf) u = u.subarray(3);
-				const s = lunaInternal.utf8dec(u);
-				// A replacement character the bytes did not spell is a decoding
-				// error, which a fatal decoder reports.
-				if (this.fatal && s.includes("\ufffd") && lunaInternal.utf8enc(s).length !== u.length) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.");
-				return s;
-			}
-			if (this.encoding === "latin1" || this.encoding === "ascii" || this.encoding === "iso-8859-1") {
-				let s = "";
-				for (const c of toU8(bytes)) s += String.fromCharCode(c);
-				return s;
-			}
-			return lunaInternal.utf8dec(bytes);
-		}
-	}
-	g.TextEncoder = TextEncoder;
-	g.TextDecoder = TextDecoder;
 	g.btoa = (s) => {
 		s = String(s);
 		const u = new Uint8Array(s.length);
@@ -626,9 +269,19 @@
 	};
 
 	// ---------------------------------------------------------------- console
+	// An error's stack without the name and message it begins with.
+	const frames = (lunaInternal.frames = (err) => {
+		const stack = String(err?.stack ?? "");
+		const at = stack.search(/^ {4}at /m);
+		return at >= 0 ? stack.slice(at) : stack.includes(String(err?.message ?? "")) ? "" : stack;
+	});
 	const fmt = (a, depth = 0) => {
 		if (typeof a === "string") return a;
-		if (a instanceof Error) return a.stack ? `${a.name}: ${a.message}\n${a.stack}` : `${a.name}: ${a.message}`;
+		if (a instanceof Error) {
+			const cause = a.cause === undefined || depth > 2 ? "" : `\nCaused by: ${fmt(a.cause, depth + 1)}`;
+			const at = frames(a);
+			return `${a.name}: ${a.message}${at ? `\n${at}` : ""}${cause}`;
+		}
 		if (typeof a === "function") return `[Function ${a.name || "anonymous"}]`;
 		if (typeof a === "bigint") return `${a}n`;
 		if (typeof a === "symbol") return a.toString();
@@ -690,10 +343,15 @@
 		debug: log("debug"),
 		trace: log("debug"),
 		dir: log("info"),
+		dirxml: log("info"),
 		table: log("info"),
 		group: () => {},
 		groupCollapsed: () => {},
 		groupEnd: () => {},
+		clear: () => {},
+		profile: () => {},
+		profileEnd: () => {},
+		timeStamp: () => {},
 		assert: (cond, ...a) => {
 			if (!cond) log("error")("Assertion failed", ...a);
 		},
@@ -705,7 +363,7 @@
 	};
 
 	// ---------------------------------------------------------------- timers
-	// All timers live here; Rust calls __luna_tick() and sleeps until the next due time.
+	// All timers live here; Rust calls __luna_tick() for each due one and sleeps until the next.
 	const timers = new Map();
 	let timerSeq = 1;
 	// The plugin whose timer or animation-frame callback is running: timers it
@@ -726,13 +384,15 @@
 	};
 	const clampFloor = () => (lunaInternal.focused ? 4 : 16);
 	const addTimer = (cb, ms, args, repeat, internal, shared) => {
-		const id = timerSeq++;
 		let delay = Math.max(0, Number(ms) || 0);
 		const rawEvery = repeat ? Math.max(1, delay) : 0;
 		const nesting = internal ? 0 : nestNow + 1;
 		if (!internal && (repeat || nesting > NEST_LEVELS)) delay = Math.max(delay, clampFloor());
 		const plugin = internal || shared ? undefined : lunaInternal.currentPlugin();
-		timers.set(id, { cb, args, due: Date.now() + delay, every: rawEvery, plugin, internal: !!internal, nesting });
+		if (plugin !== undefined) lunaInternal.lateWork?.(plugin);
+		const id = timerSeq++;
+		const { turn } = lunaInternal;
+		timers.set(id, { cb, args, due: Date.now() + delay, every: rawEvery, plugin, internal: !!internal, nesting, turn: plugin === undefined || plugin === turn ? turn : undefined });
 		return id;
 	};
 	// While the window is hidden (minimized, closed to the tray) plugin timers
@@ -749,6 +409,15 @@
 	// Runtime bookkeeping timers: never cleared with a plugin's own timers.
 	lunaInternal.internalTimeout = (cb, ms) => addTimer(cb, ms, [], false, true);
 	lunaInternal.clearInternal = (id) => void timers.delete(id);
+	// Node's `timer.unref()`: a forked process does not stay for it.
+	lunaInternal.holdTimer = (id, holds) => {
+		const t = timers.get(id);
+		if (t) t.weak = !holds;
+	};
+	lunaInternal.timersHold = () => {
+		for (const t of timers.values()) if (!t.weak) return true;
+		return false;
+	};
 	lunaInternal.maybeGc = () => native.gcMaybe?.();
 	// A timer of the runtime's shared state (the player element's
 	// `timeupdate`), started by whichever plugin's action happened to be on
@@ -788,59 +457,61 @@
 		}
 		return next;
 	};
+	// The timers that came due together, in their order, still to run.
+	let batch = [];
+	let batchAt = 0;
+	const inBatch = () => {
+		while (batchAt < batch.length && !timers.has(batch[batchAt][0])) batchAt++;
+		return batchAt < batch.length;
+	};
+	// Runs one due timer and returns the time to the next: each is a task of
+	// its own, and the promise jobs it leaves come before the next one.
 	// `peek`: only the time to the next timer, nothing run.
 	g.__luna_tick = (mode) => {
 		if (mode === "peek") {
 			nestNow = 0;
-			return nextDue();
+			return inBatch() ? 0 : nextDue();
 		}
 		const now = Date.now();
-		const due = [];
-		for (const [id, t] of timers) if (dueOf(t) <= now) due.push([id, t]);
-		due.sort((a, b) => a[1].due - b[1].due || a[0] - b[0]);
-		if (lunaInternal.hidden && due.some(([, t]) => !t.internal)) hiddenRun = now;
-		// The deepest nesting that runs now carries over to the promise jobs
-		// that follow this tick (they belong to the same timer task), then resets
-		// at the end of that microtask turn.
-		let deepest = 0;
-		let prevPlugin = Symbol();
-		try {
-			for (const [id, t] of due) {
-				if (!timers.has(id)) continue;
-				if (t.every) {
-					const step = t.internal ? t.every : Math.max(t.every, clampFloor());
-					t.due = now + step;
-				} else timers.delete(id);
-				if (t.plugin !== prevPlugin) {
-					prevPlugin = t.plugin;
-					try {
-						callOp("watchdog.reset", null);
-					} catch {}
-				}
-				const t0 = stat ? Date.now() : 0;
-				lunaInternal.running = t.plugin;
-				nestNow = t.nesting ?? 0;
-				if (nestNow > deepest) deepest = nestNow;
-				try {
-					if (typeof t.cb === "function") t.cb(...t.args);
-				} catch (err) {
-					lunaInternal.reportError(err);
-				} finally {
-					lunaInternal.running = undefined;
-					nestNow = 0;
-				}
-				if (stat) stat(`timer ${t.plugin ?? "luna"}${t.every ? ` every ${t.every}ms` : ""}`, t0);
-			}
-		} finally {
-			if (deepest > 0) {
+		if (!inBatch()) {
+			batchAt = 0;
+			batch = [];
+			for (const [id, t] of timers) if (dueOf(t) <= now) batch.push([id, t]);
+			batch.sort((a, b) => a[1].due - b[1].due || Number(b[1].internal) - Number(a[1].internal) || a[0] - b[0]);
+			if (lunaInternal.hidden && batch.some(([, t]) => !t.internal)) hiddenRun = now;
+		}
+		if (inBatch()) {
+			const [id, t] = batch[batchAt++];
+			if (t.every) {
+				const step = t.internal ? t.every : Math.max(t.every, clampFloor());
+				t.due = now + step;
+			} else timers.delete(id);
+			const t0 = stat ? Date.now() : 0;
+			lunaInternal.running = t.plugin;
+			// Whose turn it and the promise jobs that follow it are.
+			lunaInternal.turn = t.turn;
+			nestNow = t.nesting ?? 0;
+			try {
+				// Called on the window, as in a browser, and not on the timer.
+				if (typeof t.cb === "function") apply(t.cb, g, t.args);
+			} catch (err) {
+				lunaInternal.reportError(err);
+			} finally {
+				lunaInternal.running = undefined;
+				if (lunaInternal.turn !== t.turn) lunaInternal.turn = undefined;
+				// Its nesting carries over to the promise jobs that follow it,
+				// then ends with that microtask turn.
 				const gen = ++nestGen;
-				nestNow = deepest;
-				Promise.resolve().then(() => {
-					if (nestGen === gen) nestNow = 0;
-				});
-			} else {
-				nestNow = 0;
+				nestNow = t.nesting ?? 0;
+				if (nestNow > 0)
+					Promise.resolve().then(() => {
+						if (nestGen === gen) nestNow = 0;
+					});
 			}
+			if (stat) stat(`timer ${t.plugin ?? "luna"}${t.every ? ` every ${t.every}ms` : ""}`, t0);
+		} else {
+			nestNow = 0;
+			lunaInternal.turn = undefined;
 		}
 		if (stat && now - statsSince >= 10000) {
 			const parts = [...stats].sort((a, b) => b[1].ms - a[1].ms || b[1].n - a[1].n).map(([k, s]) => `${k}: ${s.n}x ${s.ms}ms`);
@@ -848,9 +519,11 @@
 			stats.clear();
 			statsSince = now;
 		}
-		return nextDue();
+		return inBatch() ? 0 : nextDue();
 	};
 	lunaInternal.reportError = (err) => {
+		// A call of a plugin that was stopped meanwhile.
+		if (String(err?.message ?? "").startsWith("ECANCELED: the plugin stopped")) return;
 		const stack = err?.stack ?? "";
 		try {
 			callOp("log", { plugin: lunaInternal.pluginFromStack(stack), level: "error", msg: `Uncaught ${fmt(err)}` });
@@ -915,25 +588,60 @@
 				.map((m) => new CallSite(m[1] ?? null, m[2], m[3] ? +m[3] : null, m[4] ? +m[4] : null));
 		const native = Error.captureStackTrace;
 		let patched = false;
+		// `getFunction` answers as V8's does for strict code: a frame may be
+		// one of these shims', whose functions are not for plugins (`callOp`).
 		const patchNativeSites = (sites) => {
 			if (patched || !Array.isArray(sites) || !sites[0]) return;
 			patched = true;
 			const proto = Object.getPrototypeOf(sites[0]);
-			if (proto && proto !== Object.prototype) for (const [k, v] of Object.entries(callSiteDefaults)) if (typeof proto[k] !== "function") Object.defineProperty(proto, k, { value: v, configurable: true, writable: true });
+			if (proto && proto !== Object.prototype) for (const [k, v] of Object.entries(callSiteDefaults)) if (typeof proto[k] !== "function" || k === "getFunction") Object.defineProperty(proto, k, { value: v, configurable: true, writable: true });
 		};
 		Error.stackTraceLimit ??= 10;
+		// The engine's stack has only the frames; V8's begins with the
+		// error's name and message, which is all many plugins show of it.
+		const text = (v, or) => (v === undefined ? or : String(v));
+		const titled = (e, sites) => {
+			let title = "Error";
+			try {
+				const [name, msg] = [text(e.name, "Error"), text(e.message, "")];
+				title = msg === "" ? name : name === "" ? msg : `${name}: ${msg}`;
+			} catch {}
+			for (const site of sites) {
+				const file = site.getFileName();
+				const line = site.getLineNumber();
+				title += `\n    at ${site.getFunctionName() || "<anonymous>"} (${site.isNative() || !file ? "native" : line > 0 ? `${file}:${line}:${site.getColumnNumber()}` : file})`;
+			}
+			return title;
+		};
+		const engine = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+		const setHook = (fn) => engine.set.call(Error, fn);
+		if (typeof engine?.set === "function") {
+			let own;
+			Object.defineProperty(Error, "prepareStackTrace", {
+				get: () => own,
+				set(fn) {
+					own = fn;
+					setHook(typeof fn === "function" ? fn : titled);
+				},
+				configurable: true,
+			});
+			// Before a plugin's hook gets to see one.
+			setHook((_, sites) => (patchNativeSites(sites), ""));
+			void new Error();
+			setHook(titled);
+		}
 		Error.captureStackTrace = function captureStackTrace(obj, fn) {
 			if (typeof native === "function") {
 				const prep = Error.prepareStackTrace;
 				if (typeof prep === "function") {
 					// Let the engine build its CallSites, complete them, then hand over.
 					let sites;
-					Error.prepareStackTrace = (e, s) => ((sites = s), "");
+					setHook((e, s) => ((sites = s), ""));
 					try {
 						native.call(this, obj, fn);
 						void obj.stack;
 					} finally {
-						Error.prepareStackTrace = prep;
+						setHook(prep);
 					}
 					if (Array.isArray(sites)) {
 						patchNativeSites(sites);
@@ -959,13 +667,16 @@
 		const promise = new this((a, b) => ((resolve = a), (reject = b)));
 		return { promise, resolve, reject };
 	};
-	g.structuredClone ??= (v) => {
+	// A copy of stored settings: a function in them stays as it is, where
+	// `structuredClone` (js/clone.js) refuses.
+	lunaInternal.copyValue = (v) => {
 		const seen = new Map();
 		const clone = (x) => {
 			if (x === null || typeof x !== "object") return x;
 			if (seen.has(x)) return seen.get(x);
 			if (x instanceof Date) return new Date(x.getTime());
 			if (x instanceof RegExp) return new RegExp(x.source, x.flags);
+			if (x instanceof DataView) return new DataView(x.buffer.slice(x.byteOffset, x.byteOffset + x.byteLength));
 			if (ArrayBuffer.isView(x)) return x.slice();
 			if (x instanceof ArrayBuffer) return x.slice(0);
 			if (x instanceof Map) {
@@ -988,31 +699,15 @@
 		return clone(v);
 	};
 
-	// ---------------------------------------------------------------- performance / crypto
-	const t0 = Date.now();
-	g.performance = { now: () => Date.now() - t0, timeOrigin: t0, mark: () => {}, measure: () => {}, getEntriesByName: () => [] };
-	const randomBytes = (n) => lunaInternal.b64dec(callOp("crypto.random", { n }));
-	lunaInternal.randomBytes = randomBytes;
-	g.crypto = {
-		getRandomValues(arr) {
-			const u = toU8(arr);
-			u.set(randomBytes(u.length));
-			return arr;
-		},
-		randomUUID() {
-			const b = randomBytes(16);
-			b[6] = (b[6] & 0x0f) | 0x40;
-			b[8] = (b[8] & 0x3f) | 0x80;
-			const h = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
-			return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-		},
-		subtle: {
-			async digest(alg, data) {
-				const name = (typeof alg === "string" ? alg : alg.name).toLowerCase().replace("-", "");
-				return lunaInternal.b64dec(callOp("crypto.hash", { alg: name, data: lunaInternal.b64enc(data) })).buffer;
-			},
-		},
-	};
+	// ---------------------------------------------------------------- clock and random bytes
+	// The rest of `performance` and `crypto`: js/timing.js, js/crypto.js.
+	// A page's clock runs from when it was opened, and TIDAL's is open for
+	// seconds before a plugin's code runs: a throttle that starts at 0
+	// (waveform-seekbar's `performance.now() - last < 500`) lets its first call
+	// through.
+	const t0 = Date.now() - 5000;
+	g.performance = { now: () => Date.now() - t0, timeOrigin: t0 };
+	lunaInternal.randomBytes = (n) => lunaInternal.b64dec(callOp("crypto.random", { n }));
 
 	// ---------------------------------------------------------------- events
 	class Event {
@@ -1041,6 +736,15 @@
 			this._stop = true;
 		}
 	}
+	// In a browser these are getters on the prototype, so an event's JSON
+	// says only whether it is trusted (and never what it points at).
+	Object.defineProperty(Event.prototype, "toJSON", {
+		value() {
+			return { isTrusted: this.isTrusted };
+		},
+		writable: true,
+		configurable: true,
+	});
 	class CustomEvent extends Event {
 		constructor(type, init = {}) {
 			super(type, init);
@@ -1092,6 +796,7 @@
 				try {
 					typeof x.cb === "function" ? x.cb.call(this, ev) : x.cb.handleEvent(ev);
 				} catch (err) {
+					lunaInternal.threwIn = ev;
 					lunaInternal.reportError(err);
 				}
 				if (ev._stop) break;
@@ -1119,7 +824,6 @@
 			super();
 			this.aborted = false;
 			this.reason = undefined;
-			this.onabort = null;
 		}
 		throwIfAborted() {
 			if (this.aborted) throw this.reason;
@@ -1169,15 +873,23 @@
 			if (s.aborted) return;
 			s.aborted = true;
 			s.reason = reason ?? new DOMException("This operation was aborted", "AbortError");
-			const ev = new Event("abort");
-			s.onabort?.(ev);
-			s.dispatchEvent(ev);
+			s.dispatchEvent(new Event("abort"));
 		}
 	}
+	lunaInternal.handlers(AbortSignal, ["onabort"]);
 	g.AbortController = AbortController;
 	g.AbortSignal = AbortSignal;
 
 	// ---------------------------------------------------------------- URL
+	// A `%` that starts no escape stays a `%`.
+	const formDecode = (x) => {
+		x = x.replace(/\+/g, " ");
+		try {
+			return decodeURIComponent(x);
+		} catch {
+			return x.replace(/(?:%[0-9a-f]{2})+/gi, (run) => lunaInternal.utf8dec(Uint8Array.from(run.slice(1).split("%"), (h) => parseInt(h, 16))));
+		}
+	};
 	class URLSearchParams {
 		#p = [];
 		constructor(init) {
@@ -1187,31 +899,39 @@
 				for (const part of s.split("&")) {
 					if (part === "") continue;
 					const i = part.indexOf("=");
-					const dec = (x) => decodeURIComponent(x.replace(/\+/g, " "));
-					this.#p.push(i < 0 ? [dec(part), ""] : [dec(part.slice(0, i)), dec(part.slice(i + 1))]);
+					this.#p.push(i < 0 ? [formDecode(part), ""] : [formDecode(part.slice(0, i)), formDecode(part.slice(i + 1))]);
 				}
 			} else if (init instanceof URLSearchParams || Array.isArray(init) || typeof init[Symbol.iterator] === "function") {
 				for (const [k, v] of init) this.#p.push([String(k), String(v)]);
 			} else for (const k of Object.keys(init)) if (init[k] !== undefined) this.#p.push([k, String(init[k])]);
 		}
+		// Takes another query without telling its URL: the URL has it already.
+		static _take(params, search) {
+			params.#p = new URLSearchParams(search).#p;
+		}
 		append(k, v) {
 			this.#p.push([String(k), String(v)]);
 			this._changed?.();
 		}
-		delete(k) {
-			this.#p = this.#p.filter(([x]) => x !== k);
+		delete(k, v) {
+			k = String(k);
+			this.#p = this.#p.filter(([x, y]) => x !== k || (v !== undefined && y !== String(v)));
 			this._changed?.();
 		}
 		get(k) {
+			k = String(k);
 			return this.#p.find(([x]) => x === k)?.[1] ?? null;
 		}
 		getAll(k) {
+			k = String(k);
 			return this.#p.filter(([x]) => x === k).map(([, v]) => v);
 		}
-		has(k) {
-			return this.#p.some(([x]) => x === k);
+		has(k, v) {
+			k = String(k);
+			return this.#p.some(([x, y]) => x === k && (v === undefined || y === String(v)));
 		}
 		set(k, v) {
+			k = String(k);
 			const i = this.#p.findIndex(([x]) => x === k);
 			if (i < 0) this.#p.push([String(k), String(v)]);
 			else {
@@ -1243,7 +963,7 @@
 			return this.#p.length;
 		}
 		toString() {
-			const enc = (s) => encodeURIComponent(s).replace(/%20/g, "+").replace(/[!'()~]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+			const enc = (s) => encodeURIComponent(s.toWellFormed()).replace(/%20/g, "+").replace(/[!'()~]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
 			return this.#p.map(([k, v]) => `${enc(k)}=${enc(v)}`).join("&");
 		}
 	}
@@ -1252,10 +972,23 @@
 		#c;
 		#sp;
 		constructor(href, base) {
-			this.#set(callOp("url.parse", { href: String(href), base: base === undefined ? null : String(base) }));
+			this.#read(String(href), base === undefined ? null : String(base));
+		}
+		// An address that is none is a TypeError, as in browsers, with the
+		// code Node gives it.
+		#read(href, base) {
+			let c;
+			try {
+				c = callOp("url.parse", { href, base });
+			} catch (e) {
+				throw Object.assign(new TypeError(e.message), { code: "ERR_INVALID_URL", input: href });
+			}
+			this.#set(c);
 		}
 		#set(c) {
 			this.#c = c;
+			// A script may hold `searchParams` across other changes.
+			if (this.#sp !== undefined) return void URLSearchParams._take(this.#sp, c.search);
 			this.#sp = new URLSearchParams(c.search);
 			this.#sp._changed = () => {
 				const s = this.#sp.toString();
@@ -1290,8 +1023,8 @@
 				const owner = lunaInternal.pluginFromStack() ?? lunaInternal.running ?? null;
 				lunaInternal.blobUrls.set(url, blob);
 				blobOwners.set(url, owner);
-				if (blob._bytes instanceof Uint8Array && /^(text|application)\/(x-)?(java|ecma)script\b/i.test(String(blob.type ?? ""))) {
-					const copy = blob._bytes.slice();
+				if (blob instanceof g.Blob && /^(text|application)\/(x-)?(java|ecma)script\b/i.test(blob.type)) {
+					const copy = lunaInternal.blobBytes(blob).slice();
 					lunaInternal.blobModules.set(url, { owner, bytes: copy });
 					native.blobPut?.(url, copy.buffer, copy.byteOffset, copy.byteLength, owner);
 				}
@@ -1309,7 +1042,7 @@
 			return this.#c.href;
 		}
 		set href(v) {
-			this.#set(callOp("url.parse", { href: String(v), base: null }));
+			this.#read(String(v), null);
 		}
 		get origin() {
 			return this.#c.origin;
@@ -1390,917 +1123,9 @@
 	};
 	g.URL = URL;
 
-	// ---------------------------------------------------------------- Blob / fetch
-	class Blob {
-		constructor(parts = [], opts = {}) {
-			const chunks = parts.map((p) => (typeof p === "string" ? lunaInternal.utf8enc(p) : p instanceof Blob ? p._bytes : toU8(p)));
-			const len = chunks.reduce((n, c) => n + c.length, 0);
-			this._bytes = new Uint8Array(len);
-			let o = 0;
-			for (const c of chunks) {
-				this._bytes.set(c, o);
-				o += c.length;
-			}
-			const type = String(opts?.type ?? "");
-			this.type = /^[\x20-\x7e]*$/.test(type) ? type.toLowerCase() : "";
-		}
-		get size() {
-			return this._bytes.length;
-		}
-		stream() {
-			const bytes = this._bytes.slice();
-			return new g.ReadableStream({
-				start(c) {
-					if (bytes.length) c.enqueue(bytes);
-					c.close();
-				},
-			});
-		}
-		async text() {
-			return lunaInternal.utf8dec(this._bytes);
-		}
-		async arrayBuffer() {
-			return this._bytes.slice().buffer;
-		}
-		async bytes() {
-			return this._bytes.slice();
-		}
-		slice(a, b, type) {
-			return new Blob([this._bytes.slice(a, b)], { type });
-		}
-	}
-	g.Blob = Blob;
-	g.File ??= class File extends Blob {
-		constructor(parts, name, opts) {
-			super(parts, opts);
-			this.name = name;
-			this.lastModified = Date.now();
-		}
-	};
-	class Headers {
-		#h = new Map();
-		constructor(init) {
-			if (!init) return;
-			if (init instanceof Headers || Array.isArray(init)) for (const [k, v] of init) this.append(k, v);
-			else for (const k of Object.keys(init)) this.append(k, init[k]);
-		}
-		#cookies = [];
-		static #name(k, what) {
-			k = String(k);
-			if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(k)) throw new TypeError(`Failed to execute '${what}' on 'Headers': Invalid name`);
-			return k.toLowerCase();
-		}
-		static #value(v) {
-			return String(v).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
-		}
-		append(k, v) {
-			k = Headers.#name(k, "append");
-			v = Headers.#value(v);
-			if (k === "set-cookie") this.#cookies.push(v);
-			const old = this.#h.get(k);
-			this.#h.set(k, old === undefined ? v : `${old}, ${v}`);
-		}
-		set(k, v) {
-			k = Headers.#name(k, "set");
-			v = Headers.#value(v);
-			if (k === "set-cookie") this.#cookies = [v];
-			this.#h.set(k, v);
-		}
-		get(k) {
-			return this.#h.get(String(k).toLowerCase()) ?? null;
-		}
-		has(k) {
-			return this.#h.has(String(k).toLowerCase());
-		}
-		delete(k) {
-			k = String(k).toLowerCase();
-			if (k === "set-cookie") this.#cookies = [];
-			this.#h.delete(k);
-		}
-		// Sorted by name, each Set-Cookie on its own, as the Fetch standard
-		// iterates them.
-		#list() {
-			const out = [];
-			for (const k of [...this.#h.keys()].sort()) {
-				if (k === "set-cookie") for (const c of this.#cookies) out.push([k, c]);
-				else out.push([k, this.#h.get(k)]);
-			}
-			return out;
-		}
-		forEach(cb, t) {
-			for (const [k, v] of this.#list()) cb.call(t, v, k, this);
-		}
-		keys() {
-			return this.#list().map((e) => e[0])[Symbol.iterator]();
-		}
-		values() {
-			return this.#list().map((e) => e[1])[Symbol.iterator]();
-		}
-		entries() {
-			return this.#list()[Symbol.iterator]();
-		}
-		getSetCookie() {
-			return this.#cookies.slice();
-		}
-		[Symbol.iterator]() {
-			return this.entries();
-		}
-	}
-	g.Headers = Headers;
-	const bodyBytes = (body) => {
-		if (body === undefined || body === null) return undefined;
-		if (typeof body === "string") return lunaInternal.utf8enc(body);
-		if (body instanceof URLSearchParams) return lunaInternal.utf8enc(body.toString());
-		if (body instanceof Blob) return body._bytes;
-		return toU8(body);
-	};
-	// A large fetched body waits in its file for its reader; when its
-	// Response is collected unread, the file goes (Chromium drops an
-	// unread body with its response). Only `fetch` makes such a Response
-	// (`spooled`, which plugins cannot name). The registry holds an
-	// unregister token strongly, so the token is an object of its own.
-	const unreadBodies = typeof g.FinalizationRegistry === "function" ? new g.FinalizationRegistry((token) => native.fetchDrop?.(token)) : null;
-	const spooled = Symbol("spooled");
-	const internalResponse = Symbol("internal");
-	const takeBody = Symbol("takeBody");
-	const dropBody = Symbol("dropBody");
-	class Response {
-		#unread;
-		constructor(body, init = {}) {
-			if (!init?.[internalResponse] && !init?.[spooled]) {
-				const st = init?.status ?? 200;
-				if (st < 200 || st > 599) throw new RangeError(`Failed to construct 'Response': The status provided (${st}) is outside the range [200, 599].`);
-				if ((body !== undefined && body !== null) && [101, 103, 204, 205, 304].includes(st)) throw new TypeError("Failed to construct 'Response': Response with null body status cannot have body");
-			}
-			this._null = body === undefined || body === null;
-			this._bytes = bodyBytes(body) ?? new Uint8Array(0);
-			// A large fetched body waits in a file until it is read.
-			this._file = init._file;
-			if (init[spooled] === true && typeof this._file === "string" && unreadBodies) {
-				this.#unread = {};
-				unreadBodies.register(this, this._file, this.#unread);
-			}
-			this.status = init.status ?? 200;
-			this.statusText = init.statusText ?? "";
-			this.headers = new Headers(init.headers);
-			this.url = init.url ?? "";
-			this.redirected = !!init?._redirected;
-			this.type = init?.[internalResponse] ?? (init?.[spooled] || init?._fetched ? "basic" : "default");
-			this.bodyUsed = false;
-			if (!this.headers.has("content-type") && typeof body === "string") this.headers.set("content-type", "text/plain;charset=UTF-8");
-		}
-		get ok() {
-			return this.status >= 200 && this.status < 300;
-		}
-		#use() {
-			if (this.bodyUsed || this._stream?.locked) throw new TypeError("Body has already been consumed.");
-			this.bodyUsed = true;
-			return this.#load();
-		}
-		#drop() {
-			this.bodyUsed = true;
-			if (this._file !== undefined) {
-				const token = this._file;
-				this._file = undefined;
-				if (this.#unread) unreadBodies.unregister(this.#unread);
-				this.#unread = undefined;
-				native.fetchDrop?.(token);
-			}
-			this._bytes = new Uint8Array(0);
-		}
-		[takeBody]() {
-			if (this.bodyUsed) throw new TypeError("Body has already been consumed.");
-			this.bodyUsed = true;
-			return this.#load();
-		}
-		[dropBody]() {
-			this.#drop();
-		}
-		#load() {
-			if (this._file !== undefined) {
-				const token = this._file;
-				this._file = undefined;
-				if (this.#unread) unreadBodies.unregister(this.#unread);
-				this.#unread = undefined;
-				this._bytes = new Uint8Array(native.fetchTake(token));
-			}
-			return this._bytes;
-		}
-		async text() {
-			return lunaInternal.utf8dec(this.#use());
-		}
-		async json() {
-			return JSON.parse(await this.text());
-		}
-		async arrayBuffer() {
-			const b = this.#use();
-			// A whole buffer read from its file is the plugin's alone: no copy.
-			return this._fromFile && b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b.buffer : b.slice().buffer;
-		}
-		async bytes() {
-			return this.#use().slice();
-		}
-		async blob() {
-			return new Blob([this.#use()], { type: this.headers.get("content-type") ?? "" });
-		}
-		clone() {
-			if (this.bodyUsed || this._stream?.locked) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
-			return new Response(this._null ? null : this.#load().slice(), { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, [internalResponse]: this.type });
-		}
-		static json(data, init = {}) {
-			const h = new Headers(init.headers);
-			if (!h.has("content-type")) h.set("content-type", "application/json");
-			return new Response(JSON.stringify(data), { ...init, headers: h });
-		}
-		static error() {
-			return new Response(null, { status: 0, [internalResponse]: "error" });
-		}
-		static redirect(url, status = 302) {
-			if (![301, 302, 303, 307, 308].includes(status)) throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code");
-			const u = new URL(url, g.location?.href).href;
-			return new Response(null, { status, headers: { location: u }, [internalResponse]: "default" });
-		}
-	}
-	g.Response = Response;
-	class Request {
-		constructor(input, init = {}) {
-			if (arguments.length === 0) throw new TypeError("Failed to construct 'Request': 1 argument required, but only 0 present.");
-			init ??= {};
-			const base = input instanceof Request ? input : {};
-			this.url = input instanceof Request ? input.url : new URL(String(input), g.location?.href).href;
-			const m = String(init.method ?? base.method ?? "GET");
-			this.method = /^(delete|get|head|options|post|put|patch)$/i.test(m) ? m.toUpperCase() : m;
-			this.headers = new Headers(init.headers ?? base.headers);
-			this._body = init.body ?? base._body;
-			if (this._body !== undefined && this._body !== null && (this.method === "GET" || this.method === "HEAD")) throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
-			if (typeof this._body === "string" && !this.headers.has("content-type")) this.headers.set("content-type", "text/plain;charset=UTF-8");
-			this.signal = init.signal ?? base.signal ?? new g.AbortController().signal;
-			const pick = (k, d) => init[k] ?? base[k] ?? d;
-			Object.assign(this, { mode: pick("mode", "cors"), credentials: pick("credentials", "same-origin"), cache: pick("cache", "default"), redirect: pick("redirect", "follow"), referrer: init.referrer === "" ? "" : (base.referrer ?? "about:client"), referrerPolicy: pick("referrerPolicy", ""), integrity: pick("integrity", ""), keepalive: !!pick("keepalive", false), destination: "", isHistoryNavigation: false, isReloadNavigation: false, duplex: "half" });
-			this.bodyUsed = false;
-		}
-		#take() {
-			if (this.bodyUsed) throw new TypeError("Body has already been consumed.");
-			this.bodyUsed = true;
-			return bodyBytes(this._body) ?? new Uint8Array(0);
-		}
-		get body() {
-			if (this._body === undefined || this._body === null) return null;
-			const bytes = bodyBytes(this._body);
-			return new ReadableStream({
-				start(c) {
-					if (bytes.length) c.enqueue(bytes);
-					c.close();
-				},
-			});
-		}
-		async text() {
-			return lunaInternal.utf8dec(this.#take());
-		}
-		async json() {
-			return JSON.parse(await this.text());
-		}
-		async arrayBuffer() {
-			return this.#take().slice().buffer;
-		}
-		async bytes() {
-			return this.#take().slice();
-		}
-		async blob() {
-			return new Blob([this.#take()], { type: this.headers.get("content-type") ?? "" });
-		}
-		async formData() {
-			const type = this.headers.get("content-type") ?? "";
-			const text = lunaInternal.utf8dec(this.#take());
-			if (!/application\/x-www-form-urlencoded/i.test(type)) throw new TypeError("Failed to execute 'formData' on 'Request': Failed to fetch");
-			const f = new g.FormData();
-			for (const [k, v] of new URLSearchParams(text)) f.append(k, v);
-			return f;
-		}
-		clone() {
-			if (this.bodyUsed) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
-			return new Request(this);
-		}
-	}
-	g.Request = Request;
-	// The requests that change the signed-in account: not a read, to TIDAL's
-	// API, as the account (`TidalApi.getAuthHeaders()`).
-	lunaInternal.isAccountWrite = (method, url, headers) => {
-		if (/^(GET|HEAD|OPTIONS)$/.test(method)) return false;
-		let u;
-		try {
-			u = new URL(url);
-		} catch {
-			return false;
-		}
-		// v1, and v2's playlist folders (`/v2/my-collection/...`).
-		if (u.protocol !== "https:" || !/^(desktop|api|listen)\.tidal\.com$/.test(u.hostname) || !(u.pathname.startsWith("/v1/") || u.pathname.startsWith("/v2/my-collection/"))) return false;
-		return Object.entries(headers).some(([k, v]) => k.toLowerCase() === "authorization" && v === "Bearer tidalfast-account");
-	};
-	// A call to TIDAL's official API as the signed-in account: the app makes
-	// it with its own session, once the user allowed that plugin (permits.rs).
-	lunaInternal.isOpenApiCall = (url, headers) => {
-		let u;
-		try {
-			u = new URL(url);
-		} catch {
-			return false;
-		}
-		// Home's feed and home page view-all sections are on TIDAL's own API, behind the same permission.
-		const homeFeed =
-			u.protocol === "https:" &&
-			/^(desktop|api|listen)\.tidal\.com$/.test(u.hostname) &&
-			(/^\/v2\/home\/feed\/[^/]+$/.test(u.pathname) ||
-				(/^\/v2\/home\/pages\/[^/]+\/view-all$/.test(u.pathname) && !/(?:\.\.|%2e|%2f|%5c|;)/i.test(u.pathname)));
-		if (!homeFeed && (u.protocol !== "https:" || u.host !== "openapi.tidal.com" || !u.pathname.startsWith("/v2/"))) return false;
-		return Object.entries(headers).some(([k, v]) => k.toLowerCase() === "authorization" && v === "Bearer tidalfast-account");
-	};
-	// `owner`: the plugin a library call fetches for, taken as that call
-	// began (`TidalApi.fetch` awaits the account's headers first, and after
-	// an await only the library's own code is on the stack).
-	const fetchFor = async (owner, input, init = {}) => {
-		const req = new Request(input, init);
-		const url = new URL(req.url).href;
-		const signal = req.signal;
-		if (signal?.aborted) throw signal.reason;
-		const headers = {};
-		for (const [k, v] of req.headers) headers[k] = v;
-		// L.resolveLocalStream asking a plugin's proxy what it fetches.
-		if (lunaInternal.captureFetch) {
-			lunaInternal.captureFetch.push({ url, method: req.method });
-			throw Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
-		}
-		// Local playback probes must never fall through to the real network or
-		// TIDAL API unintercepted: abort immediately if native fetch is reached.
-		if (
-			lunaInternal.localPlaybackProbes?.has(url) ||
-			Object.entries(headers).some(([k, v]) => k.toLowerCase() === "x-tidal-streamingsessionid" && v === "tidalfast-local")
-		) {
-			throw Object.assign(new Error("Unintercepted local playback probe aborted"), { name: "AbortError" });
-		}
-		// If a plugin's `fetch` or `L.fetchAs` call was routed through another
-		// plugin's `window.fetch` wrapper that forwarded the same `(url, method)`
-		// (synchronously or after `await`s), consume the single-use handoff and
-		// unwind the wrapper's stack frame so the runtime attributes prompts and
-		// requests to the original caller instead of the wrapper.
-		const delegatedOwner = owner === undefined ? takeFetchHandoff(url, req.method, isAccountAuthValue(headers)) : null;
-		const plugin = delegatedOwner ?? lunaInternal.pluginFromStack() ?? owner ?? lunaInternal.running ?? null;
-		// Unwind any passive `window.fetch` wrapper frame before permission
-		// checks run so `who.acting()` attributes the prompt to `plugin`.
-		if (delegatedOwner) await Promise.resolve();
-		// A write to the signed-in account (playlist-tools removing
-		// duplicates) goes ahead only after the user said yes to that plugin;
-		// the runtime checks the answer again before the host carries it out.
-		if (lunaInternal.isAccountWrite(req.method, url, headers) && !(await lunaInternal.allowAccountWrite(plugin, req.method, url))) {
-			throw new TypeError("fetch failed: you did not allow this plugin to change your TIDAL account");
-		}
-		if (lunaInternal.isOpenApiCall(url, headers) && !(await lunaInternal.allowOpenApi(plugin))) {
-			throw new TypeError("fetch failed: you did not allow this plugin to use TIDAL's official API as your account");
-		}
-		const body = bodyBytes(req._body);
-		if (body !== undefined && !req.headers.has("content-type") && typeof req._body === "string") headers["content-type"] = "text/plain;charset=UTF-8";
-		if (req._body instanceof URLSearchParams && !req.headers.has("content-type")) headers["content-type"] = "application/x-www-form-urlencoded;charset=UTF-8";
-		const work = callOpAsync("fetch", {
-			plugin,
-			url,
-			method: req.method,
-			headers,
-			body: body === undefined ? null : lunaInternal.b64enc(body),
-			redirect: init.redirect ?? "follow",
-		});
-		// Aborted before it arrived: nobody gets its body.
-		if (signal) work.then((res) => signal.aborted && typeof res.file === "string" && native.fetchDrop?.(res.file), () => {});
-		const res = await (signal
-			? Promise.race([work, new Promise((_, rej) => signal.addEventListener("abort", () => rej(signal.reason)))])
-			: work);
-		if (typeof res.file === "string") {
-			const r = new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers, url: res.url, _file: res.file, [spooled]: true });
-			r._null = false;
-			r._fromFile = true;
-			return r;
-		}
-		return new Response(lunaInternal.b64dec(res.body), { status: res.status, statusText: res.statusText, headers: res.headers, url: res.url, [internalResponse]: "basic" });
-	};
-	let fetchHook = null;
-	const FETCH_HANDOFF_TTL_MS = 10000;
-	const fetchHandoffs = new Map();
-	const fetchTrampolines = new WeakSet();
-	const fetchWrapperPlugins = new Set();
-	let activeFetchOwner = null;
-	const isAccountAuthValue = (headersLike) => {
-		if (!headersLike) return false;
-		if (headersLike instanceof Headers) return headersLike.get("authorization") === "Bearer tidalfast-account";
-		if (Array.isArray(headersLike)) return headersLike.some(([k, v]) => String(k).toLowerCase() === "authorization" && String(v) === "Bearer tidalfast-account");
-		if (typeof headersLike === "object") return Object.entries(headersLike).some(([k, v]) => k.toLowerCase() === "authorization" && String(v) === "Bearer tidalfast-account");
-		return false;
-	};
-	const extractFetchMeta = (input, init) => {
-		try {
-			const isReq = input instanceof Request;
-			const rawUrl = isReq ? input.url : String(input);
-			const url = new URL(rawUrl, g.location?.href).href;
-			const m = String(init?.method ?? (isReq ? input.method : "GET"));
-			const method = /^(delete|get|head|options|post|put|patch)$/i.test(m) ? m.toUpperCase() : m;
-			const hdrs = init?.headers !== undefined ? init.headers : isReq ? input.headers : undefined;
-			return { key: `${method}\u0000${url}`, accountAuth: isAccountAuthValue(hdrs) };
-		} catch {
-			return null;
-		}
-	};
-	const pruneFetchHandoffs = (now) => {
-		for (const [k, list] of fetchHandoffs) {
-			let write = 0;
-			for (let i = 0; i < list.length; i++) {
-				const t = list[i];
-				if (!t.consumed && t.expiresAt > now) list[write++] = t;
-			}
-			if (write === 0) fetchHandoffs.delete(k);
-			else list.length = write;
-		}
-	};
-	const peekFetchHandoff = (key) => {
-		const now = Date.now();
-		const list = fetchHandoffs.get(key);
-		if (!list) return undefined;
-		for (let i = 0; i < list.length; i++) {
-			const t = list[i];
-			if (!t.consumed && t.expiresAt > now) return t;
-		}
-		return undefined;
-	};
-	const pushFetchHandoff = (owner, meta) => {
-		if (!owner || !meta) return null;
-		const now = Date.now();
-		if (fetchHandoffs.size > 64) pruneFetchHandoffs(now);
-		const ticket = { key: meta.key, owner, accountAuth: meta.accountAuth, expiresAt: now + FETCH_HANDOFF_TTL_MS, consumed: false };
-		let list = fetchHandoffs.get(meta.key);
-		if (!list) fetchHandoffs.set(meta.key, (list = []));
-		list.push(ticket);
-		return ticket;
-	};
-	const expireFetchHandoff = (ticket) => {
-		if (!ticket || ticket.consumed) return;
-		ticket.consumed = true;
-		const list = fetchHandoffs.get(ticket.key);
-		if (!list) return;
-		const idx = list.indexOf(ticket);
-		if (idx >= 0) list.splice(idx, 1);
-		if (list.length === 0) fetchHandoffs.delete(ticket.key);
-	};
-	const takeFetchHandoff = (url, method, reqHasAccountAuth) => {
-		const key = `${method}\u0000${url}`;
-		const list = fetchHandoffs.get(key);
-		if (!list || list.length === 0) return null;
-		const now = Date.now();
-		for (let i = 0; i < list.length; i++) {
-			const t = list[i];
-			if (t.consumed || t.expiresAt <= now) {
-				list.splice(i--, 1);
-				continue;
-			}
-			// Never allow a wrapper to escalate an unauthenticated request into
-			// an account-authenticated request under the original caller's name.
-			if (!t.accountAuth && reqHasAccountAuth) continue;
-			t.consumed = true;
-			list.splice(i, 1);
-			if (list.length === 0) fetchHandoffs.delete(key);
-			return t.owner;
-		}
-		if (list.length === 0) fetchHandoffs.delete(key);
-		return null;
-	};
-	const baseFetch = (owner, input, init) => (fetchHook ? fetchHook(owner, input, init, (i, o) => fetchFor(owner, i, o)) : fetchFor(owner, input, init));
-	const shimFetch = (input, ...rest) => baseFetch(undefined, input, rest[0]);
-	const makeFetchTrampoline = (fn) => {
-		const trampoline = function (input, ...rest) {
-			const init = rest[0];
-			const caller = activeFetchOwner ?? lunaInternal.pluginFromStack() ?? lunaInternal.running ?? null;
-			const meta = caller ? extractFetchMeta(input, init) : null;
-			const forwarding = !!(caller && meta && fetchWrapperPlugins.has(caller) && peekFetchHandoff(meta.key));
-			const ticket = caller && meta && !forwarding ? pushFetchHandoff(caller, meta) : null;
-			const prevOwner = activeFetchOwner;
-			activeFetchOwner = null;
-			let res;
-			try {
-				res = Reflect.apply(fn, this, [input, ...rest]);
-			} catch (err) {
-				expireFetchHandoff(ticket);
-				throw err;
-			} finally {
-				activeFetchOwner = prevOwner;
-			}
-			if (ticket) {
-				if (res && typeof res.then === "function") {
-					const done = () => expireFetchHandoff(ticket);
-					res.then(done, done);
-				} else {
-					expireFetchHandoff(ticket);
-				}
-			}
-			return res;
-		};
-		fetchTrampolines.add(trampoline);
-		return trampoline;
-	};
-	let currentFetch = shimFetch;
-	Object.defineProperty(g, "fetch", {
-		configurable: true,
-		enumerable: true,
-		get() {
-			return currentFetch;
-		},
-		set(fn) {
-			if (fn === shimFetch || typeof fn !== "function" || fetchTrampolines.has(fn)) {
-				currentFetch = fn;
-				return;
-			}
-			const installer = lunaInternal.pluginFromStack() ?? lunaInternal.running ?? null;
-			if (installer) fetchWrapperPlugins.add(installer);
-			currentFetch = makeFetchTrampoline(fn);
-		},
-	});
-	lunaInternal.nativeFetch = shimFetch;
-	lunaInternal.nativeFetchFor = (owner, input, init) => fetchFor(owner, input, init);
-	lunaInternal.setFetchHook = (fn) => {
-		fetchHook = fn;
-	};
-	// The library's fetch for `owner`, through a `fetch` a plugin put in
-	// place of the global one if there is one (as TidaLuna's library calls
-	// the global), while preserving `owner` across sync and async wrappers.
-	lunaInternal.fetchAs = (owner, input, init) => {
-		if (currentFetch === shimFetch) return baseFetch(owner, input, init);
-		if (!owner) return currentFetch(input, init);
-		const prevOwner = activeFetchOwner;
-		activeFetchOwner = owner;
-		const needsDirectTicket = !fetchTrampolines.has(currentFetch);
-		const ticket = needsDirectTicket ? pushFetchHandoff(owner, extractFetchMeta(input, init)) : null;
-		let res;
-		try {
-			res = currentFetch(input, init);
-		} catch (err) {
-			expireFetchHandoff(ticket);
-			throw err;
-		} finally {
-			activeFetchOwner = prevOwner;
-		}
-		if (ticket) {
-			if (res && typeof res.then === "function") {
-				const done = () => expireFetchHandoff(ticket);
-				res.then(done, done);
-			} else {
-				expireFetchHandoff(ticket);
-			}
-		}
-		return res;
-	};
+	// Blobs, `fetch` and form data: js/fetch.js; the streams under them:
+	// js/streams.js; `structuredClone` and message channels: js/clone.js.
 
-	// ---------------------------------------------------------------- web streams (minimal)
-	// Enough for libraries that build on them at load time (undici); not a
-	// full implementation.
-	class ReadableStream {
-		constructor(source = {}, strategy) {
-			this._queue = [];
-			this._closed = false;
-			this._errored = false;
-			this._error = undefined;
-			this._waiters = [];
-			this.locked = false;
-			this._source = source;
-			const controller = {
-				enqueue: (c) => {
-					if (this._closed || this._errored) return;
-					const w = this._waiters.shift();
-					w ? w.resolve({ value: c, done: false }) : this._queue.push(c);
-				},
-				close: () => {
-					if (this._closed || this._errored) return;
-					this._closed = true;
-					for (const w of this._waiters.splice(0)) w.resolve({ value: undefined, done: true });
-				},
-				error: (e) => {
-					if (this._closed || this._errored) return;
-					this._errored = true;
-					this._error = e;
-					this._queue.length = 0;
-					for (const w of this._waiters.splice(0)) w.reject(e);
-				},
-				desiredSize: 1,
-			};
-			try {
-				const started = source.start?.(controller);
-				if (started && typeof started.then === "function") started.catch((e) => controller.error(e));
-			} catch (e) {
-				controller.error(e);
-			}
-			this._pull = () => source.pull?.(controller);
-		}
-		getReader() {
-			if (this.locked) throw new TypeError("ReadableStream is locked");
-			this.locked = true;
-			const self = this;
-			return {
-				read: async () => {
-					if (self._errored) throw self._error;
-					if (self._queue.length) return { value: self._queue.shift(), done: false };
-					if (self._closed) return { value: undefined, done: true };
-					await self._pull();
-					if (self._errored) throw self._error;
-					if (self._queue.length) return { value: self._queue.shift(), done: false };
-					if (self._closed) return { value: undefined, done: true };
-					return new Promise((resolve, reject) => self._waiters.push({ resolve, reject }));
-				},
-				releaseLock: () => (self.locked = false),
-				cancel: async (reason) => self.cancel(reason),
-				closed: Promise.resolve(),
-			};
-		}
-		async cancel(reason) {
-			if (this._closed || this._errored) return;
-			this._closed = true;
-			this._queue.length = 0;
-			for (const w of this._waiters.splice(0)) w.resolve({ value: undefined, done: true });
-			await this._source?.cancel?.(reason);
-		}
-		tee() {
-			const reader = this.getReader();
-			let reading = false;
-			let closedOrErrored = false;
-			let canceled1 = false;
-			let canceled2 = false;
-			let reason1;
-			let reason2;
-			let c1;
-			let c2;
-			const pull = async () => {
-				if (reading || closedOrErrored) return;
-				reading = true;
-				try {
-					const { value, done } = await reader.read();
-					reading = false;
-					if (done) {
-						closedOrErrored = true;
-						if (!canceled1) c1.close();
-						if (!canceled2) c2.close();
-						return;
-					}
-					if (!canceled1) c1.enqueue(value);
-					if (!canceled2) c2.enqueue(value);
-				} catch (err) {
-					reading = false;
-					closedOrErrored = true;
-					if (!canceled1) c1.error(err);
-					if (!canceled2) c2.error(err);
-				}
-			};
-			const b1 = new ReadableStream({
-				start(c) {
-					c1 = c;
-				},
-				pull,
-				cancel(reason) {
-					canceled1 = true;
-					reason1 = reason;
-					if (canceled2) return reader.cancel([reason1, reason2]);
-				},
-			});
-			const b2 = new ReadableStream({
-				start(c) {
-					c2 = c;
-				},
-				pull,
-				cancel(reason) {
-					canceled2 = true;
-					reason2 = reason;
-					if (canceled1) return reader.cancel([reason1, reason2]);
-				},
-			});
-			return [b1, b2];
-		}
-		async *[Symbol.asyncIterator]() {
-			const r = this.getReader();
-			while (true) {
-				const { value, done } = await r.read();
-				if (done) return;
-				yield value;
-			}
-		}
-		static from(it) {
-			return new ReadableStream({
-				async start(c) {
-					for await (const x of it) c.enqueue(x);
-					c.close();
-				},
-			});
-		}
-	}
-	class WritableStream {
-		constructor(sink = {}) {
-			this._sink = sink;
-			this.locked = false;
-		}
-		getWriter() {
-			return { write: async (c) => this._sink.write?.(c), close: async () => this._sink.close?.(), abort: async (e) => this._sink.abort?.(e), releaseLock() {}, ready: Promise.resolve(), closed: Promise.resolve() };
-		}
-	}
-	class TransformStream {
-		constructor() {
-			this.readable = new ReadableStream();
-			this.writable = new WritableStream();
-		}
-	}
-	// Response bodies are fully buffered (or spooled on disk until read);
-	// `body` lazily pulls them as one chunk so reading a spooled body takes
-	// its bytes and marks `bodyUsed`, while merely inspecting `res.body` does
-	// not prematurely consume the response.
-	Object.defineProperty(Response.prototype, "body", {
-		get() {
-			if (this._null || this.status === 204 || this.status === 304) return null;
-			if (!this._stream) {
-				const self = this;
-				let pulled = false;
-				this._stream = new ReadableStream({
-					pull(c) {
-						if (pulled) {
-							c.close();
-							return;
-						}
-						pulled = true;
-						if (self.bodyUsed) {
-							c.close();
-							return;
-						}
-						try {
-							const bytes = self[takeBody]();
-							if (bytes.length) c.enqueue(bytes);
-							c.close();
-						} catch (e) {
-							c.error(e);
-						}
-					},
-					cancel() {
-						if (!pulled && !self.bodyUsed) self[dropBody]();
-					},
-				});
-			}
-			return this._stream;
-		},
-		configurable: true,
-	});
-	g.ReadableStream ??= ReadableStream;
-	g.WritableStream ??= WritableStream;
-	g.TransformStream ??= TransformStream;
-	g.ReadableStreamDefaultReader ??= class ReadableStreamDefaultReader {};
-	g.ByteLengthQueuingStrategy ??= class ByteLengthQueuingStrategy {};
-	g.CountQueuingStrategy ??= class CountQueuingStrategy {};
-	// An entry's value is a string or a File (a Blob becomes a File named
-	// "blob"), as the standard's form data has them.
-	const formValue = (v, name) => {
-		if (v instanceof Blob) return v instanceof g.File && name === undefined ? v : new g.File([v], name ?? (v instanceof g.File ? v.name : "blob"), { type: v.type });
-		return String(v);
-	};
-	g.FormData ??= class FormData {
-		constructor(form, submitter) {
-			this._e = [];
-			if (form === undefined || form === null) return;
-			if (form.localName !== "form") throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
-			for (const el of form.elements ?? form.querySelectorAll("input, select, textarea, button")) {
-				const name = el.getAttribute?.("name");
-				if (!name || el.disabled || el.closest?.("datalist")) continue;
-				const type = el.localName === "input" ? el.type : el.localName;
-				if (["button", "reset", "image"].includes(type) || ((type === "submit" || el.localName === "button") && el !== submitter)) continue;
-				if ((type === "checkbox" || type === "radio") && !el.checked) continue;
-				if (el.localName === "select") {
-					for (const o of el.querySelectorAll("option")) if (o.selected && !o.disabled) this.append(name, o.value);
-					continue;
-				}
-				if (type === "file") {
-					const files = el.files ?? [];
-					if (!files.length) this.append(name, new g.File([], "", { type: "application/octet-stream" }));
-					for (const f of files) this.append(name, f);
-					continue;
-				}
-				this.append(name, el.value);
-			}
-		}
-		append(k, v, filename) {
-			this._e.push([String(k), formValue(v, filename)]);
-		}
-		set(k, v, filename) {
-			k = String(k);
-			const i = this._e.findIndex((e) => e[0] === k);
-			const entry = [k, formValue(v, filename)];
-			if (i < 0) this._e.push(entry);
-			else this._e = this._e.filter((e, j) => j === i || e[0] !== k).map((e, j) => (j === i ? entry : e));
-		}
-		get(k) {
-			return this._e.find((e) => e[0] === String(k))?.[1] ?? null;
-		}
-		getAll(k) {
-			return this._e.filter((e) => e[0] === String(k)).map((e) => e[1]);
-		}
-		has(k) {
-			return this._e.some((e) => e[0] === String(k));
-		}
-		delete(k) {
-			this._e = this._e.filter((e) => e[0] !== String(k));
-		}
-		forEach(cb, t) {
-			for (const [k, v] of this._e.slice()) cb.call(t, v, k, this);
-		}
-		keys() {
-			return this._e.map((e) => e[0])[Symbol.iterator]();
-		}
-		values() {
-			return this._e.map((e) => e[1])[Symbol.iterator]();
-		}
-		entries() {
-			return this._e.slice()[Symbol.iterator]();
-		}
-		[Symbol.iterator]() {
-			return this.entries();
-		}
-	};
-	class MessagePort extends EventTarget {
-		constructor() {
-			super();
-			this._peer = null;
-			this._queue = [];
-			this._started = false;
-			this._closed = false;
-			this._scheduled = false;
-			this._onmessage = null;
-			this._onmessageerror = null;
-		}
-		get onmessage() {
-			return this._onmessage;
-		}
-		set onmessage(fn) {
-			this._onmessage = typeof fn === "function" ? fn : null;
-			if (this._onmessage) this.start();
-		}
-		get onmessageerror() {
-			return this._onmessageerror;
-		}
-		set onmessageerror(fn) {
-			this._onmessageerror = typeof fn === "function" ? fn : null;
-		}
-		start() {
-			if (this._closed || this._started) return;
-			this._started = true;
-			this._scheduleFlush();
-		}
-		close() {
-			if (this._closed) return;
-			this._closed = true;
-			this._queue.length = 0;
-			const peer = this._peer;
-			this._peer = null;
-			if (peer && peer._peer === this) peer._peer = null;
-		}
-		postMessage(data, transfer) {
-			const peer = this._peer;
-			if (this._closed || !peer || peer._closed) return;
-			const ports = Array.isArray(transfer) ? transfer.filter((x) => x instanceof MessagePort) : [];
-			let cloned = data;
-			try {
-				cloned = g.structuredClone(data);
-			} catch {}
-			peer._queue.push({ data: cloned, ports });
-			if (peer._started) peer._scheduleFlush();
-		}
-		_scheduleFlush() {
-			if (this._scheduled || !this._started || this._closed || this._queue.length === 0) return;
-			this._scheduled = true;
-			g.setTimeout(() => {
-				this._scheduled = false;
-				while (this._started && !this._closed && this._queue.length > 0) {
-					const item = this._queue.shift();
-					const ev = Object.assign(new Event("message"), {
-						data: item.data,
-						ports: item.ports,
-						origin: "",
-						lastEventId: "",
-						source: null,
-					});
-					try {
-						this._onmessage?.call(this, ev);
-					} catch (err) {
-						lunaInternal.reportError(err);
-					}
-					this.dispatchEvent(ev);
-				}
-			}, 0);
-		}
-	}
-	g.MessagePort ??= MessagePort;
-	g.MessageChannel ??= class MessageChannel {
-		constructor() {
-			this.port1 = new MessagePort();
-			this.port2 = new MessagePort();
-			this.port1._peer = this.port2;
-			this.port2._peer = this.port1;
-		}
-	};
 	// ---------------------------------------------------------------- DOMMatrix
 	// 4x4 matrices in CSS's column order (m11, m12, m13, m14, m21, ...), built
 	// from arrays or CSS transform lists, as `getComputedStyle(el).transform`
@@ -2492,9 +1317,11 @@
 			Object.defineProperty(this, "_2d", { value: is2D, writable: true });
 		}
 		static fromMatrix(o) {
-			if (o instanceof DOMMatrixReadOnly) return new this(o._m.slice());
+			const copy = (m, is2D) => Object.assign(new this(m), { _2d: is2D });
+			if (o instanceof DOMMatrixReadOnly) return copy(o._m.slice(), o._2d);
 			const v = o ?? {};
-			return new this([v.m11 ?? v.a ?? 1, v.m12 ?? v.b ?? 0, v.m13 ?? 0, v.m14 ?? 0, v.m21 ?? v.c ?? 0, v.m22 ?? v.d ?? 1, v.m23 ?? 0, v.m24 ?? 0, v.m31 ?? 0, v.m32 ?? 0, v.m33 ?? 1, v.m34 ?? 0, v.m41 ?? v.e ?? 0, v.m42 ?? v.f ?? 0, v.m43 ?? 0, v.m44 ?? 1]);
+			const flat = ![v.m13, v.m14, v.m23, v.m24, v.m31, v.m32, v.m34, v.m43].some(Boolean) && (v.m33 ?? 1) === 1 && (v.m44 ?? 1) === 1;
+			return copy([v.m11 ?? v.a ?? 1, v.m12 ?? v.b ?? 0, v.m13 ?? 0, v.m14 ?? 0, v.m21 ?? v.c ?? 0, v.m22 ?? v.d ?? 1, v.m23 ?? 0, v.m24 ?? 0, v.m31 ?? 0, v.m32 ?? 0, v.m33 ?? 1, v.m34 ?? 0, v.m41 ?? v.e ?? 0, v.m42 ?? v.f ?? 0, v.m43 ?? 0, v.m44 ?? 1], v.is2D ?? flat);
 		}
 		static fromFloat32Array(a) {
 			return new this(a);
@@ -2509,19 +1336,19 @@
 			return this._m.every((v, i) => v === IDENTITY[i]);
 		}
 		multiply(o) {
-			return new DOMMatrix(this._m.slice()).multiplySelf(o);
+			return DOMMatrix.fromMatrix(this).multiplySelf(o);
 		}
 		translate(x = 0, y = 0, z = 0) {
-			return new DOMMatrix(this._m.slice()).translateSelf(x, y, z);
+			return DOMMatrix.fromMatrix(this).translateSelf(x, y, z);
 		}
 		scale(x = 1, y = x, z = 1) {
-			return new DOMMatrix(this._m.slice()).scaleSelf(x, y, z);
+			return DOMMatrix.fromMatrix(this).scaleSelf(x, y, z);
 		}
 		rotate(x = 0, y, z) {
-			return new DOMMatrix(this._m.slice()).rotateSelf(x, y, z);
+			return DOMMatrix.fromMatrix(this).rotateSelf(x, y, z);
 		}
 		rotateAxisAngle(x = 0, y = 0, z = 0, a = 0) {
-			return new DOMMatrix(this._m.slice()).multiplySelf(new DOMMatrix(`rotate3d(${x}, ${y}, ${z}, ${a}deg)`));
+			return DOMMatrix.fromMatrix(this).multiplySelf(new DOMMatrix(`rotate3d(${x}, ${y}, ${z}, ${a}deg)`));
 		}
 		skewX(a = 0) {
 			return this.multiply(new DOMMatrix(`skewX(${a}deg)`));
@@ -2530,7 +1357,7 @@
 			return this.multiply(new DOMMatrix(`skewY(${a}deg)`));
 		}
 		inverse() {
-			return new DOMMatrix(this._m.slice()).invertSelf();
+			return DOMMatrix.fromMatrix(this).invertSelf();
 		}
 		flipX() {
 			return this.multiply(new DOMMatrix([-1, 0, 0, 1, 0, 0]));
@@ -2711,12 +1538,6 @@
 			this.readyState = 0;
 			this.result = null;
 			this.error = null;
-			this.onloadstart = null;
-			this.onprogress = null;
-			this.onload = null;
-			this.onabort = null;
-			this.onerror = null;
-			this.onloadend = null;
 			this._aborted = false;
 			this._seq = 0;
 		}
@@ -2727,7 +1548,6 @@
 				total: { value: total, enumerable: true },
 				lengthComputable: { value: total > 0, enumerable: true },
 			});
-			this[`on${type}`]?.(ev);
 			this.dispatchEvent(ev);
 		}
 		_read(blob, mode, encoding) {
@@ -2791,6 +1611,7 @@
 			this._fire("loadend");
 		}
 	}
+	lunaInternal.handlers(FileReader, ["onloadstart", "onprogress", "onload", "onabort", "onerror", "onloadend"]);
 	g.FileReader ??= FileReader;
 
 	// ---------------------------------------------------------------- IDBKeyRange

@@ -494,28 +494,6 @@ export default theme;`;
 			}
 		},
 	};
-	const buildWaveTokens = (light = false, custom = null) => {
-		const win = custom?.window || (light ? "#ffffff" : "#000000");
-		const panel = custom?.panel || (light ? "#f5f5f7" : "#0a0a0c");
-		const surface = custom?.surface || (light ? "#ebebef" : "#18181b");
-		const text = custom?.text || (light ? "#000000" : "#ffffff");
-		const secondary = custom?.secondary || (light ? "#66666d" : "#8c8c8c");
-		const accent = custom?.accent || (light ? "#00786e" : "#e4e4e7");
-		return {
-			"--wave-color-solid-base-fill": win,
-			"--wave-color-solid-base-base": win,
-			"--wave-color-solid-base-darkest": win,
-			"--wave-color-solid-base-bright": panel,
-			"--wave-color-solid-base-brighter": surface,
-			"--wave-color-solid-accent-fill": accent,
-			"--wave-color-solid-accent-base": accent,
-			"--wave-color-text-main": text,
-			"--wave-color-text-secondary": secondary,
-			"--market-core-fill-black-color": win,
-			"--market-core-text-10-color": text,
-			"--market-core-text-20-color": secondary,
-		};
-	};
 	L.notify = (msg, level = "info") => {
 		const text = String(msg ?? "").trim();
 		if (!text) return;
@@ -524,6 +502,7 @@ export default theme;`;
 	};
 	let pendingPalette = null;
 	globalThis.__luna_theme = (json) => {
+		L.turn = undefined;
 		const pal = json ? JSON.parse(json) : null;
 		if (typeof L.syncThemePalette === "function") L.syncThemePalette(pal);
 		else pendingPalette = pal;
@@ -552,15 +531,9 @@ export default theme;`;
 			activeCustomPalette = custom;
 			activeBaseTheme = buildLunaTheme(nextLight, custom);
 			ui.lunaMuiTheme = activeBaseTheme;
-			L.waveTokens = buildWaveTokens(nextLight, custom);
+			L.tokens.show(custom?.tokens);
 			currentTheme._ = resolveTheme();
 		};
-		L.waveTokens = buildWaveTokens(false, null);
-		Object.defineProperty(ui, "waveTokens", {
-			get: () => L.waveTokens,
-			enumerable: false,
-			configurable: true,
-		});
 		L.syncMuiThemePolarity = (light) => {
 			const nextLight = !!light;
 			if (nextLight === polarityLight) return;
@@ -665,7 +638,7 @@ export default theme;`;
 			}
 			pushCustomTabs();
 		};
-		L.customTabInput = (nameOrTabId, settingId, value) => {
+		L.customTabInput = (nameOrTabId, settingId, value, field) => {
 			let entry = customTabRoots.get(nameOrTabId);
 			if (!entry && typeof nameOrTabId === "string" && nameOrTabId.startsWith("tab:")) {
 				entry = customTabRoots.get(nameOrTabId.slice(4));
@@ -679,7 +652,7 @@ export default theme;`;
 				}
 			}
 			if (!entry?.root) return false;
-			const r = entry.root.input(settingId, value);
+			const r = entry.root.input(settingId, value, field);
 			if (r instanceof Promise) r.catch(L.reportError).finally(() => entry.root.invalidate());
 			entry.root.invalidate();
 			return true;

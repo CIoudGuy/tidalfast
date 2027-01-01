@@ -529,6 +529,9 @@ impl QueuedScrobble {
 
 // ---- playback time tracker -------------------------------------------------
 
+/// How late the threshold's timer may be before its reading is not believed.
+const TIMER_LATE_MS: i64 = 30_000;
+
 struct ArmedTrack {
     sequence: u64,
     seek_sequence: u64,
@@ -568,12 +571,27 @@ impl ArmedTrack {
         self.listened_ms + u64::from(current.saturating_sub(self.segment_start_ms))
     }
 
+    /// Well past the time the threshold was due with no report since: the
+    /// computer slept, and nothing says the music played.
+    fn overslept(&self, now_ms: i64, percent: u8) -> bool {
+        if !self.playing {
+            return false;
+        }
+        let left = self
+            .threshold_ms(percent)
+            .saturating_sub(self.listened_ms_at(self.observed_ms));
+        let due = self
+            .observed_ms
+            .saturating_add(i64::try_from(left).unwrap_or(i64::MAX));
+        now_ms.saturating_sub(due) > TIMER_LATE_MS
+    }
+
     fn threshold_ms(&self, percent: u8) -> u64 {
         scrobble_threshold_ms_with(self.track.duration_ms, percent).unwrap_or(u64::MAX)
     }
 
     fn remaining_until_threshold_ms(&self, now_ms: i64, percent: u8) -> Option<u64> {
-        if self.scrobbled || !self.playing {
+        if self.scrobbled || !self.playing || self.overslept(now_ms, percent) {
             return None;
         }
         let listened = self.listened_ms_at(now_ms);
@@ -626,8 +644,14 @@ impl ArmedTrack {
 
     fn finish(mut self, now_ms: i64, percent: u8) -> Option<QueuedScrobble> {
         if self.playing {
-            let position = self.position_at(now_ms);
-            self.stop(position, now_ms);
+            // The engine reports once a second while playing; a long silence
+            // means the computer slept and the music did not advance.
+            if now_ms.saturating_sub(self.observed_ms) > TIMER_LATE_MS {
+                self.stop(self.position_ms, self.observed_ms);
+            } else {
+                let position = self.position_at(now_ms);
+                self.stop(position, now_ms);
+            }
         }
         if !self.scrobbled
             && self.started_at_secs.is_some()
@@ -727,7 +751,15 @@ impl PlayTracker {
             armed.rearm_for_replay(position, now_ms, playing);
         } else if seeked {
             if armed.playing {
-                armed.stop(expected, now_ms);
+                // Behind the clock with no seek and no jump back: the music
+                // only got this far (the computer slept).
+                let slept = !seek_changed && position >= armed.position_ms;
+                let reached = if slept {
+                    position.min(expected)
+                } else {
+                    expected
+                };
+                armed.stop(reached, now_ms);
             }
             if playing {
                 armed.start(position, now_ms);
@@ -786,6 +818,7 @@ impl PlayTracker {
         let armed = self.current.as_mut()?;
         if !armed.scrobbled
             && armed.started_at_secs.is_some()
+            && !armed.overslept(now_ms, percent)
             && armed.listened_ms_at(now_ms) >= armed.threshold_ms(percent)
         {
             armed.scrobbled = true;
@@ -801,6 +834,8 @@ impl PlayTracker {
         let percent = self.options.clamped_percent();
         self.current
             .as_ref()
+            // No timer for one that overslept: the next report decides.
+            .filter(|armed| !armed.overslept(now_ms, percent))
             .and_then(|armed| armed.remaining_until_threshold_ms(now_ms, percent))
     }
 }
@@ -1175,5 +1210,98 @@ mod tests {
         assert!(parsed.artist_names.is_empty());
         assert_eq!(parsed.duration_ms, None);
         assert_eq!(parsed.effective_duration_ms(), 207_000);
+    }
+
+    #[test]
+    fn a_computer_that_slept_does_not_scrobble_the_song() {
+        let base = 1_760_000_000_000;
+        let mut state = LocalState {
+            track: Some(song("1", 180_000, &["A"], "R")),
+            track_sequence: 1,
+            playback: Playback::Playing,
+            ..LocalState::default()
+        };
+        let playing = |tracker: &mut PlayTracker| {
+            let mut state = state.clone();
+            state.position_ms = 0;
+            assert!(tracker.observe(&state, base).is_none());
+            state.position_ms = 5_000;
+            assert!(tracker.observe(&state, base + 5_000).is_none());
+        };
+        // The timer for the threshold fires on waking, before any report.
+        let mut tracker = PlayTracker::default();
+        playing(&mut tracker);
+        assert!(tracker.take_scrobble_if_ready(base + 3_600_000).is_none());
+        assert_eq!(tracker.next_threshold_in_ms(base + 3_600_000), None);
+        // And the first report after it says where the music really is.
+        let mut tracker = PlayTracker::default();
+        playing(&mut tracker);
+        state.position_ms = 6_000;
+        assert!(tracker.observe(&state, base + 3_600_000).is_none());
+        assert!(tracker.finish(base + 3_600_000).is_none());
+    }
+
+    /// Waking from sleep straight into a track change, Stop, or quit/sign-out
+    /// must not extrapolate the slept hour into a false scrobble.
+    #[test]
+    fn waking_into_track_change_stop_or_quit_does_not_emit_false_scrobble() {
+        let base = 1_760_000_000_000i64;
+        let start = || {
+            let mut tracker = PlayTracker::default();
+            let mut state = LocalState {
+                track: Some(song("1", 180_000, &["A"], "R")),
+                track_sequence: 1,
+                playback: Playback::Playing,
+                position_ms: 0,
+                ..LocalState::default()
+            };
+            assert!(tracker.observe(&state, base).is_none());
+            state.position_ms = 5_000;
+            assert!(tracker.observe(&state, base + 5_000).is_none());
+            tracker
+        };
+
+        // Wake and immediately skip to track 2.
+        let mut skip = start();
+        let next = LocalState {
+            track: Some(song("2", 200_000, &["A"], "R")),
+            track_sequence: 2,
+            playback: Playback::Playing,
+            position_ms: 0,
+            ..LocalState::default()
+        };
+        assert!(skip.observe(&next, base + 3_600_000).is_none());
+
+        // Wake and immediately stop playback.
+        let mut stop = start();
+        let stopped = LocalState {
+            track: None,
+            track_sequence: 1,
+            playback: Playback::Stopped,
+            ..LocalState::default()
+        };
+        assert!(stop.observe(&stopped, base + 3_600_000).is_none());
+
+        // Wake and quit / sign out before another progress tick arrives.
+        let mut quit = start();
+        assert!(quit.finish(base + 3_600_000).is_none());
+
+        // A track that already crossed the threshold *before* sleeping still
+        // scrobbles cleanly when waking into quit / skip / stop.
+        let mut earned = PlayTracker::default();
+        let mut state = LocalState {
+            track: Some(song("3", 180_000, &["A"], "R")),
+            track_sequence: 1,
+            playback: Playback::Playing,
+            position_ms: 0,
+            ..LocalState::default()
+        };
+        assert!(earned.observe(&state, base).is_none());
+        state.position_ms = 95_000;
+        assert!(earned.observe(&state, base + 95_000).is_none());
+        let scrobble = earned
+            .finish(base + 3_600_000)
+            .expect("already-earned pre-sleep playback must still scrobble on wake");
+        assert_eq!(scrobble.track, "Song 3");
     }
 }

@@ -13,7 +13,8 @@ nav_order: 0
 
 | File / folder | Location | Safe to delete? |
 | --- | --- | --- |
-| `settings.json` | Config | Yes (resets preferences) |
+| `settings.json` | Config | Yes (resets preferences). A file that is not readable JSON is kept as `settings.unreadable.json` before defaults are used |
+| `themes/` | Config | Yes (removes saved and imported themes). `before-update/` in it keeps an imported theme as it was before a new version of Tidalfast converted it again |
 | TIDAL grant, proxy password, Last.fm & ListenBrainz secrets | OS credential store (`rocks.tidalfast.Tidalfast`) | Use Sign out / Disconnect in Settings |
 | `session.json`, `history.json`, `recent_plays.json` | State | Yes |
 | `listens.jsonl` | State | Yes (resets local stats) |

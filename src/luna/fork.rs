@@ -400,11 +400,11 @@ impl State {
         };
         match name {
             "fs" => wrap(self.claimed_ok(&claimed).and_then(|()| {
-                let a: Value = serde_json::from_str(&arg).unwrap_or(Value::Null);
+                let a: Value = super::text::from_script(&arg).unwrap_or(Value::Null);
                 super::fsops::fs_op_for(self.runtime, &self.plugin, &self.home, &a)
             })),
             "child.spawnSync" => {
-                let a: Value = serde_json::from_str(&arg).unwrap_or(Value::Null);
+                let a: Value = super::text::from_script(&arg).unwrap_or(Value::Null);
                 match self.forward(name, arg, claimed) {
                     Reply::Json(j) => j,
                     Reply::Program(Err(e)) => wrap(Err(e)),
@@ -446,41 +446,8 @@ impl State {
         data: Option<Vec<u8>>,
     ) -> Result<Option<Vec<u8>>, String> {
         self.claimed_ok(claimed)?;
-        let a: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
-        let path = a["path"].as_str().unwrap_or_default();
-        match a["op"].as_str().unwrap_or_default() {
-            "read" => {
-                if a.get("offset").is_some() || a.get("length").is_some() {
-                    let offset = a.get("offset").and_then(Value::as_u64).unwrap_or(0);
-                    let length = a
-                        .get("length")
-                        .and_then(Value::as_u64)
-                        .map(|n| n.min(super::fsops::MAX_READ_RANGE as u64) as usize)
-                        .unwrap_or(super::fsops::MAX_READ_RANGE);
-                    super::fsops::read_range(
-                        self.runtime,
-                        &self.plugin,
-                        &self.home,
-                        path,
-                        offset,
-                        length,
-                    )
-                    .map(Some)
-                } else {
-                    super::fsops::read_bytes(self.runtime, &self.plugin, &self.home, path).map(Some)
-                }
-            }
-            "write" => super::fsops::write_bytes(
-                self.runtime,
-                &self.plugin,
-                &self.home,
-                path,
-                &data.unwrap_or_default(),
-                a["append"].as_bool() == Some(true),
-            )
-            .map(|()| None),
-            op => Err(format!("EINVAL: fs {op} has no bytes")),
-        }
+        let a: Value = super::text::from_script(arg).unwrap_or(Value::Null);
+        super::fsops::bytes_op(self.runtime, &self.plugin, &self.home, &a, data)
     }
 }
 
@@ -496,7 +463,7 @@ const ENTRIES: &[&str] = &[
     "__fork_idle",
 ];
 
-const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__fork", "__lunaInternal", "__luna_tick", "__luna_resolve", "__luna_child", "__luna_net", "__luna_fork", "__fork_start", "__fork_event", "__fork_idle"]) delete globalThis[k];"#;
+const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__zlib", "__fork", "__lunaInternal", "__luna_tick", "__luna_resolve", "__luna_child", "__luna_net", "__luna_fork", "__fork_start", "__fork_event", "__fork_idle"]) delete globalThis[k];"#;
 
 fn child_main(
     handle: u32,
@@ -570,9 +537,10 @@ fn failure<'js>(ctx: &Ctx<'js>, e: CaughtError<'js>) -> String {
     match e {
         CaughtError::Exception(e) => {
             let msg = e.message().unwrap_or_else(|| "Error".into());
-            match e.stack() {
-                Some(s) if !s.is_empty() => format!("{msg}\n{s}"),
-                _ => msg,
+            let stack = e.stack().unwrap_or_default();
+            match super::caller::frames(&msg, &stack) {
+                "" => msg,
+                at => format!("{msg}\n{at}"),
             }
         }
         CaughtError::Value(v) => ctx
@@ -701,6 +669,7 @@ fn install(ctx: &Context, state: &Rc<State>) -> Result<Entries, String> {
         .map_err(js)?;
         g.set("__eval", Function::new(ctx.clone(), eval_as).map_err(js)?)
             .map_err(js)?;
+        super::zlib::install(&ctx, &g).map_err(js)?;
         g.set(
             "__utf8_enc",
             Function::new(ctx.clone(), super::runtime::utf8_enc).map_err(js)?,
@@ -836,7 +805,7 @@ fn fetch_take<'js>(c: Ctx<'js>, token: String) -> rquickjs::Result<ArrayBuffer<'
     let state = current(&c)?;
     let bytes = super::downloads::take(state.runtime, Some(&state.plugin), &token)
         .map_err(|e| rquickjs::Exception::throw_message(&c, &e))?;
-    ArrayBuffer::new(c, bytes)
+    super::runtime::give(c, bytes)
 }
 
 /// `__fetch_drop(token)`: a large fetched body the fork's plugin left
@@ -858,7 +827,7 @@ fn fs_bytes_js<'js>(
     let state = current(&c)?;
     let data = data.map(|b| super::runtime::bytes_of(&b, 0.0, b.len() as f64));
     match state.fs_bytes(&arg, &claimed, data) {
-        Ok(Some(bytes)) => Ok(ArrayBuffer::new(c, bytes)?.into_value()),
+        Ok(Some(bytes)) => Ok(super::runtime::give(c, bytes)?.into_value()),
         Ok(None) => Ok(rquickjs::Value::new_undefined(c)),
         Err(e) => Err(rquickjs::Exception::throw_message(&c, &e)),
     }
@@ -986,7 +955,7 @@ fn drive(
                 .call(ctx, "__luna_tick", vec![Arg::S("peek".into())])
                 .unwrap_or(-1.0)
         };
-        if next < 0.0 && !rt.is_job_pending() {
+        if !rt.is_job_pending() {
             // `__fork_idle(final)`: 1 while something keeps the process
             // alive; otherwise 'beforeExit' (which may start more work) and,
             // when that started nothing, 'exit'.

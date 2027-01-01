@@ -58,7 +58,7 @@ pub use types::{
 };
 
 use crate::sink::{AudioControl, AudioSink, OutputEvent, Packet};
-use crossfade::Crossfade;
+use crossfade::{Crossfade, TailEnergy};
 use decode::{Poll, Source, Status, TrackStream};
 use queue::{Advance, Queue, Start};
 
@@ -183,6 +183,7 @@ pub struct Engine {
     queue: Arc<Mutex<Queue>>,
     volume: output::Volume,
     audio: Arc<AudioControl>,
+    smooth_skip_armed: Arc<AtomicBool>,
     notify: Notify,
     shut: AtomicBool,
     /// Times the engine's thread has woken, for tests.
@@ -242,6 +243,8 @@ impl Engine {
         let queue = Arc::new(Mutex::new(fresh_queue));
         let volume = output::Volume::new(config.initial_volume);
         let audio = AudioControl::new(config.buffer_ms);
+        let smooth_skip_armed = Arc::new(AtomicBool::new(false));
+        let core_smooth_skip_armed = Arc::clone(&smooth_skip_armed);
         let (sender, receiver) = mpsc::channel();
         let cache = config.audio_cache_dir.as_ref().map(|dir| {
             // Kept in its own subfolder of the audio cache.
@@ -283,12 +286,14 @@ impl Engine {
                     cache,
                     offline,
                     outgoing: None,
+                    tail_energy: TailEnergy::default(),
                     catalog,
                     state,
                     queue,
                     notify,
                     volume,
                     audio,
+                    smooth_skip_armed: core_smooth_skip_armed,
                     sender,
                     sink: None,
                     sink_running: false,
@@ -344,6 +349,7 @@ impl Engine {
             queue,
             volume,
             audio,
+            smooth_skip_armed,
             notify,
             shut: AtomicBool::new(false),
             #[cfg(test)]
@@ -363,7 +369,10 @@ impl Engine {
             PlayerCommand::VolumePreview(volume) => return self.note_volume(volume, true),
             _ => {}
         }
-        let interrupts_audio = command_interrupts_audio(&lock(&self.state), &command);
+        let skip_interrupt = matches!(command, PlayerCommand::Next)
+            && self.smooth_skip_armed.load(Ordering::Relaxed);
+        let interrupts_audio =
+            command_interrupts_audio(&lock(&self.state), &command) && !skip_interrupt;
         if interrupts_audio {
             self.audio.interrupt();
         }
@@ -515,11 +524,14 @@ struct Core {
     offline: Option<Arc<OfflineStore>>,
     /// The previous track, fading out under the current one.
     outgoing: Option<Crossfade>,
+    /// Tracks consecutive quiet outro audio for early quiet-tail crossfades.
+    tail_energy: TailEnergy,
     state: Arc<Mutex<LocalState>>,
     queue: Arc<Mutex<Queue>>,
     notify: Notify,
     volume: output::Volume,
     audio: Arc<AudioControl>,
+    smooth_skip_armed: Arc<AtomicBool>,
     sender: Sender<Msg>,
     sink: Option<Box<dyn AudioSink>>,
     sink_running: bool,
@@ -645,7 +657,9 @@ impl Core {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             self.step();
+            self.refresh_smooth_skip_armed();
         }
+        self.smooth_skip_armed.store(false, Ordering::Relaxed);
         lock(&self.queue).flush_recent();
         self.current = None;
         self.next = None;
@@ -1036,6 +1050,7 @@ impl Core {
         self.current = None;
         self.drop_next();
         self.outgoing = None;
+        self.tail_energy.reset();
         if spec.context_uri.is_none() && spec.uris.is_empty() {
             self.load_play = None;
             self.stop_sink();
@@ -1330,6 +1345,7 @@ impl Core {
         self.current = None;
         self.drop_next();
         self.outgoing = None;
+        self.tail_energy.reset();
         if natural {
             self.drain_sink();
         } else {
@@ -1376,6 +1392,7 @@ impl Core {
         if !natural {
             self.outgoing = None;
         }
+        self.tail_energy.reset();
         if !play {
             self.stop_sink();
         } else if natural && !self.config.gapless && self.outgoing.is_none() {
@@ -1567,11 +1584,38 @@ impl Core {
         // The position is where the packet starts, and the output says how long
         // that waits from now: writing it can take the packet's whole length.
         let handed_over = Instant::now();
-        match stream.poll() {
-            Poll::Pcm { rate, samples, .. } => self.write(rate, samples),
-            Poll::Pending => {}
-            Poll::Ended => return self.track_ended(),
-            Poll::Failed(error) => return self.failed(error),
+        let polled = loop {
+            match stream.poll() {
+                Poll::Pcm {
+                    rate, mut samples, ..
+                } => {
+                    if let Some(outgoing) = &mut self.outgoing
+                        && outgoing.is_trimming_incoming()
+                    {
+                        if self.factor != 1.0 {
+                            for sample in &mut samples {
+                                *sample *= self.factor;
+                            }
+                        }
+                        if outgoing.trim_incoming_silence(&mut samples) {
+                            continue;
+                        }
+                        break Some((rate, samples, true));
+                    }
+                    break Some((rate, samples, false));
+                }
+                Poll::Pending => {
+                    if let Some(outgoing) = &mut self.outgoing {
+                        outgoing.stop_trimming_incoming();
+                    }
+                    break None;
+                }
+                Poll::Ended => return self.track_ended(),
+                Poll::Failed(error) => return self.failed(error),
+            }
+        };
+        if let Some((rate, samples, already_scaled)) = polled {
+            self.write_scaled(rate, samples, already_scaled);
         }
         self.preload();
         self.maybe_crossfade();
@@ -1648,17 +1692,19 @@ impl Core {
         });
     }
 
-    fn write(&mut self, rate: u32, mut samples: Vec<f64>) {
-        if self.factor != 1.0 {
+    fn write_scaled(&mut self, rate: u32, mut samples: Vec<f64>, already_scaled: bool) {
+        if !already_scaled && self.factor != 1.0 {
             for sample in &mut samples {
                 *sample *= self.factor;
             }
         }
         if let Some(outgoing) = &mut self.outgoing {
-            outgoing.mix(&mut samples);
+            outgoing.mix_at(rate, &mut samples);
             if outgoing.finished() {
                 self.outgoing = None;
             }
+        } else if self.crossfade_ms() > 0 {
+            self.tail_energy.observe(rate, &samples);
         }
         if self.sink.is_none()
             && let Some(make) = &self.make_sink
@@ -1724,6 +1770,7 @@ impl Core {
     fn pause(&mut self) {
         self.playing = false;
         self.outgoing = None;
+        self.tail_energy.reset();
         let delay_ms = if self.sink_running {
             u32::try_from(self.audio.output_delay().as_millis()).unwrap_or(u32::MAX)
         } else {
@@ -1896,6 +1943,55 @@ impl Core {
         match advance {
             Advance::Track(track) => {
                 let play = self.playing || self.current.is_none();
+                let crossfade_ms = self.crossfade_ms();
+                let next_ready = self
+                    .next
+                    .as_mut()
+                    .is_some_and(|nxt| nxt.track.uri == track.uri && nxt.ready());
+                let can_skip_fade = play
+                    && self.announced
+                    && self.sink_running
+                    && crossfade_ms > 0
+                    && self.outgoing.is_none()
+                    && self.replacement.is_none()
+                    && next_ready
+                    && self
+                        .current
+                        .as_ref()
+                        .is_some_and(|cur| can_crossfade_tracks(&cur.track, &track));
+                if can_skip_fade
+                    && let (Some(from_rate), Some(to_rate)) = (
+                        self.current
+                            .as_ref()
+                            .and_then(|c| c.format())
+                            .map(|f| f.sample_rate)
+                            .filter(|r| *r > 0),
+                        self.next
+                            .as_ref()
+                            .and_then(|n| n.format())
+                            .map(|f| f.sample_rate)
+                            .filter(|r| *r > 0),
+                    )
+                    && let Some(old) = self.current.take()
+                {
+                    let fade_ms = crossfade::MANUAL_SKIP_FADE_MS.min(crossfade_ms);
+                    let frames = (u64::from(fade_ms) * u64::from(to_rate) / 1000).max(1) as usize;
+                    log::info!(
+                        "smooth-skipping into {} over {fade_ms} ms ({from_rate} Hz -> {to_rate} Hz)",
+                        track.uri
+                    );
+                    self.outgoing = Some(
+                        Crossfade::with_rates(old, self.factor, from_rate, to_rate, frames)
+                            .with_leading_silence_trim(true),
+                    );
+                    self.smooth_skip_armed.store(false, Ordering::Relaxed);
+                    self.tail_energy.reset();
+                    self.start_track(track, 0, true, true);
+                    return;
+                }
+                if self.playing {
+                    self.audio.interrupt();
+                }
                 self.start_track(track, 0, play, false);
             }
             Advance::NeedAutoplay => {
@@ -2062,6 +2158,7 @@ impl Core {
         self.announced = false;
         self.waiting_since = None;
         self.outgoing = None;
+        self.tail_energy.reset();
         self.audio.handle_event(OutputEvent::Seeked);
     }
 
@@ -2084,6 +2181,7 @@ impl Core {
         }
         self.waiting_since = None;
         self.outgoing = None;
+        self.tail_energy.reset();
         self.audio.handle_event(OutputEvent::Seeked);
         // A song still waiting for the network holds its new place too.
         let playing = self.playing && self.announced && !self.stalled;
@@ -2096,6 +2194,9 @@ impl Core {
     }
 
     fn track_ended(&mut self) {
+        // An abnormally short incoming track ending while a prior crossfade is
+        // still active must never bleed the old outgoing track into track N+2.
+        self.outgoing = None;
         if let Some(stream) = &self.current {
             log::info!("{} ended at {} ms", stream.track.uri, stream.position_ms());
             if self.replacement_own
@@ -2217,6 +2318,7 @@ impl Core {
         self.retry_at = Some(Instant::now() + pause);
         self.waiting_since = None;
         self.outgoing = None;
+        self.tail_energy.reset();
         self.update(|state| {
             let mut changed = set(&mut state.loading, true);
             changed |= set(&mut state.position_ms, position_ms);
@@ -2356,6 +2458,7 @@ impl Core {
         self.current = None;
         self.drop_next();
         self.outgoing = None;
+        self.tail_energy.reset();
         self.playing = false;
         self.autoplay_waiting = false;
         self.end_network_wait();
@@ -2393,9 +2496,13 @@ impl Core {
             return;
         };
         let remaining = duration.saturating_sub(stream.position_ms());
-        let ahead = PRELOAD.max(Duration::from_millis(
-            u64::from(self.crossfade_ms()) + 10_000,
-        ));
+        let crossfade_ms = self.crossfade_ms();
+        let lookahead = if crossfade_ms > 0 {
+            u64::from(crossfade_ms) + u64::from(crossfade::TAIL_SILENCE_LOOKAHEAD_MS) + 10_000
+        } else {
+            0
+        };
+        let ahead = PRELOAD.max(Duration::from_millis(lookahead));
         let near_end = u128::from(remaining) <= ahead.as_millis();
         // Once the current song has played past the rapid-skip window and its
         // full stream is already on disk, eagerly preload the next song into
@@ -2440,9 +2547,35 @@ impl Core {
         self.config.crossfade_ms.min(MAX_CROSSFADE_MS)
     }
 
+    /// Tells [`Engine::command`] whether a manual Next click can smoothly
+    /// crossfade straight into the already-preloaded track without calling
+    /// `audio.interrupt()` first (which would dip the sink to silence).
+    fn refresh_smooth_skip_armed(&mut self) {
+        let base_ready = self.playing
+            && self.announced
+            && self.sink_running
+            && self.crossfade_ms() > 0
+            && self.outgoing.is_none()
+            && self.replacement.is_none();
+        let armed = if base_ready
+            && let (Some(current), Some(next)) = (self.current.as_ref(), self.next.as_mut())
+        {
+            current.format().is_some_and(|f| f.sample_rate > 0)
+                && next.ready()
+                && next.format().is_some_and(|f| f.sample_rate > 0)
+                && can_crossfade_tracks(&current.track, &next.track)
+        } else {
+            false
+        };
+        if self.smooth_skip_armed.load(Ordering::Relaxed) != armed {
+            self.smooth_skip_armed.store(armed, Ordering::Relaxed);
+        }
+    }
+
     /// Starts the next track under the end of this one, when a crossfade
-    /// is set, the next track is decoded and ready at the same rate, and
-    /// this one is within the crossfade of its end.
+    /// is set, the next track is decoded and ready, and this one is within
+    /// the crossfade (or quiet-outro lookahead) of its end. Resamples across
+    /// different sample rates and preserves gapless consecutive album tracks.
     fn maybe_crossfade(&mut self) {
         let crossfade_ms = self.crossfade_ms();
         if crossfade_ms == 0 || self.outgoing.is_some() || !self.playing {
@@ -2451,10 +2584,20 @@ impl Core {
         let (Some(current), Some(next)) = (&mut self.current, &mut self.next) else {
             return;
         };
-        if !matches!(lock(&self.queue).peek(), Advance::Track(t) if t.uri == next.track.uri) {
+        let shuffled = {
+            let queue = lock(&self.queue);
+            if !matches!(queue.peek(), Advance::Track(t) if t.uri == next.track.uri) {
+                return;
+            }
+            queue.shuffle()
+        };
+        if !can_crossfade_tracks(&current.track, &next.track) {
             return;
         }
-        if !can_crossfade_tracks(&current.track, &next.track) {
+        if self.config.gapless
+            && !shuffled
+            && is_consecutive_album_track(&current.track, &next.track)
+        {
             return;
         }
         let Some(duration) = current
@@ -2463,18 +2606,34 @@ impl Core {
         else {
             return;
         };
-        let remaining = duration.saturating_sub(current.position_ms());
-        if remaining > crossfade_ms || remaining < 50 || !next.ready() {
+        let position = current.position_ms();
+        let remaining = duration.saturating_sub(position);
+        let in_fixed_window = remaining <= crossfade_ms;
+        let in_quiet_tail = !in_fixed_window
+            && self.tail_energy.quiet_tail_ready()
+            && position >= crossfade::TAIL_SILENCE_MIN_PLAYED_MS
+            && remaining <= crossfade_ms.saturating_add(crossfade::TAIL_SILENCE_LOOKAHEAD_MS)
+            && remaining <= duration / 2;
+        if (!in_fixed_window && !in_quiet_tail) || remaining < 50 || !next.ready() {
+            return;
+        }
+        let fade_ms = remaining.min(crossfade_ms);
+        // No longer than the next song: the fading one would still play when
+        // that ended, to be cut off with nothing after it.
+        let next_dur = next
+            .duration_ms()
+            .or(Some(next.track.duration_ms).filter(|ms| *ms > 0));
+        if next_dur.is_some_and(|next_ms| fade_ms > next_ms) {
             return;
         }
         let (Some(from), Some(to)) = (current.format(), next.format()) else {
             return;
         };
-        if from.sample_rate != to.sample_rate || from.sample_rate == 0 {
-            // Different rates cannot be mixed: a gapless join instead.
+        if from.sample_rate == 0 || to.sample_rate == 0 {
             return;
         }
-        let rate = from.sample_rate;
+        let from_rate = from.sample_rate;
+        let to_rate = to.sample_rate;
         let advance = lock(&self.queue).advance(true);
         let Advance::Track(track) = advance else {
             return;
@@ -2491,10 +2650,18 @@ impl Core {
             }
             state.ended_uri = Some(ended_uri);
         }
-        let frames = (u64::from(remaining) * u64::from(rate) / 1000) as usize;
-        log::info!("crossfading into {} over {remaining} ms", track.uri);
+        let frames = (u64::from(fade_ms) * u64::from(to_rate) / 1000).max(1) as usize;
+        log::info!(
+            "crossfading into {} over {fade_ms} ms ({from_rate} Hz -> {to_rate} Hz{})",
+            track.uri,
+            if in_quiet_tail { ", quiet tail" } else { "" }
+        );
         // Set first, so a join without gapless keeps the output running.
-        self.outgoing = Some(Crossfade::new(old, self.factor, rate, frames));
+        self.outgoing = Some(
+            Crossfade::with_rates(old, self.factor, from_rate, to_rate, frames)
+                .with_leading_silence_trim(true),
+        );
+        self.tail_energy.reset();
         // The incoming track is the preloaded one, so it starts at once.
         self.start_track(track, 0, true, true);
     }
@@ -3087,6 +3254,24 @@ fn can_crossfade_tracks(current: &LocalTrack, next: &LocalTrack) -> bool {
     !current.is_video() && !next.is_video()
 }
 
+/// True when `next` immediately follows `current` on the same album and disc
+/// (so sequential album playback preserves intentional gapless segues).
+fn is_consecutive_album_track(current: &LocalTrack, next: &LocalTrack) -> bool {
+    let (Some(a), Some(b)) = (&current.album_uri, &next.album_uri) else {
+        return false;
+    };
+    if a.is_empty() || a != b {
+        return false;
+    }
+    if current.disc_number.unwrap_or(1) != next.disc_number.unwrap_or(1) {
+        return false;
+    }
+    matches!(
+        (current.track_number, next.track_number),
+        (Some(curr), Some(nxt)) if nxt == curr.saturating_add(1)
+    )
+}
+
 /// Scans backwards from `start_back` up to [`AUTOPLAY_SEEDS`] to find the
 /// latest non-video seed track for autoplay.
 fn next_autoplay_seed(queue: &Queue, start_back: usize) -> Option<(usize, String)> {
@@ -3128,6 +3313,50 @@ mod video_safety_tests {
         assert!(!can_crossfade_tracks(&video, &song_b));
         assert!(!can_crossfade_tracks(&song_a, &video));
         assert!(!can_crossfade_tracks(&video, &video));
+    }
+
+    #[test]
+    fn consecutive_album_track_detection_preserves_sequential_album_joins() {
+        let mut t1 = local_track("tidal:track:1");
+        t1.album_uri = Some("tidal:album:99".into());
+        t1.disc_number = Some(1);
+        t1.track_number = Some(1);
+
+        let mut t2 = local_track("tidal:track:2");
+        t2.album_uri = Some("tidal:album:99".into());
+        t2.disc_number = Some(1);
+        t2.track_number = Some(2);
+
+        let mut t3 = local_track("tidal:track:3");
+        t3.album_uri = Some("tidal:album:99".into());
+        t3.disc_number = Some(1);
+        t3.track_number = Some(3);
+
+        let mut disc2_t2 = t2.clone();
+        disc2_t2.disc_number = Some(2);
+
+        let mut other_album = t2.clone();
+        other_album.album_uri = Some("tidal:album:100".into());
+
+        assert!(is_consecutive_album_track(&t1, &t2));
+        assert!(is_consecutive_album_track(&t2, &t3));
+        assert!(!is_consecutive_album_track(&t1, &t3), "skipped track");
+        assert!(!is_consecutive_album_track(&t2, &t1), "reverse order");
+        assert!(
+            !is_consecutive_album_track(&t1, &disc2_t2),
+            "different disc"
+        );
+        assert!(
+            !is_consecutive_album_track(&t1, &other_album),
+            "different album"
+        );
+        assert!(
+            !is_consecutive_album_track(
+                &local_track("tidal:track:1"),
+                &local_track("tidal:track:2")
+            ),
+            "missing album metadata"
+        );
     }
 
     #[test]

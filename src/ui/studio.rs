@@ -90,12 +90,9 @@ fn studio_card_radius() -> CornerRadius {
 }
 
 fn paint_card_border(ui: &egui::Ui, rect: Rect, radius: CornerRadius) {
-    if let Some(stroke) = crate::native_theme::active()
-        .as_deref()
-        .and_then(crate::native_theme::paint::region_stroke)
-    {
-        ui.painter()
-            .rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+    if let Some(nt) = crate::native_theme::active() {
+        let cards = crate::native_theme::RegionKind::Cards;
+        nt.edge_of(cards).paint(ui.painter(), rect, radius);
     }
 }
 

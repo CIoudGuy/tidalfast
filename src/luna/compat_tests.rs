@@ -17,6 +17,10 @@ mod account_read_tests;
 mod child_flow_tests;
 #[path = "fork_tests.rs"]
 mod fork_tests;
+#[path = "native_code_tests.rs"]
+mod native_code_tests;
+#[path = "node_http_tests.rs"]
+mod node_http_tests;
 #[path = "page_flow_tests.rs"]
 mod page_flow_tests;
 #[path = "permits_flow_tests.rs"]
@@ -27,6 +31,8 @@ mod plugin_round55_tests;
 mod plugin_round56_tests;
 #[path = "plugin_round57_tests.rs"]
 mod plugin_round57_tests;
+#[path = "plugin_round69_tests.rs"]
+mod plugin_round69_tests;
 #[path = "wasm_tests.rs"]
 mod wasm_tests;
 
@@ -452,6 +458,8 @@ exports.serve = () => new Promise((res, rej) => {
 		socket.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n\\r\\n");
 		const before = read(() => [socket._readableState.endEmitted, socket._readableState.length, receiver._writableState.finished, receiver._writableState.errorEmitted]);
 		socket.on("data", () => {});
+		// As the ws library does; Node leaves this side open until then.
+		socket.on("end", function () { this.end(); });
 		socket.once("close", function () {
 			const at = read(() => [this._readableState.endEmitted, this._readableState.length, receiver._writableState.finished]);
 			receiver.on("finish", () => closed(JSON.stringify({ before, at, finished: read(() => receiver._writableState.finished) })));
@@ -884,20 +892,22 @@ const el = document.createElement("div");
 document.body.appendChild(el);
 const count = (ms, change) => new Promise((res) => {
 	const at = [];
-	const end = Date.now() + ms;
+	let end = 0;
 	const loop = () => {
-		at.push(Date.now());
+		const now = Date.now();
+		if (!end) end = now + ms;
+		at.push(now);
 		if (change) el.style.left = `${at.length}px`;
-		if (Date.now() < end) requestAnimationFrame(loop);
+		if (now < end) requestAnimationFrame(loop);
 		else res(at);
 	};
 	requestAnimationFrame(loop);
 });
 const gaps = (at) => at.slice(1).map((t, i) => t - at[i]);
 const median = (v) => [...v].sort((a, b) => a - b)[v.length >> 1] ?? -1;
-const busy = await count(500, true);
+const busy = await count(700, true);
 const idle = await count(1000, false);
-const again = await count(500, true);
+const again = await count(700, true);
 R.busy = busy.length;
 R.idle = idle.length;
 R.again = again.length;
@@ -1092,12 +1102,14 @@ const zlib = require("zlib");
 exports.sync = () => zlib.brotliCompressSync("hi").toString("hex");
 exports.round = () => { const big = Buffer.alloc(70000, 7); return zlib.brotliDecompressSync(zlib.brotliCompressSync(big)).equals(big); };
 exports.stream = () => new Promise((res, rej) => { const out = []; const c = zlib.createBrotliCompress(); c.on("data", (d) => out.push(d)); c.on("end", () => res(zlib.brotliDecompressSync(Buffer.concat(out)).toString())); c.on("error", rej); c.write("ab"); c.end("c"); });
-exports.compressed = () => { try { zlib.brotliDecompressSync(Buffer.from("1b1600f88d946ede445586966c206f214f1ce038", "hex")); return "decoded"; } catch (e) { return e.code; } };
+exports.compressed = () => zlib.brotliDecompressSync(Buffer.from("1b1600f88d946ede445586966c206f214f1ce038", "hex")).toString();
+exports.broken = () => { try { zlib.brotliDecompressSync(Buffer.from("1b1600f88d94", "hex")); return "decoded"; } catch (e) { return e.code; } };
 `);
 await check("sync", () => n("sync"));
 await check("round", () => n("round"));
 await check("stream", () => n("stream"));
 await check("compressed", () => n("compressed"));
+await check("broken", () => n("broken"));
 R.done = true;
 "#,
     );
@@ -1105,7 +1117,9 @@ R.done = true;
     assert_eq!(r["sync"], "100010686903", "{r}");
     assert_eq!(r["round"], true, "{r}");
     assert_eq!(r["stream"], "abc", "{r}");
-    assert_eq!(r["compressed"], "ERR_BROTLI_DECOMPRESSION_FAILED", "{r}");
+    // What a real encoder wrote.
+    assert_eq!(r["compressed"], "hello hello hello hello", "{r}");
+    assert_eq!(r["broken"], "Z_BUF_ERROR", "{r}");
 }
 
 /// A model a plugin downloads past the old 64 MB cap (@visiuun/3d-cover's

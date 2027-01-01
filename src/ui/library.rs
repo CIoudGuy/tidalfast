@@ -712,11 +712,7 @@ fn folder_card(app: &mut App, ui: &mut egui::Ui, folder: &PlaylistFolder) {
                 egui::StrokeKind::Inside,
             );
         }
-        let secondary = if palette.dark {
-            egui::Color32::from_rgb(0xaf, 0xaf, 0xb6)
-        } else {
-            palette.secondary
-        };
+        let secondary = palette.second_line();
         let top = cover.bottom() + 12.0;
         let title = widgets::ellipsized(
             ui,

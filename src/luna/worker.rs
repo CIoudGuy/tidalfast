@@ -465,7 +465,7 @@ impl WorkerState {
     }
 
     fn op_sync(&self, name: &str, arg: String) -> String {
-        let a: Value = serde_json::from_str(&arg).unwrap_or(Value::Null);
+        let a: Value = super::text::from_script(&arg).unwrap_or(Value::Null);
         if let Some(r) = super::runtime::pure_op(name, &a) {
             return match r {
                 Ok(v) => json!({ "ok": v }),
@@ -531,7 +531,7 @@ fn fetch_take<'js>(c: Ctx<'js>, token: String) -> rquickjs::Result<ArrayBuffer<'
     let state = current(&c)?;
     let bytes = super::downloads::take(state.runtime, state.plugin.as_deref(), &token)
         .map_err(|e| Exception::throw_message(&c, &e))?;
-    ArrayBuffer::new(c, bytes)
+    super::runtime::give(c, bytes)
 }
 
 fn fetch_drop(c: Ctx<'_>, token: String) -> rquickjs::Result<()> {
@@ -653,7 +653,7 @@ const ENTRIES: &[&str] = &[
     "__worker_message",
 ];
 
-const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__gc_maybe", "__blob_put", "__blob_del", "__canvas", "__wasm", "__depth", "__webcodecs", "__worker", "__luna_module", "__lunaInternal", "__lunaWorker", "__luna_tick", "__luna_resolve", "__worker_start", "__worker_message"]) delete globalThis[k];"#;
+const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__zlib", "__gc_maybe", "__blob_put", "__blob_del", "__canvas", "__wasm", "__depth", "__webcodecs", "__worker", "__luna_module", "__lunaInternal", "__lunaWorker", "__luna_tick", "__luna_resolve", "__worker_start", "__worker_message"]) delete globalThis[k];"#;
 
 struct Entries(HashMap<&'static str, Persistent<Function<'static>>>);
 
@@ -661,9 +661,10 @@ fn failure<'js>(ctx: &Ctx<'js>, e: CaughtError<'js>) -> String {
     match e {
         CaughtError::Exception(e) => {
             let msg = e.message().unwrap_or_else(|| "Error".into());
-            match e.stack() {
-                Some(s) if !s.is_empty() => format!("{msg}\n{s}"),
-                _ => msg,
+            let stack = e.stack().unwrap_or_default();
+            match super::caller::frames(&msg, &stack) {
+                "" => msg,
+                at => format!("{msg}\n{at}"),
             }
         }
         CaughtError::Value(v) => ctx
@@ -696,7 +697,7 @@ pub(super) fn make_js_buffers<'js>(
 ) -> rquickjs::Result<Array<'js>> {
     let arr = Array::new(ctx.clone())?;
     for (idx, bytes) in bufs.into_iter().enumerate() {
-        arr.set(idx, ArrayBuffer::new(ctx.clone(), bytes)?)?;
+        arr.set(idx, super::runtime::give(ctx.clone(), bytes)?)?;
     }
     Ok(arr)
 }
@@ -874,6 +875,7 @@ fn install(ctx: &Context, spawn: &Spawn, state: &Rc<WorkerState>) -> Result<Entr
 
         g.set("__eval", Function::new(ctx.clone(), eval_as).map_err(js)?)
             .map_err(js)?;
+        super::zlib::install(&ctx, &g).map_err(js)?;
         g.set(
             "__utf8_enc",
             Function::new(ctx.clone(), super::runtime::utf8_enc).map_err(js)?,

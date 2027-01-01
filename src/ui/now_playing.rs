@@ -19,6 +19,81 @@ pub(super) const GREY: Color32 = Color32::from_rgb(0xb4, 0xb4, 0xb8);
 /// Artists the person follows are links in TIDAL's cyan.
 const CYAN: Color32 = Color32::from_rgb(0x33, 0xff, 0xee);
 
+/// The palette of what lies on the view's backdrop: TIDAL's dark one, or the
+/// page's where a theme or a plugin makes the backdrop light.
+pub(super) fn palette(app: &App, ctx: &egui::Context) -> theme::Palette {
+    let light = crate::native_theme::active().and_then(|nt| nt.now_playing_ink);
+    over(app, ctx, light)
+}
+
+/// The palette of the window's title and buttons, which lie on the top of the
+/// view's backdrop.
+pub(super) fn title_palette(app: &App, ctx: &egui::Context) -> theme::Palette {
+    let light = crate::native_theme::active().and_then(|nt| nt.now_playing_top);
+    over(app, ctx, light)
+}
+
+fn over(
+    app: &App,
+    ctx: &egui::Context,
+    light: Option<crate::native_theme::RegionInk>,
+) -> theme::Palette {
+    let page = crate::native_theme::page_palette().unwrap_or(app.palette);
+    // A music video plays on black.
+    if super::now_playing_video::playing(app) {
+        theme::Palette::dark()
+    } else if let Some(ink) = light {
+        ink.palette(&page)
+    } else if !page.dark && super::plugin_dom::now_playing_is_light_themed(ctx) {
+        page
+    } else {
+        theme::Palette::dark()
+    }
+}
+
+/// The colours of the view's words on the backdrop it has.
+#[derive(Clone, Copy)]
+pub(super) struct Ink {
+    pub palette: theme::Palette,
+    /// Titles and the open tab.
+    pub text: Color32,
+    /// What is of a lower rank.
+    pub grey: Color32,
+    /// Artists the person follows.
+    follow: Color32,
+}
+
+impl Ink {
+    fn on(palette: theme::Palette) -> Self {
+        let tidal = palette.dark;
+        Self {
+            palette,
+            text: if tidal { Color32::WHITE } else { palette.text },
+            grey: if tidal { GREY } else { palette.secondary },
+            follow: if tidal { CYAN } else { palette.accent },
+        }
+    }
+
+    /// The text's colour at `alpha`, to wash what the pointer is over.
+    fn wash(&self, alpha: u8) -> Color32 {
+        if self.palette.dark {
+            Color32::from_white_alpha(alpha)
+        } else {
+            Color32::from_black_alpha(alpha)
+        }
+    }
+}
+
+fn ink_id() -> egui::Id {
+    egui::Id::new("now-playing-ink")
+}
+
+/// The view's [`Ink`], as it was last drawn.
+pub(super) fn ink(ctx: &egui::Context) -> Ink {
+    ctx.data(|d| d.get_temp(ink_id()))
+        .unwrap_or_else(|| Ink::on(theme::Palette::dark()))
+}
+
 /// Whether the view covers the window this frame.
 pub fn open(app: &App) -> bool {
     app.now_playing_view || app.lyrics_fullscreen.is_some()
@@ -369,13 +444,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(outer));
-            let np_palette =
-                if !app.palette.dark && super::plugin_dom::now_playing_is_light_themed(ui.ctx()) {
-                    app.palette
-                } else {
-                    theme::Palette::dark()
-                };
-            theme::apply_local(ui, &np_palette);
+            let ink = Ink::on(palette(app, ui.ctx()));
+            ui.data_mut(|d| d.insert_temp(ink_id(), ink));
+            theme::apply_local(ui, &ink.palette);
             if super::now_playing_video::playing(app) {
                 if super::plugin_dom::on()
                     && let Some(now) = app.now_playing()
@@ -560,7 +631,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             if app.now_playing().is_none() {
                 widgets::empty_state(
                     ui,
-                    &theme::Palette::dark(),
+                    &ink.palette,
                     Icon::Music,
                     &gettext(app.locale, "Nothing playing"),
                     &gettext(app.locale, "Pick a track, album, or playlist"),
@@ -620,6 +691,7 @@ fn header(
             .layout(Layout::right_to_left(Align::Center)),
     );
     ui.spacing_mut().item_spacing.x = 6.0;
+    let ink = ink(ui.ctx());
     let fullscreen = app.lyrics_fullscreen.is_some();
     // TIDAL 2.46.0's `div._actionButtons_` holds the full screen button and
     // the close chevron: what plugins put after the chevron is drawn to its
@@ -633,13 +705,13 @@ fn header(
         );
     }
     let close_key = crate::luna::dom_anchors::keys::NP_CLOSE;
-    let close_ink = header_icon_ink(close_key);
+    let close_ink = header_icon_ink(close_key, ink.grey);
     let close = theme::icon_button(
         &mut ui,
         Icon::ChevronDown,
         16.0,
         close_ink,
-        Color32::WHITE,
+        ink.text,
         &gettext(app.locale, "Close"),
     );
     if close.clicked() {
@@ -701,8 +773,8 @@ fn header(
         } else {
             (Icon::Expand, gettext(app.locale, "Full screen"))
         };
-        let expand_ink = header_icon_ink(expand_key);
-        let expand = theme::icon_button(&mut ui, icon, 14.0, expand_ink, Color32::WHITE, &label);
+        let expand_ink = header_icon_ink(expand_key, ink.grey);
+        let expand = theme::icon_button(&mut ui, icon, 14.0, expand_ink, ink.text, &label);
         if expand.clicked() {
             app.actions.push(Action::SetLyricsFullscreen(!fullscreen));
         }
@@ -771,14 +843,14 @@ fn header(
             )),
         };
         if let (Some(key), Some(response)) = (&key, &response) {
-            // On the open tab's white pill what the plugin drew in it is
-            // read against white (radiant-lyrics' dark sparkle).
+            // On the open tab's pill what the plugin drew in it is read
+            // against its white (radiant-lyrics' dark sparkle).
             super::plugin_slots::positioned_over_on(
                 &mut ui,
                 key,
                 crate::luna::dom::Position::Append,
                 response.rect,
-                looks_open.then_some(Color32::WHITE),
+                looks_open.then_some(ink.text),
             );
         }
         let by_plugin = key.as_deref().is_some_and(super::plugin_dom::take_click);
@@ -816,15 +888,16 @@ fn header(
     }
 }
 
-/// Text/icon colour for a now-playing header icon button (`key` or `key:icon`).
-pub(super) fn header_icon_ink(key: &str) -> Color32 {
+/// Text/icon colour for a now-playing header icon button (`key` or
+/// `key:icon`), `grey` without a plugin's own.
+pub(super) fn header_icon_ink(key: &str, grey: Color32) -> Color32 {
     if !super::plugin_dom::on() {
-        return GREY;
+        return grey;
     }
     let from_btn = super::plugin_dom::anchor_look(key)
         .as_ref()
-        .map(|l| super::plugin_dom::look_text(key, Some(l), GREY))
-        .unwrap_or(GREY);
+        .map(|l| super::plugin_dom::look_text(key, Some(l), grey))
+        .unwrap_or(grey);
     let icon_key = format!("{key}:icon");
     super::plugin_dom::anchor_look(&icon_key)
         .as_ref()
@@ -874,6 +947,7 @@ fn pill_holding(
     min: Option<f32>,
     corners: Option<CornerRadius>,
 ) -> egui::Response {
+    let ink = ink(ui.ctx());
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         theme::semibold(14.0),
@@ -910,12 +984,12 @@ fn pill_holding(
             } else if let Some(c) = look.as_ref().and_then(|l| l.fill).filter(|c| c.a() > 0) {
                 c
             } else if chosen > 0.0 {
-                super::plugin_dom::surface(key, Color32::WHITE.gamma_multiply(chosen))
+                super::plugin_dom::surface(key, ink.text.gamma_multiply(chosen))
             } else {
                 super::plugin_dom::surface(key, Color32::TRANSPARENT)
             }
         }
-        _ if chosen > 0.0 => Color32::WHITE.gamma_multiply(chosen),
+        _ if chosen > 0.0 => ink.text.gamma_multiply(chosen),
         _ => Color32::TRANSPARENT,
     };
     if fill.a() > 0 {
@@ -926,8 +1000,12 @@ fn pill_holding(
             .rect_filled(rect, corners.unwrap_or(CornerRadius::same(15)), fill);
     }
     let default_text = crate::motion::blend(
-        crate::motion::blend(GREY, Color32::WHITE, hover),
-        Color32::from_rgb(0x10, 0x10, 0x10),
+        crate::motion::blend(ink.grey, ink.text, hover),
+        if ink.palette.dark {
+            Color32::from_rgb(0x10, 0x10, 0x10)
+        } else {
+            ink.palette.window
+        },
         chosen,
     );
     let text = if let Some(key) = key
@@ -989,9 +1067,10 @@ fn big_cover(app: &App, ui: &mut egui::Ui, cover: Rect) {
         super::plugin_dom::picture(|| crate::luna::dom_anchors::keys::NP_ARTWORK_IMG)
             .filter(|src| Some(src.as_str()) != now.art_url.as_deref())
             .filter(|src| Some(src.as_str()) != now.art_small.as_deref());
+    let placeholder = ink(ui.ctx()).palette;
     widgets::playing_cover(
         ui,
-        &theme::Palette::dark(),
+        &placeholder,
         app.backend.art(),
         "now-playing-view",
         plugin_cover
@@ -1029,6 +1108,7 @@ fn big_cover(app: &App, ui: &mut egui::Ui, cover: Rect) {
 /// cyan links; then Released and Label. The block sits in the middle of
 /// the column.
 fn credits(app: &mut App, ui: &mut egui::Ui) {
+    let ink = ink(ui.ctx());
     if app.network_reachable {
         app.request_credits();
     }
@@ -1041,7 +1121,7 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
                     if !app.network_reachable {
                         widgets::empty_state(
                             ui,
-                            &theme::Palette::dark(),
+                            &ink.palette,
                             Icon::WifiOff,
                             &gettext(app.locale, "You're offline"),
                             &gettext(
@@ -1052,11 +1132,11 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
                         return;
                     }
                     let message = widgets::sanitize_error_message(error, app.locale).into_owned();
-                    theme::text(ui, message, theme::regular(14.0), GREY);
+                    theme::text(ui, message, theme::regular(14.0), ink.grey);
                     ui.add_space(8.0);
                     if theme::pill_button(
                         ui,
-                        &theme::Palette::dark(),
+                        &ink.palette,
                         &gettext(app.locale, "Try again"),
                         false,
                     )
@@ -1069,7 +1149,7 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
                     if !app.network_reachable {
                         widgets::empty_state(
                             ui,
-                            &theme::Palette::dark(),
+                            &ink.palette,
                             Icon::WifiOff,
                             &gettext(app.locale, "You're offline"),
                             &gettext(
@@ -1079,7 +1159,7 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
                         );
                         return;
                     }
-                    skeleton::lines(ui, &theme::Palette::dark(), 10, 32.0, 14.0, true);
+                    skeleton::lines(ui, &ink.palette, 10, 32.0, 14.0, true);
                 }
                 Loadable::Loaded(_) => unreachable!(),
             }
@@ -1091,6 +1171,7 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn show_loaded_credits(app: &mut App, ui: &mut egui::Ui, credits: &crate::model::TrackCredits) {
+    let grey = ink(ui.ctx()).grey;
     let empty = credits.roles.is_empty() && credits.released.is_none() && credits.label.is_none();
     // Luna: TIDAL's credits box is in the page; a plugin that hides it
     // (TidalEQ's tabs) shows what it put after it in its place. Keep the
@@ -1110,7 +1191,7 @@ fn show_loaded_credits(app: &mut App, ui: &mut egui::Ui, credits: &crate::model:
                     ui,
                     gettext(app.locale, "No credits for this track."),
                     theme::regular(14.0),
-                    GREY,
+                    grey,
                 );
             } else {
                 credits_list(app, ui, credits);
@@ -1124,7 +1205,7 @@ fn show_loaded_credits(app: &mut App, ui: &mut egui::Ui, credits: &crate::model:
             ui,
             gettext(app.locale, "No credits for this track."),
             theme::regular(14.0),
-            GREY,
+            grey,
         );
     } else {
         credits_list(app, ui, credits);
@@ -1133,6 +1214,7 @@ fn show_loaded_credits(app: &mut App, ui: &mut egui::Ui, credits: &crate::model:
 
 /// The credits' roles and full wrapped clickable contributor lists.
 fn credits_list(app: &mut App, ui: &mut egui::Ui, credits: &crate::model::TrackCredits) {
+    let Ink { text, grey, .. } = ink(ui.ctx());
     let prev_scroll_style = super::apply_scrollbar_theme(ui);
     egui::ScrollArea::vertical()
         .id_salt("now-playing-credits")
@@ -1145,34 +1227,24 @@ fn credits_list(app: &mut App, ui: &mut egui::Ui, credits: &crate::model::TrackC
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.spacing_mut().interact_size.y = 18.0;
             for credit in &credits.roles {
-                theme::text(ui, &credit.role, theme::bold(14.0), Color32::WHITE);
+                theme::text(ui, &credit.role, theme::bold(14.0), text);
                 ui.add_space(3.0);
                 wrapped_names(app, ui, &credit.contributors, theme::medium(14.0));
                 ui.add_space(25.0);
             }
             if let Some(year) = &credits.released {
-                theme::text(
-                    ui,
-                    gettext(app.locale, "Released"),
-                    theme::bold(14.0),
-                    Color32::WHITE,
-                );
+                theme::text(ui, gettext(app.locale, "Released"), theme::bold(14.0), text);
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
-                    theme::text(ui, year, theme::medium(14.0), GREY);
+                    theme::text(ui, year, theme::medium(14.0), grey);
                 });
                 ui.add_space(25.0);
             }
             if let Some(label) = &credits.label {
-                theme::text(
-                    ui,
-                    gettext(app.locale, "Label"),
-                    theme::bold(14.0),
-                    Color32::WHITE,
-                );
+                theme::text(ui, gettext(app.locale, "Label"), theme::bold(14.0), text);
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
-                    theme::text(ui, label, theme::medium(14.0), GREY);
+                    theme::text(ui, label, theme::medium(14.0), grey);
                 });
                 ui.add_space(25.0);
             }
@@ -1190,23 +1262,24 @@ pub(super) fn wrapped_names(
     people: &[ArtistRef],
     font: egui::FontId,
 ) {
+    let Ink { grey, follow, .. } = ink(ui.ctx());
     ui.horizontal_wrapped(|ui| {
         let prev_spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
         for (index, person) in people.iter().enumerate() {
             if index > 0 {
-                theme::text(ui, ", ", font.clone(), GREY);
+                theme::text(ui, ", ", font.clone(), grey);
             }
             match &person.id {
                 Some(id) => {
                     let followed = app.is_saved(&format!("tidal:artist:{id}")).unwrap_or(false);
-                    let color = if followed { CYAN } else { GREY };
+                    let color = if followed { follow } else { grey };
                     if theme::link(ui, &person.name, font.clone(), color).clicked() {
                         app.actions.push(Action::Open(Page::Artist(id.clone())));
                     }
                 }
                 None => {
-                    theme::text(ui, &person.name, font.clone(), GREY);
+                    theme::text(ui, &person.name, font.clone(), grey);
                 }
             }
         }
@@ -1220,7 +1293,8 @@ pub(super) fn wrapped_names(
 /// (a name cut half way, or one "…" per name left over, would run on past
 /// the line's end).
 pub(super) fn names(app: &mut App, ui: &mut egui::Ui, people: &[ArtistRef], font: egui::FontId) {
-    let _ = names_in(app, ui, people, font, (GREY, CYAN));
+    let Ink { grey, follow, .. } = ink(ui.ctx());
+    let _ = names_in(app, ui, people, font, (grey, follow));
 }
 
 /// The play queue's artist names in `palette` (the queue's own): the
@@ -1324,6 +1398,7 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
             .as_ref()
             .map(|id| (artist.name.clone(), id.clone()))
     });
+    let ink = ink(ui.ctx());
     let prev_scroll_style = super::apply_scrollbar_theme(ui);
     egui::ScrollArea::vertical()
         .id_salt(("now-playing-similar", &seed))
@@ -1338,7 +1413,7 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
                     ui,
                     gettext(app.locale, "Mixes & Radio"),
                     theme::bold(18.0),
-                    Color32::WHITE,
+                    ink.text,
                 );
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
@@ -1376,7 +1451,7 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
                 ui,
                 gettext(app.locale, "Suggested tracks"),
                 theme::bold(16.0),
-                Color32::WHITE,
+                ink.text,
             );
             ui.add_space(12.0);
             if !is_track {
@@ -1384,7 +1459,7 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
                     ui,
                     gettext(app.locale, "Similar tracks are not available for music videos."),
                     theme::regular(14.0),
-                    GREY,
+                    ink.grey,
                 );
                 ui.add_space(24.0);
                 return;
@@ -1400,7 +1475,7 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
                     if !app.network_reachable {
                         widgets::empty_state(
                             ui,
-                            &theme::Palette::dark(),
+                            &ink.palette,
                             Icon::WifiOff,
                             &gettext(app.locale, "You're offline"),
                             &gettext(
@@ -1417,7 +1492,7 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
                     if !app.network_reachable {
                         widgets::empty_state(
                             ui,
-                            &theme::Palette::dark(),
+                            &ink.palette,
                             Icon::WifiOff,
                             &gettext(app.locale, "You're offline"),
                             &gettext(
@@ -1426,7 +1501,7 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
                             ),
                         );
                     } else {
-                        skeleton::list_rows(ui, &theme::Palette::dark(), 6, 60.0, 52.0, false);
+                        skeleton::list_rows(ui, &ink.palette, 6, 60.0, 52.0, false);
                     }
                 }
             }
@@ -1453,9 +1528,10 @@ fn radio_card(app: &mut App, ui: &mut egui::Ui, card: RadioCard<'_>) {
     let side = 134.0;
     let (rect, response) = ui.allocate_exact_size(vec2(side, side + 50.0), Sense::click());
     let image = Rect::from_min_size(rect.min, vec2(side, side));
+    let ink = ink(ui.ctx());
     widgets::paint_cover(
         ui,
-        &theme::Palette::dark(),
+        &ink.palette,
         card.art,
         image,
         2.0,
@@ -1490,25 +1566,15 @@ fn radio_card(app: &mut App, ui: &mut egui::Ui, card: RadioCard<'_>) {
         name,
         Color32::WHITE,
     );
-    let title = widgets::ellipsized(
-        ui,
-        &card.name,
-        theme::semibold(14.0),
-        Color32::WHITE,
-        side,
-        1,
-    );
-    ui.painter().galley(
-        pos2(rect.left(), image.bottom() + 10.0),
-        title,
-        Color32::WHITE,
-    );
+    let title = widgets::ellipsized(ui, &card.name, theme::semibold(14.0), ink.text, side, 1);
+    ui.painter()
+        .galley(pos2(rect.left(), image.bottom() + 10.0), title, ink.text);
     ui.painter().text(
         pos2(rect.left(), image.bottom() + 31.0),
         egui::Align2::LEFT_TOP,
         &card.caption,
         theme::medium(14.0),
-        GREY,
+        ink.grey,
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -1535,23 +1601,24 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
     let is_playing = is_active && now.as_ref().is_some_and(|n| n.playing);
     let item = PlayableItem::Track(song.clone().into());
     widgets::track_drag_source(ui, &response, &item, song.image(80));
+    let ink = ink(ui.ctx());
     if response.hovered() {
         ui.painter().rect_filled(
             rect.expand2(vec2(6.0, 0.0)),
             CornerRadius::same(4),
-            Color32::from_white_alpha(14),
+            ink.wash(14),
         );
     } else if is_active {
         ui.painter().rect_filled(
             rect.expand2(vec2(6.0, 0.0)),
             CornerRadius::same(4),
-            Color32::from_white_alpha(8),
+            ink.wash(8),
         );
     }
     let cover = Rect::from_min_size(pos2(rect.left(), rect.top() + 4.0), vec2(52.0, 52.0));
     widgets::paint_cover(
         ui,
-        &theme::Palette::dark(),
+        &ink.palette,
         song.image(80),
         cover,
         2.0,
@@ -1590,9 +1657,9 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
     );
     title_ui.spacing_mut().item_spacing.x = 8.0;
     let title_color = if is_active {
-        theme::Palette::dark().playing(super::player_bar::playing_quality(app))
+        ink.palette.playing(super::player_bar::playing_quality(app))
     } else {
-        Color32::WHITE
+        ink.text
     };
     let galley = widgets::ellipsized(
         &title_ui,
@@ -1604,7 +1671,7 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
     );
     title_ui.add(egui::Label::new(galley).selectable(false));
     if song.explicit {
-        widgets::explicit_badge(&mut title_ui, &theme::Palette::dark());
+        widgets::explicit_badge(&mut title_ui, &ink.palette);
     }
     let mut artists_ui = ui.new_child(
         UiBuilder::new()
@@ -1625,8 +1692,8 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
         &mut right,
         Icon::Ellipsis,
         16.0,
-        GREY,
-        Color32::WHITE,
+        ink.grey,
+        ink.text,
         &gettext(app.locale, "More"),
     );
     widgets::show_menu_popup(&more, None, app.palette, |ui| {
@@ -1636,8 +1703,8 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
         &mut right,
         Icon::ListPlus,
         16.0,
-        GREY,
-        Color32::WHITE,
+        ink.grey,
+        ink.text,
         &gettext(app.locale, "Add to queue"),
     )
     .clicked()
