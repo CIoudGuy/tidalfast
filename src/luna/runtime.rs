@@ -11230,10 +11230,10 @@ export function Settings() {
     const lib = luna.core.modules["@luna/lib"];
     const ch = await __ipcRenderer.invoke(
         "__Luna.registerNative",
-        "PermFlow/hk.native.ts",
-        `"use strict"; const { globalShortcut } = require("electron"); exports.reg = () => globalShortcut.register("Ctrl+Shift+K", () => {});`
+        "PermFlow/aud.native.ts",
+        `"use strict"; const { fetchMediaItemStream } = require("@luna/lib.native"); exports.open = async () => { const s = await fetchMediaItemStream({ trackId: 5, audioQuality: "LOSSLESS" }); s.on("data", () => {}); s.on("error", () => {}); };`
     );
-    await __ipcRenderer.invoke(ch, "reg").catch(() => {});
+    await __ipcRenderer.invoke(ch, "open").catch(() => {});
     const auth = await lib.TidalApi.getAuthHeaders();
     fetch("https://api.tidal.com/v2/home/feed/static?deviceType=BROWSER&platform=WEB&locale=en_US", { headers: auth }).catch(() => {});
     fetch("https://api.tidal.com/v1/playlists/x", { method: "POST", headers: auth }).catch(() => {});
@@ -11249,19 +11249,19 @@ export function Settings() {
         luna.install(&format!("{base}/PermFlow"));
 
         // Answer the prompts as they arrive:
-        // - GlobalShortcuts -> Once
+        // - SaveAudio -> Once (cross-platform; GlobalShortcuts is Windows-only)
         // - OpenApi -> Deny
         // - Account write box -> Deny (last button)
-        let mut answered_hotkey = false;
+        let mut answered_save = false;
         let mut answered_openapi = false;
         let mut answered_write = false;
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !(answered_hotkey && answered_openapi && answered_write) {
+        while !(answered_save && answered_openapi && answered_write) {
             if let Some(req) = luna.pending_permission() {
                 match req.access {
-                    crate::luna::Access::GlobalShortcuts => {
+                    crate::luna::Access::SaveAudio => {
                         luna.answer_permission(req.id, crate::luna::ProgramChoice::Once);
-                        answered_hotkey = true;
+                        answered_save = true;
                     }
                     crate::luna::Access::OpenApi => {
                         luna.answer_permission(req.id, crate::luna::ProgramChoice::Deny);
@@ -11277,7 +11277,7 @@ export function Settings() {
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for prompts: hk={answered_hotkey} oa={answered_openapi} wr={answered_write}"
+                "timed out waiting for prompts: save={answered_save} oa={answered_openapi} wr={answered_write}"
             );
             luna.sync(Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(25));
@@ -11304,19 +11304,19 @@ export function Settings() {
             "denied OpenApi must not appear in info.permissions: {:?}",
             info.permissions
         );
-        // Session-only GlobalShortcuts grant appears in once_grants and grant_scope.
+        // Session-only SaveAudio grant appears in once_grants and grant_scope.
         assert!(
             snap.once_grants_for("PermFlow")
-                .contains(&crate::luna::Access::GlobalShortcuts),
+                .contains(&crate::luna::Access::SaveAudio),
             "once grant exposed on snapshot"
         );
         assert_eq!(
-            snap.grant_scope("PermFlow", &crate::luna::Access::GlobalShortcuts),
+            snap.grant_scope("PermFlow", &crate::luna::Access::SaveAudio),
             Some(crate::luna::GrantScope::Once)
         );
         assert!(
             info.permissions
-                .contains(&crate::luna::Permission::GlobalShortcuts)
+                .contains(&crate::luna::Permission::SaveAudio)
         );
         // Denied account writes exposed on snapshot.
         assert!(
@@ -11325,20 +11325,20 @@ export function Settings() {
         );
 
         // Revoking the Once permission immediately prunes it from once_grants and info.permissions.
-        luna.revoke_permission("PermFlow", &crate::luna::Access::GlobalShortcuts);
+        luna.revoke_permission("PermFlow", &crate::luna::Access::SaveAudio);
         luna.sync(Duration::from_secs(5));
         let snap = luna.snapshot();
         let info = snap.plugins.iter().find(|p| p.name == "PermFlow").unwrap();
         assert!(snap.once_grants_for("PermFlow").is_empty());
         assert_eq!(
-            snap.grant_scope("PermFlow", &crate::luna::Access::GlobalShortcuts),
+            snap.grant_scope("PermFlow", &crate::luna::Access::SaveAudio),
             None
         );
         assert!(
             !info
                 .permissions
-                .contains(&crate::luna::Permission::GlobalShortcuts),
-            "revoked GlobalShortcuts must be pruned from info.permissions: {:?}",
+                .contains(&crate::luna::Permission::SaveAudio),
+            "revoked SaveAudio must be pruned from info.permissions: {:?}",
             info.permissions
         );
 
