@@ -909,3 +909,77 @@ fn svg_intrinsic_size_reads_width_height_and_viewbox() {
         Some(egui::vec2(200.0, 50.0))
     );
 }
+
+#[test]
+fn monochrome_key_css_selectors_and_market_pill_vars_flow_through_luna_cascade() {
+    let frame = Frame {
+        lists: vec![dom_anchors::TrackList {
+            id: "playlist:pl1".into(),
+            rect: Some([240.0, 360.0, 1000.0, 300.0]),
+            rows: vec![dom_anchors::TrackRow {
+                index: 0,
+                track_id: "t1".into(),
+                title: "Song One".into(),
+                rect: Some([240.0, 360.0, 1000.0, 48.0]),
+                bpm_rect: Some([1090.0, 360.0, 50.0, 48.0]),
+                bpm_text: Some("128".into()),
+                key_rect: Some([1140.0, 360.0, 40.0, 48.0]),
+                key_text: Some("10A".into()),
+                key_pill_rect: Some([1140.0, 374.0, 34.0, 20.0]),
+                key_pill_status: Some("insight"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let tree = dom_anchors::build(&frame);
+    let key_anchor = keys::row_cell("playlist:pl1", 0, "key");
+    let pill_anchor = keys::row_cell("playlist:pl1", 0, "key-pill");
+
+    let css = r#"/* {"name": "Mono Keys"} */
+:root {
+    --market-pill-insight-variant-background-color: #222224;
+    --market-pill-insight-variant-text-color: #f0f0f2;
+}
+[data-test="track-row-key"] {
+    filter: grayscale(1);
+}
+[data-test="track-row-key"] [class*="marketPill"] {
+    background-color: #28282a;
+    color: #e4e4e7;
+    border-radius: 6px;
+}
+"#;
+    let overlay = overlay_when("mono_keys.css", css, &tree, |o| {
+        o.hosts.contains_key(&key_anchor) && o.hosts.contains_key(&pill_anchor)
+    });
+    assert_eq!(
+        overlay
+            .hosts
+            .get(&key_anchor)
+            .and_then(|h| h.style.filter.as_deref()),
+        Some("grayscale(1)")
+    );
+    let pill = overlay
+        .hosts
+        .get(&pill_anchor)
+        .expect("key-pill host style");
+    assert!(pill.style.background_color.is_some(), "{:?}", pill.style);
+    assert!(pill.style.color.is_some(), "{:?}", pill.style);
+    assert_eq!(pill.style.border_radius.as_deref(), Some("6px"));
+    assert_eq!(
+        overlay
+            .vars
+            .get("--market-pill-insight-variant-background-color")
+            .map(String::as_str),
+        Some("#222224")
+    );
+    assert_eq!(
+        overlay
+            .vars
+            .get("--market-pill-insight-variant-text-color")
+            .map(String::as_str),
+        Some("#f0f0f2")
+    );
+}

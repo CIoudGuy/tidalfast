@@ -4620,6 +4620,29 @@ pub fn list_heading_ink() -> Option<Color32> {
     })?
 }
 
+/// TIDAL 2.49.0 `MarketPill` CSS variable overrides for a status variant
+/// (`normal`, `emphasis`, `success`, `warning`, `critical`, `insight`, `alpha`),
+/// returning `(background, text)` only when a theme or plugin defines those
+/// `--market-pill-<status>-variant-*` tokens.
+pub fn market_pill_colors(status: &str, dark: bool) -> (Option<Color32>, Option<Color32>) {
+    if !on() {
+        return (None, None);
+    }
+    with(|s| {
+        let vars = &s.overlay.vars;
+        let mode = if dark { "dark" } else { "light" };
+        let lookup = |prop: &str| {
+            [
+                format!("--market-pill-{status}-variant-{prop}-color"),
+                format!("--market-pill-{status}-variant-{prop}-{mode}-mode-color"),
+            ]
+            .iter()
+            .find_map(|k| css::color(&css::resolve_vars(vars.get(k)?, vars)))
+        };
+        (lookup("background"), lookup("text"))
+    })
+}
+
 /// A library row's fill under the pointer and while its page is open, as
 /// TIDAL 2.47.0's own rules give them whatever the theme's colours are:
 /// `._contentItem_:hover { background-color: var(--market-core-surface-10-

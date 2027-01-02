@@ -1243,6 +1243,7 @@ const LITERAL_CLASSES: &[(&str, &str)] = &[
     ("artwork", "_artwork_941d1cf"),
     ("artworkContainer", "_artworkContainer_3cdbf46"),
     ("bar", "_bar_5b9ac59"),
+    ("bpmColumn", "_bpmColumn_586ca98"),
     // A collection card's cell (`article._cellContainer_19b23ad`). TIDAL
     // 2.46.0 has two more `_cellContainer_` modules, the queue song's cell
     // (`_cellContainer_182d240`) and its cover (`_cellContainer_c39825b`),
@@ -1259,8 +1260,10 @@ const LITERAL_CLASSES: &[(&str, &str)] = &[
     ("fixedNavigation", "_fixedNavigation_00842ee"),
     ("flexWrapper", "_flexWrapper_9d7a784"),
     ("fullscreen", "_fullscreen_236d61b"),
+    ("keyColumn", "_keyColumn_0b612a0"),
     ("main", "_main_a5d9f44"),
     ("mainContainer", "_mainContainer_6519c30"),
+    ("marketPill", "_marketPill_mgnrp_3"),
     ("nowPlayingContainer", "_nowPlayingContainer_88d37df"),
     ("progressBarWrapper", "_progressBarWrapper_f1fad6d"),
     ("range", "_range_ce0e571"),
@@ -3603,7 +3606,13 @@ pub struct TrackRow {
     pub duration_words: Option<Rect>,
     /// The BPM and KEY cells, when audio metadata columns are shown.
     pub bpm_rect: Option<Rect>,
+    pub bpm_text: Option<String>,
     pub key_rect: Option<Rect>,
+    pub key_text: Option<String>,
+    /// The Camelot `MarketPill` badge inside the KEY cell (only when
+    /// Alphanumeric keys is on and the track has a known key).
+    pub key_pill_rect: Option<Rect>,
+    pub key_pill_status: Option<&'static str>,
     /// The Date added cell and its words.
     pub added_rect: Option<Rect>,
     pub added_words: Option<Rect>,
@@ -9101,6 +9110,7 @@ fn artist_track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &Tra
             .text(row.duration.map(format_time).unwrap_or_default())
             .at(row.duration_rect),
     );
+    push_dj_cells(out, &key, list, row, true);
     let context = cell("context");
     out.push(
         el(context.clone(), Some(&key), "td")
@@ -9169,6 +9179,84 @@ fn row_button_icons(
                 .class("_icon_77f3f89")
                 .at(at),
         );
+    }
+}
+
+/// TIDAL 2.49.0 `MarketPill` CSS module classes for a Camelot badge status
+/// (`market-DUm4Q9eu.js`: `_marketPill_mgnrp_3 _small_mgnrp_44 _<status>_mgnrp_<n>`).
+fn market_pill_classes(status: &str) -> &'static str {
+    match status {
+        "insight" => "_marketPill_mgnrp_3 _small_mgnrp_44 _insight_mgnrp_160",
+        "emphasis" => "_marketPill_mgnrp_3 _small_mgnrp_44 _emphasis_mgnrp_84",
+        "success" => "_marketPill_mgnrp_3 _small_mgnrp_44 _success_mgnrp_103",
+        "warning" => "_marketPill_mgnrp_3 _small_mgnrp_44 _warning_mgnrp_122",
+        "critical" => "_marketPill_mgnrp_3 _small_mgnrp_44 _critical_mgnrp_141",
+        "alpha" => "_marketPill_mgnrp_3 _small_mgnrp_44 _alpha_mgnrp_179",
+        _ => "_marketPill_mgnrp_3 _small_mgnrp_44 _normal_mgnrp_65",
+    }
+}
+
+/// Emits TIDAL 2.49.0 BPM and KEY cells (`div[role=cell]` in virtualized track
+/// lists, `td` in Artist Top Tracks tables), including the `MarketPill` badge
+/// when alphanumeric Camelot keys are active and plain `<span>` text otherwise.
+fn push_dj_cells(
+    out: &mut Vec<HostNode>,
+    parent: &str,
+    list: &str,
+    row: &TrackRow,
+    table_cell: bool,
+) {
+    let cell = |name: &str| keys::row_cell(list, row.index, name);
+    let tag = if table_cell { "td" } else { "div" };
+    if row.bpm_rect.is_some() {
+        let mut bpm = el(cell("bpm"), Some(parent), tag)
+            .modules(&["bpmColumn"])
+            .at(row.bpm_rect);
+        if table_cell {
+            bpm = bpm.class("_bpmColumn_3455955");
+        } else {
+            bpm = bpm.test("track-row-bpm").attr("role", "cell");
+        }
+        if let Some(text) = &row.bpm_text {
+            bpm = bpm.text(text.clone());
+        }
+        out.push(bpm);
+    }
+    if row.key_rect.is_some() {
+        let key_cell = cell("key");
+        let mut key_el = el(key_cell.clone(), Some(parent), tag)
+            .modules(&["keyColumn"])
+            .at(row.key_rect);
+        if table_cell {
+            key_el = key_el.class("_keyColumn_5b80b57");
+        } else {
+            key_el = key_el.test("track-row-key").attr("role", "cell");
+        }
+        out.push(key_el);
+        if let Some(status) = row.key_pill_status {
+            let wrap = cell("key-wrap");
+            let pill = cell("key-pill");
+            let pill_rect = row.key_pill_rect.or(row.key_rect);
+            out.push(el(wrap.clone(), Some(&key_cell), "span").at(pill_rect));
+            out.push(
+                el(pill.clone(), Some(&wrap), "div")
+                    .class(market_pill_classes(status))
+                    .at(pill_rect),
+            );
+            let mut label = el(cell("key-pill-label"), Some(&pill), "span")
+                .class("_label_mgnrp_21")
+                .at(pill_rect);
+            if let Some(text) = &row.key_text {
+                label = label.text(text.clone());
+            }
+            out.push(label);
+        } else if let Some(text) = &row.key_text {
+            out.push(
+                el(cell("key-wrap"), Some(&key_cell), "span")
+                    .text(text.clone())
+                    .at(row.key_rect),
+            );
+        }
     }
 }
 
@@ -9494,24 +9582,7 @@ fn track_row_with_quality(
             .text(row.duration.map(format_time).unwrap_or_default())
             .at(row.duration_words),
     );
-    if row.bpm_rect.is_some() {
-        out.push(
-            el(cell("bpm"), Some(&key), "div")
-                .modules(&["bpmColumn"])
-                .test("track-row-bpm")
-                .attr("role", "cell")
-                .at(row.bpm_rect),
-        );
-    }
-    if row.key_rect.is_some() {
-        out.push(
-            el(cell("key"), Some(&key), "div")
-                .modules(&["keyColumn"])
-                .test("track-row-key")
-                .attr("role", "cell")
-                .at(row.key_rect),
-        );
-    }
+    push_dj_cells(out, &key, list, row, false);
     let context = cell("context");
     out.push(
         el(context.clone(), Some(&key), "div")
@@ -14272,5 +14343,59 @@ mod tests {
         for dt in ["blocks--tracks", "blocks--videos", "blocks--artists"] {
             assert!(has_test(&blocked_tree, dt), "missing blocked anchor {dt}");
         }
+    }
+
+    #[test]
+    fn dj_key_cells_emit_market_pill_for_camelot_and_plain_span_for_standard_keys() {
+        let mut frame = sample_frame();
+        frame.lists[0].rows[0].bpm_rect = Some([800.0, 400.0, 48.0, 20.0]);
+        frame.lists[0].rows[0].bpm_text = Some("128".into());
+        frame.lists[0].rows[0].key_rect = Some([856.0, 400.0, 48.0, 20.0]);
+        frame.lists[0].rows[0].key_text = Some("10A".into());
+        frame.lists[0].rows[0].key_pill_rect = Some([856.0, 400.0, 34.0, 20.0]);
+        frame.lists[0].rows[0].key_pill_status = Some("insight");
+
+        let tree = build(&frame);
+        let bpm = find(&tree, &keys::row_cell("album:55", 0, "bpm"));
+        assert_eq!(bpm.text.as_deref(), Some("128"));
+        assert!(
+            attr(bpm, "class")
+                .unwrap_or("")
+                .contains("_bpmColumn_586ca98")
+        );
+        let key_cell = find(&tree, &keys::row_cell("album:55", 0, "key"));
+        assert!(
+            attr(key_cell, "class")
+                .unwrap_or("")
+                .contains("_keyColumn_0b612a0")
+        );
+        let pill = find(&tree, &keys::row_cell("album:55", 0, "key-pill"));
+        let pill_cls = attr(pill, "class").unwrap_or("");
+        assert!(pill_cls.contains("_marketPill_mgnrp_3"), "{pill_cls}");
+        assert!(pill_cls.contains("_small_mgnrp_44"), "{pill_cls}");
+        assert!(pill_cls.contains("_insight_mgnrp_160"), "{pill_cls}");
+        let label = find(&tree, &keys::row_cell("album:55", 0, "key-pill-label"));
+        assert_eq!(label.text.as_deref(), Some("10A"));
+        assert!(
+            attr(label, "class")
+                .unwrap_or("")
+                .contains("_label_mgnrp_21")
+        );
+
+        // Standard (non-Camelot) keys omit MarketPill and emit plain text in <span>.
+        frame.lists[0].rows[0].key_text = Some("Bm".into());
+        frame.lists[0].rows[0].key_pill_rect = None;
+        frame.lists[0].rows[0].key_pill_status = None;
+        let plain_tree = build(&frame);
+        let wrap = find(&plain_tree, &keys::row_cell("album:55", 0, "key-wrap"));
+        assert_eq!(wrap.tag, "span");
+        assert_eq!(wrap.text.as_deref(), Some("Bm"));
+        assert!(
+            !plain_tree
+                .nodes
+                .iter()
+                .any(|n| n.key == keys::row_cell("album:55", 0, "key-pill")),
+            "standard keys must not emit a MarketPill node"
+        );
     }
 }

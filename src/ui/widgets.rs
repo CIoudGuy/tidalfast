@@ -3777,18 +3777,31 @@ fn musical_key_label(key: &str, scale: &str) -> String {
     }
 }
 
-fn camelot_colors(code: &str, dark: bool) -> (Color32, Color32) {
+/// TIDAL 2.49.0 `MarketPill` status variant for a Camelot code (`1A`..`12B`).
+fn camelot_status(code: &str) -> &'static str {
     let number: u32 = code
         .trim_end_matches(['A', 'B'])
         .parse()
         .unwrap_or_default();
-    let (fill, text) = match number {
-        10 | 11 => ((30, 0, 51), (194, 110, 255)),
-        12 | 1 => ((0, 21, 51), (74, 149, 255)),
-        2 | 3 => ((0, 51, 17), (22, 217, 86)),
-        4 | 5 => ((51, 26, 0), (255, 159, 64)),
-        6 | 7 => ((51, 0, 9), (255, 90, 118)),
-        8 | 9 => ((51, 0, 38), (255, 67, 208)),
+    match number {
+        10 | 11 => "insight",
+        12 | 1 => "emphasis",
+        2 | 3 => "success",
+        4 | 5 => "warning",
+        6 | 7 => "critical",
+        8 | 9 => "alpha",
+        _ => "normal",
+    }
+}
+
+fn camelot_colors(code: &str, dark: bool) -> (Color32, Color32) {
+    let (fill, text) = match camelot_status(code) {
+        "insight" => ((30, 0, 51), (194, 110, 255)),
+        "emphasis" => ((0, 21, 51), (74, 149, 255)),
+        "success" => ((0, 51, 17), (22, 217, 86)),
+        "warning" => ((51, 26, 0), (255, 159, 64)),
+        "critical" => ((51, 0, 9), (255, 90, 118)),
+        "alpha" => ((51, 0, 38), (255, 67, 208)),
         _ => {
             return if dark {
                 (
@@ -3807,6 +3820,129 @@ fn camelot_colors(code: &str, dark: bool) -> (Color32, Color32) {
         Color32::from_rgb(fill.0, fill.1, fill.2),
         Color32::from_rgb(text.0, text.1, text.2),
     )
+}
+
+/// Applies an optional CSS `filter` color matrix and opacity multiplier to an
+/// egui premultiplied `Color32`.
+fn apply_css_color_filter(
+    color: Color32,
+    filter: Option<&crate::css_filter::ColorFilter>,
+    opacity: f32,
+) -> Color32 {
+    if filter.is_none() && (opacity - 1.0).abs() <= 1e-4 {
+        return color;
+    }
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    let [nr, ng, nb] = filter.map_or([r, g, b], |f| f.apply_color([r, g, b]));
+    let na = (f32::from(a) * opacity.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(nr, ng, nb, na)
+}
+
+/// Resolved visual properties for a Camelot `MarketPill` badge after applying
+/// `--market-pill-*` CSS variables, anchor styles, and CSS `filter` rules
+/// (such as `filter: grayscale(1)` for monochrome themes or plugins).
+struct KeyPillStyle {
+    fill: Color32,
+    ink: Color32,
+    radius: CornerRadius,
+    border: Option<(f32, Color32)>,
+}
+
+fn resolve_key_pill_style(
+    code: &str,
+    dark: bool,
+    key_anchor: Option<&str>,
+    pill_anchor: Option<&str>,
+    label_anchor: Option<&str>,
+) -> KeyPillStyle {
+    let status = camelot_status(code);
+    let (mut fill, mut ink) = camelot_colors(code, dark);
+    let mut radius = CornerRadius::same(10);
+    let mut border: Option<(f32, Color32)> = None;
+
+    if super::plugin_dom::on() {
+        let (tok_bg, tok_fg) = super::plugin_dom::market_pill_colors(status, dark);
+        if let Some(bg) = tok_bg {
+            fill = bg;
+        }
+        if let Some(fg) = tok_fg {
+            ink = fg;
+        }
+        let cell_look = key_anchor.and_then(super::plugin_dom::anchor_look);
+        let pill_look = pill_anchor.and_then(super::plugin_dom::anchor_look);
+        let label_look = label_anchor.and_then(super::plugin_dom::anchor_look);
+        if let Some(pl) = pill_look.as_deref() {
+            pl.claim_fill();
+            pl.claim_border();
+            pl.claim_layers();
+            if let Some(bg) = pl.fill {
+                fill = bg;
+            }
+            if let Some(corners) = pl.corners {
+                radius = corners;
+            }
+            if let Some((widths, color)) = pl.sides {
+                let w = widths.into_iter().fold(0.0_f32, f32::max);
+                if w > 0.0 && color.a() > 0 {
+                    border = Some((w, color));
+                }
+            } else if let Some(styled) = &pl.sides_styled
+                && let Some((&w, &color)) = styled
+                    .widths
+                    .iter()
+                    .zip(styled.colors.iter())
+                    .find(|&(&w, &c)| w > 0.0 && c.a() > 0)
+            {
+                border = Some((w, color));
+            }
+        }
+        if let Some(fg) = label_look
+            .as_deref()
+            .and_then(|l| l.text)
+            .or_else(|| pill_look.as_deref().and_then(|l| l.text))
+            .or_else(|| cell_look.as_deref().and_then(|l| l.text))
+        {
+            ink = fg;
+        }
+        let mut opacity = 1.0_f32;
+        if let Some(op) = cell_look.as_deref().and_then(|l| l.opacity) {
+            opacity *= op;
+        }
+        if let Some(op) = pill_look.as_deref().and_then(|l| l.opacity) {
+            opacity *= op;
+        }
+        // Apply CSS `filter` from cell -> pill -> label so rules like
+        // `[data-test="track-row-key"] { filter: grayscale(1); }` or
+        // `[class*="marketPill"] { filter: saturate(0); }` work natively.
+        for anchor in [key_anchor, pill_anchor, label_anchor]
+            .into_iter()
+            .flatten()
+        {
+            if let Some((flt, f_op)) = super::plugin_dom::host_filter(anchor) {
+                fill = apply_css_color_filter(fill, flt.as_ref(), f_op);
+                ink = apply_css_color_filter(ink, flt.as_ref(), f_op);
+                if let Some((w, bc)) = border {
+                    border = Some((w, apply_css_color_filter(bc, flt.as_ref(), f_op)));
+                }
+            }
+        }
+        if (opacity - 1.0).abs() > 1e-4 {
+            fill = apply_css_color_filter(fill, None, opacity);
+            ink = apply_css_color_filter(ink, None, opacity);
+            if let Some((w, bc)) = border {
+                border = Some((w, apply_css_color_filter(bc, None, opacity)));
+            }
+        }
+    }
+
+    KeyPillStyle {
+        fill,
+        ink,
+        radius,
+        border,
+    }
 }
 
 /// The column headings above a track table. Answers with the heading that
@@ -5149,9 +5285,22 @@ fn tidal_row_cells(
         let analysis = track.audio_analysis.as_ref();
         // TIDAL shows "-" for a song without a BPM or a key.
         let bpm = analysis.and_then(|analysis| analysis.bpm);
+        let luna_on = super::plugin_dom::on();
         let list_key = list.map(crate::luna::dom_anchors::keys::list);
         let bpm_key = list.map(|l| crate::luna::dom_anchors::keys::row_cell(l, row.index, "bpm"));
         let key_key = list.map(|l| crate::luna::dom_anchors::keys::row_cell(l, row.index, "key"));
+        let key_wrap_key = luna_on
+            .then_some(list)
+            .flatten()
+            .map(|l| crate::luna::dom_anchors::keys::row_cell(l, row.index, "key-wrap"));
+        let key_pill_key = luna_on
+            .then_some(list)
+            .flatten()
+            .map(|l| crate::luna::dom_anchors::keys::row_cell(l, row.index, "key-pill"));
+        let key_label_key = luna_on
+            .then_some(list)
+            .flatten()
+            .map(|l| crate::luna::dom_anchors::keys::row_cell(l, row.index, "key-pill-label"));
         let bpm_hidden = bpm_key.as_deref().is_some_and(super::plugin_dom::hidden)
             || list_key
                 .as_deref()
@@ -5160,64 +5309,136 @@ fn tidal_row_cells(
             || list_key
                 .as_deref()
                 .is_some_and(|lk| super::plugin_dom::hidden(&format!("{lk}:key-col")));
+        let bpm_str = bpm_label(bpm);
         if !bpm_hidden {
-            let bpm_ink = bpm_key
+            let mut bpm_ink = bpm_key
                 .as_deref()
                 .map(|k| {
                     let look = super::plugin_dom::anchor_look(k);
                     super::plugin_dom::look_text(k, look.as_deref(), text_color)
                 })
                 .unwrap_or(text_color);
+            if let Some((flt, op)) = bpm_key.as_deref().and_then(super::plugin_dom::host_filter) {
+                bpm_ink = apply_css_color_filter(bpm_ink, flt.as_ref(), op);
+            }
             painter.text(
                 pos2(x, rect.center().y),
                 egui::Align2::LEFT_CENTER,
-                bpm_label(bpm),
+                &bpm_str,
                 theme::semibold(14.0),
                 bpm_ink,
             );
         }
         let keyed = analysis.filter(|analysis| analysis.camelot() != "-");
+        let mut key_anchor_text: Option<String> = None;
+        let mut key_pill_rect_out: Option<crate::luna::dom::Rect> = None;
+        let mut key_pill_status_out: Option<&'static str> = None;
         if !key_hidden {
-            if keyed.is_none() {
-                let key_ink = key_key
+            let plain_key_ink = || {
+                let mut ink = key_wrap_key
                     .as_deref()
-                    .map(|k| {
-                        let look = super::plugin_dom::anchor_look(k);
-                        super::plugin_dom::look_text(k, look.as_deref(), text_color)
+                    .and_then(|k| {
+                        let look = super::plugin_dom::anchor_look(k)?;
+                        Some(super::plugin_dom::look_text(k, Some(&look), text_color))
+                    })
+                    .or_else(|| {
+                        key_key.as_deref().map(|k| {
+                            let look = super::plugin_dom::anchor_look(k);
+                            super::plugin_dom::look_text(k, look.as_deref(), text_color)
+                        })
                     })
                     .unwrap_or(text_color);
-                painter.text(
-                    pos2(x + cols.bpm + 15.0, rect.center().y),
-                    egui::Align2::CENTER_CENTER,
-                    "-",
-                    theme::semibold(14.0),
-                    key_ink,
-                );
-            }
-            if let Some(analysis) = keyed {
-                let code = analysis.camelot();
-                let (fill, ink) = camelot_colors(code, palette.dark);
-                let label: std::borrow::Cow<'_, str> = if app.settings.alphanumeric_keys {
-                    std::borrow::Cow::Borrowed(code)
-                } else {
-                    std::borrow::Cow::Owned(musical_key_label(
+                for anchor in [key_key.as_deref(), key_wrap_key.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some((flt, op)) = super::plugin_dom::host_filter(anchor) {
+                        ink = apply_css_color_filter(ink, flt.as_ref(), op);
+                    }
+                }
+                ink
+            };
+            match keyed {
+                Some(analysis) if app.settings.alphanumeric_keys => {
+                    let code = analysis.camelot();
+                    let pill_hidden = key_pill_key
+                        .as_deref()
+                        .is_some_and(super::plugin_dom::hidden);
+                    let badge_w = if code.len() >= 3 { 34.0 } else { 30.0 };
+                    let badge = Rect::from_min_size(
+                        pos2(x + cols.bpm, rect.center().y - 10.0),
+                        vec2(badge_w, 20.0),
+                    );
+                    if !pill_hidden {
+                        let style = resolve_key_pill_style(
+                            code,
+                            palette.dark,
+                            key_key.as_deref(),
+                            key_pill_key.as_deref(),
+                            key_label_key.as_deref(),
+                        );
+                        if style.fill.a() > 0 {
+                            painter.rect_filled(badge, style.radius, style.fill);
+                        }
+                        if let Some((bw, bc)) = style.border {
+                            painter.rect_stroke(
+                                badge,
+                                style.radius,
+                                Stroke::new(bw, bc),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        painter.text(
+                            badge.center(),
+                            egui::Align2::CENTER_CENTER,
+                            code,
+                            theme::semibold(12.0),
+                            style.ink,
+                        );
+                    }
+                    if luna_on {
+                        key_anchor_text = Some(code.to_owned());
+                        key_pill_rect_out = super::plugin_dom::rect(badge);
+                        key_pill_status_out = Some(camelot_status(code));
+                    }
+                }
+                Some(analysis) => {
+                    // Match real TIDAL Desktop: standard musical keys render as
+                    // plain monochrome text with no colored Camelot pill.
+                    let label = musical_key_label(
                         analysis.key.as_deref().unwrap_or(""),
                         analysis.key_scale.as_deref().unwrap_or(""),
-                    ))
-                };
-                let badge_w = if label.len() >= 3 { 34.0 } else { 30.0 };
-                let badge = Rect::from_min_size(
-                    pos2(x + cols.bpm, rect.center().y - 10.0),
-                    vec2(badge_w, 20.0),
-                );
-                painter.rect_filled(badge, CornerRadius::same(10), fill);
-                painter.text(
-                    badge.center(),
-                    egui::Align2::CENTER_CENTER,
-                    label.as_ref(),
-                    theme::semibold(12.0),
-                    ink,
-                );
+                    );
+                    let ink = plain_key_ink();
+                    let (pos, align) = if label == "-" {
+                        (
+                            pos2(x + cols.bpm + 15.0, rect.center().y),
+                            egui::Align2::CENTER_CENTER,
+                        )
+                    } else {
+                        (
+                            pos2(x + cols.bpm, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                        )
+                    };
+                    painter.text(pos, align, &label, theme::semibold(14.0), ink);
+                    if luna_on {
+                        key_anchor_text = Some(label);
+                    }
+                }
+                None => {
+                    let ink = plain_key_ink();
+                    painter.text(
+                        pos2(x + cols.bpm + 15.0, rect.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        "-",
+                        theme::semibold(14.0),
+                        ink,
+                    );
+                    if luna_on {
+                        key_anchor_text = Some("-".to_owned());
+                    }
+                }
             }
         }
         if let Some(l) = list {
@@ -5229,9 +5450,14 @@ fn tidal_row_cells(
                 pos2(x + cols.bpm, rect.top()),
                 vec2(cols.key, rect.height()),
             ));
+            let bpm_text_out = luna_on.then_some(bpm_str);
             super::plugin_dom::row_note(l, row.index, |r| {
                 r.bpm_rect = bpm_box;
+                r.bpm_text = bpm_text_out;
                 r.key_rect = key_box;
+                r.key_text = key_anchor_text;
+                r.key_pill_rect = key_pill_rect_out;
+                r.key_pill_status = key_pill_status_out;
             });
         }
         x += cols.bpm + cols.key;
@@ -12189,6 +12415,210 @@ mod tests {
                 .iter()
                 .any(|r| (r.stroke.width - 1.0).abs() < 0.01 && r.rect.width() >= 259.0),
             "boxes.search with its own border must suppress the 1px focus ring"
+        );
+    }
+
+    #[test]
+    fn dj_key_display_matches_tidal_plain_standard_keys_and_styles_camelot_pills() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Style};
+        use crate::luna::dom_anchors::keys::row_cell;
+
+        let item = PlayableItem::Track(
+            Track {
+                id: Some("k1".into()),
+                uri: "tidal:track:k1".into(),
+                name: "Keyed Track".into(),
+                duration_ms: 200_000,
+                audio_analysis: Some(crate::api::models::AudioAnalysis {
+                    bpm: Some(128),
+                    key: Some("B".into()),
+                    key_scale: Some("MINOR".into()),
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let context = RowContext::Queue;
+
+        let render = |alphanumeric: bool, overlay: Option<DomOverlay>| {
+            crate::ui::plugin_dom::test_overlay(overlay);
+            let mut app = test_app();
+            app.backend.shutdown();
+            app.settings.audio_metadata = true;
+            app.settings.alphanumeric_keys = alphanumeric;
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            theme::apply(&ctx, &app.palette);
+            let mut rects: Vec<egui::epaint::RectShape> = Vec::new();
+            let mut texts: Vec<(String, Color32)> = Vec::new();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1500.0, 520.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    with_dj_columns(|| {
+                        track_row(
+                            ui,
+                            &mut app,
+                            TrackRow {
+                                index: 0,
+                                number: Some(1),
+                                item: &item,
+                                context: &context,
+                                show_cover: false,
+                                numbered: true,
+                                show_album: true,
+                                added_at: None,
+                                show_added: false,
+                                added_by: None,
+                                show_added_by: false,
+                                compact: false,
+                                shift: 0.0,
+                                picked: false,
+                                picked_songs: &[],
+                            },
+                        );
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            fn walk(
+                s: &egui::Shape,
+                rects: &mut Vec<egui::epaint::RectShape>,
+                texts: &mut Vec<(String, Color32)>,
+            ) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, rects, texts)),
+                    egui::Shape::Rect(r) => rects.push(r.clone()),
+                    egui::Shape::Text(t) => {
+                        let color = t.override_text_color.unwrap_or_else(|| {
+                            t.galley
+                                .job
+                                .sections
+                                .first()
+                                .map(|sec| sec.format.color)
+                                .filter(|c| *c != Color32::PLACEHOLDER)
+                                .unwrap_or(t.fallback_color)
+                        });
+                        texts.push((t.galley.text().to_string(), color));
+                    }
+                    _ => {}
+                }
+            }
+            output
+                .shapes
+                .iter()
+                .for_each(|c| walk(&c.shape, &mut rects, &mut texts));
+            let palette = app.palette;
+            crate::ui::plugin_dom::test_overlay(None);
+            (palette, rects, texts)
+        };
+
+        let find_pill = |rects: &[egui::epaint::RectShape]| {
+            rects
+                .iter()
+                .find(|r| (r.rect.height() - 20.0).abs() < 0.5 && r.rect.width() <= 36.0)
+                .cloned()
+        };
+        let find_text = |texts: &[(String, Color32)], needle: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == needle)
+                .map(|(_, c)| *c)
+                .unwrap_or_else(|| panic!("missing text {needle:?} in {texts:?}"))
+        };
+
+        // 1. Standard musical keys (Alphanumeric keys OFF): plain monochrome text, no colored pill.
+        let (palette, plain_rects, plain_texts) = render(false, None);
+        assert!(
+            find_pill(&plain_rects).is_none(),
+            "standard musical keys must not draw a colored Camelot pill"
+        );
+        assert_eq!(find_text(&plain_texts, "Bm"), palette.text);
+
+        // 2. Camelot keys ON (default): colored insight purple pill for 10A.
+        let (_, default_rects, default_texts) = render(true, None);
+        let default_pill = find_pill(&default_rects).expect("Camelot pill drawn");
+        assert_eq!(default_pill.fill, Color32::from_rgb(30, 0, 51));
+        assert_eq!(
+            find_text(&default_texts, "10A"),
+            Color32::from_rgb(194, 110, 255)
+        );
+
+        // 3. TidaLuna CSS `filter: grayscale(1)` on `[data-test="track-row-key"]` makes the pill monochrome.
+        let mut grey_overlay = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        grey_overlay.hosts.insert(
+            row_cell("queue", 0, "key"),
+            HostOverride {
+                style: Style {
+                    filter: Some("grayscale(1)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        let (_, grey_rects, grey_texts) = render(true, Some(grey_overlay));
+        let grey_pill = find_pill(&grey_rects).expect("grayscale Camelot pill drawn");
+        let [fr, fg, fb, _] = grey_pill.fill.to_srgba_unmultiplied();
+        assert!(
+            fr == fg && fg == fb,
+            "pill fill should be monochrome: {fr},{fg},{fb}"
+        );
+        let [tr, tg, tb, _] = find_text(&grey_texts, "10A").to_srgba_unmultiplied();
+        assert!(
+            tr == tg && tg == tb,
+            "pill ink should be monochrome: {tr},{tg},{tb}"
+        );
+
+        // 4. Direct CSS styling on `key-pill` overrides fill, ink, and corner radius.
+        let mut pill_overlay = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        pill_overlay.hosts.insert(
+            row_cell("queue", 0, "key-pill"),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(40, 40, 42)".into()),
+                    color: Some("rgb(228, 228, 231)".into()),
+                    border_radius: Some("4px".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        let (_, styled_rects, styled_texts) = render(true, Some(pill_overlay));
+        let styled_pill = find_pill(&styled_rects).expect("styled Camelot pill drawn");
+        assert_eq!(styled_pill.fill, Color32::from_rgb(40, 40, 42));
+        assert_eq!(styled_pill.corner_radius, CornerRadius::same(4));
+        assert_eq!(
+            find_text(&styled_texts, "10A"),
+            Color32::from_rgb(228, 228, 231)
+        );
+
+        // 5. TIDAL `--market-pill-insight-variant-*` CSS tokens recolor the Camelot pill.
+        let mut var_overlay = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        var_overlay.vars.insert(
+            "--market-pill-insight-variant-background-color".into(),
+            "#222224".into(),
+        );
+        var_overlay.vars.insert(
+            "--market-pill-insight-variant-text-color".into(),
+            "#f0f0f2".into(),
+        );
+        let (_, var_rects, var_texts) = render(true, Some(var_overlay));
+        let var_pill = find_pill(&var_rects).expect("token-styled Camelot pill drawn");
+        assert_eq!(var_pill.fill, Color32::from_rgb(0x22, 0x22, 0x24));
+        assert_eq!(
+            find_text(&var_texts, "10A"),
+            Color32::from_rgb(0xf0, 0xf0, 0xf2)
         );
     }
 }
