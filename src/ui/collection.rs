@@ -2011,21 +2011,16 @@ pub(super) fn more_menu(ui: &mut egui::Ui, app: &mut App, uri: &str, actions: &A
         widgets::context_menu_items(ui, app, uri, actions.name, actions.owned_playlist.as_ref());
     }
     if let Some((page, loading)) = &actions.reload {
-        let clicked = ui
-            .add_enabled_ui(!loading, |ui| {
-                widgets::menu_item(
-                    ui,
-                    &palette,
-                    Some(Icon::Refresh),
-                    &if *loading {
-                        gettext(locale, "Refreshing…")
-                    } else {
-                        gettext(locale, "Refresh")
-                    },
-                )
-            })
-            .inner;
-        if clicked {
+        // Keep Refresh directly on the menu's own `Ui` so it shares `MENU_WIDTH`
+        // with its sibling rows instead of collapsing to `MENU_MIN_CONTENT`
+        // inside an `add_enabled_ui` child scope.
+        super::menus::fixed_width(ui, super::menus::MENU_WIDTH);
+        let label = if *loading {
+            gettext(locale, "Refreshing…")
+        } else {
+            gettext(locale, "Refresh")
+        };
+        if widgets::menu_item_enabled(ui, &palette, Some(Icon::Refresh), &label, !*loading) {
             app.actions.push(Action::Reload(page.clone()));
         }
     }
@@ -7963,7 +7958,29 @@ mod tests {
                 let (_, more) = locate(&closed, "More");
                 frame(false, click(more));
                 let (open, _) = frame(false, vec![]);
+                let bounds_of = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+                    tree.nodes
+                        .iter()
+                        .find(|(_, n)| n.label() == Some(label))
+                        .and_then(|(_, n)| n.bounds())
+                        .unwrap_or_else(|| panic!("missing bounds for {label}"))
+                };
                 let (refresh, pos) = locate(&open, "Refresh");
+                let refresh_box = bounds_of(&open, "Refresh");
+                let sibling_box = bounds_of(&open, "Share");
+                assert!(
+                    (refresh_box.x0 - sibling_box.x0).abs() <= 0.5
+                        && (refresh_box.x1 - sibling_box.x1).abs() <= 0.5,
+                    "Refresh bounds ({refresh_box:?}) must match sibling menu row ({sibling_box:?})"
+                );
+                assert!(
+                    ((refresh_box.x1 - refresh_box.x0)
+                        - f64::from(super::super::menus::MENU_WIDTH))
+                    .abs()
+                        <= 0.5,
+                    "Refresh width should be MENU_WIDTH, got {}",
+                    refresh_box.x1 - refresh_box.x0
+                );
                 assert!(pos.x >= 0.0 && pos.x <= width && pos.y <= 520.0);
                 let events = if let Some(key) = activation {
                     frame(
@@ -7996,6 +8013,13 @@ mod tests {
                 frame(true, click(more));
                 let (busy, _) = frame(true, vec![]);
                 let (_, disabled) = locate(&busy, "Refreshing…");
+                let busy_refresh_box = bounds_of(&busy, "Refreshing…");
+                let busy_sibling_box = bounds_of(&busy, "Share");
+                assert!(
+                    (busy_refresh_box.x0 - busy_sibling_box.x0).abs() <= 0.5
+                        && (busy_refresh_box.x1 - busy_sibling_box.x1).abs() <= 0.5,
+                    "Refreshing… bounds ({busy_refresh_box:?}) must match sibling row ({busy_sibling_box:?})"
+                );
                 assert!(
                     busy.nodes
                         .iter()
