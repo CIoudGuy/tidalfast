@@ -10648,6 +10648,33 @@ pub fn title_galley(
     spaced_galley(ui, text, font, color, title_spacing(title))
 }
 
+/// [`title_galley`] on at most `max_rows` rows of `width`, a longer title
+/// ending in an ellipsis, and whether it was cut. Paint it at
+/// [`crate::bidi::galley_pos`].
+pub fn wrapped_title_galley(
+    ui: &egui::Ui,
+    title: Title,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    width: f32,
+    max_rows: usize,
+) -> (Arc<egui::Galley>, bool) {
+    crate::bidi::layout_cut(
+        ui.painter(),
+        &title_case(title, text),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            extra_letter_spacing: title_spacing(title).unwrap_or(0.0),
+            ..Default::default()
+        },
+        width,
+        max_rows,
+        Some(crate::bidi::ELLIPSIS),
+    )
+}
+
 /// A section title's font ("Your favorite artists", the play queue's
 /// title), as [`headline_font`] for TIDAL's section headings and their
 /// `h2`.
